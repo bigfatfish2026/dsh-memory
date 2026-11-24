@@ -24,7 +24,7 @@ import { recall } from './search.js';
 import { entityView } from './entities.js';
 import { createSnapshot, vecIndexOf } from './snapshot.js';
 import { createStoreState } from './state.js';
-import { ensureSchema, logVectorGaps } from './schema.js';
+import { ensureSchema, logVectorGaps, syncMetaRowsOnBoot } from './schema.js';
 import { loadMemories, isActive } from './rows.js';
 import { logStore } from './log.js';
 import { normalizeType } from './types.js';
@@ -86,6 +86,9 @@ export class MemoryStore {
         ? `，向量缺口：孤儿 ${gaps.orphans} / 缺向量 ${gaps.missing}`
         : '';
       logStore(cfg, 'INFO', 'store 已从 memories 表加载', `${state.metas.length} 条，最大 rowSeq ${state.maxRowSeq}${gapText}`);
+      // meta.rows 跟着真实行数走：启动时对一次账（老库被重建脚本写成向量条数的那种当场校准回）。
+      // 写路径的同步在 rows.ts upsertRow，这里只负责启动诊断 + 一次性补账（2026-11-24，t-mwuaarcz-ere0）。
+      syncMetaRowsOnBoot(state);
     } catch (error) {
       logStore(cfg, 'ERROR', 'load 失败', String((error && (error as { message?: unknown }).message) || error));
       throw error;
