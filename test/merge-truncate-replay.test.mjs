@@ -2,7 +2,7 @@
  * 合并 agent 的切批、留痕与重放（2026-11-05 起，2026-11-14 改）：
  *   1. 一批怎么切由窗口 token 决定（替代 mergeBatchMax=6 的固定条数）；
  *   2. 双通道都坏时模型原文前 600 字留痕（含 finishReason / completionTokens）；
- *   3. 空响应 / 撞墙 / 解析失败**不原地重试固定次数**，直接交上层记账；
+ *   3. 空响应 / 撞墙 / 解析失败：同批同输入原地重问 1 次，仍坏才交上层记账（2026-11-24）；
  *   4. merge_batch / merge_op / dedupe_check 三种 op 各有一次成功重放；
  *   5. 重放失败不换策略、不转 split，只 attempts+1 + last_error，下一轮再来（不自动放弃）；
  *      老账缺 ids 仍走召回补位，merge_op 仍用 payload.source 再验。
@@ -257,10 +257,10 @@ test('切批助手：按 token 预算切，预算 0（窗口未知）不切', ()
   assert.ok(cut.every((b) => cost(b.cluster) <= 300 || b.cluster.length === 1), '每批都在预算内（单条超预算才独占）');
 });
 
-// ── 3. 空响应不再原地重试 ─────────────────────────────────────────────
+// ── 3. 空响应：同批同输入原地重问 1 次（2026-11-24，t-mwuaarcz-ere0） ──────
 
-test('空响应：不原地重试固定次数，一次拿不到就交上层记账', async () => {
-  const llm = fakeLlm([emptyChunks, () => toolChunks(JSON.stringify({ ops: [MERGE_OP] }))]);
+test('空响应：同批同输入原地重问 1 次，两次都空才交上层记账', async () => {
+  const llm = fakeLlm([emptyChunks]);
   const logs = [];
   let summary = '';
   let kind = '';
@@ -275,12 +275,59 @@ test('空响应：不原地重试固定次数，一次拿不到就交上层记�
     log: (line) => logs.push(line),
     onFail: (line, k) => { summary = line; kind = k; },
   });
-  assert.equal(result, undefined, '一次空响应不自动重试');
-  assert.equal(llm.calls.length, 1, '一次调用都不多花');
+  assert.equal(result, undefined, '两轮都空才交上层');
+  assert.equal(llm.calls.length, 2, '首问 + 原地重问 1 次，不多花第三次');
   assert.equal(kind, 'empty');
   assert.match(summary, /finish=stop/);
-  assert.equal(logs.some((line) => line.includes('retry reason=empty')), false, '不再有固定次数的原地重试日志');
+  assert.match(summary, /batch=fp_empty n=2 calls=2 retried=1/, '摘要带批次号、条数、是否重问过');
+  const retryLine = logs.find((line) => line.includes('retry reason=empty'));
+  assert.ok(retryLine, '重问要留一行日志');
+  assert.match(retryLine, /batch=fp_empty n=2 attempt=1/, '重问日志带批次号与条数');
+  assert.match(retryLine, /raw200=/, '带模型返回前 200 字');
+  const failLine = logs.find((line) => line.includes('[merge] FAIL batch=fp_empty'));
+  assert.ok(failLine, '失败要打 FAIL 行，不静默');
+  assert.match(failLine, /n=2 kind=empty calls=2/);
+  assert.match(failLine, /落 pending_ops\(kind='merge_batch'\) 下轮重排/, '写清这批会回队重排');
+  // 同批同输入：两次请求的 prompt 一模一样（不改输入再赌）
+  assert.equal(llm.calls[0].messages[0].content[0].text, llm.calls[1].messages[0].content[0].text);
   assert.equal('maxTokens' in llm.calls[0], false, '不传 maxTokens，由 provider 封顶');
+});
+
+test('空响应：重问成功 → result 带 retries.empty=1（重试后成功，不跟首次成功混数）', async () => {
+  const llm = fakeLlm([emptyChunks, () => toolChunks(JSON.stringify({ ops: [MERGE_OP] }))]);
+  const logs = [];
+  const result = await merge({
+    items: ITEMS,
+    llm,
+    provider: 'fake',
+    model: 'fake',
+    clusterId: 'fp_empty_retry',
+    textLint: false,
+    log: (line) => logs.push(line),
+  });
+  assert.ok(result, '第二次拿到提案');
+  assert.equal(llm.calls.length, 2);
+  assert.deepEqual(result.retries, { empty: 1, parse: 0, reasoning: 0, lint: 0 }, 'retries.empty 记 1');
+  assert.equal(result.calls, 2);
+  assert.equal(logs.some((line) => line.includes('[merge] FAIL')), false, '成了就不打 FAIL');
+});
+
+test('解析失败：第一次坏、重问拿到提案 → retries.parse=1', async () => {
+  const llm = fakeLlm([brokenChunks, () => toolChunks(JSON.stringify({ ops: [MERGE_OP] }))]);
+  const logs = [];
+  const result = await merge({
+    items: ITEMS,
+    llm,
+    provider: 'fake',
+    model: 'fake',
+    clusterId: 'fp_parse_retry',
+    textLint: false,
+    log: (line) => logs.push(line),
+  });
+  assert.ok(result);
+  assert.equal(llm.calls.length, 2);
+  assert.deepEqual(result.retries, { empty: 0, parse: 1, reasoning: 0, lint: 0 }, 'retries.parse 记 1');
+  assert.ok(logs.some((line) => line.includes('retry reason=parse_fail batch=fp_parse_retry n=2')));
 });
 
 test('撞墙单独记因：finish=length + 双通道空 → reasoning_exhausted，带 completionTokens 与 reasoning 长度', async () => {
@@ -302,9 +349,9 @@ test('撞墙单独记因：finish=length + 双通道空 → reasoning_exhausted�
     onFail: (line, k) => { summary = line; kind = k; },
   });
   assert.equal(result, undefined);
-  assert.equal(llm.calls.length, 1, '撞墙也不原地重试，交上层记账');
+  assert.equal(llm.calls.length, 2, '撞墙也同批同输入重问 1 次，仍撞才交上层记账');
   assert.equal(kind, 'reasoning_exhausted', '与 empty / parse_fail 分开');
-  assert.equal(logs.some((line) => line.includes('retry reason=reasoning')), false);
+  assert.equal(logs.some((line) => line.includes('retry reason=reasoning_exhausted batch=fp_wall n=2')), true);
   const rawLine = logs.find((line) => line.startsWith('[merge] raw channel=tool'));
   assert.ok(rawLine.includes('finish=length'));
   assert.ok(rawLine.includes('maxTokens=unset'));
@@ -340,7 +387,8 @@ test('撞墙落账：last_error 以 reasoning_exhausted 开头，不再是 empty
   assert.equal(rows.length, 1);
   assert.equal(rows[0].status, 'pending', '不自动放弃：留在 pending 等下一轮');
   assert.equal(Number(rows[0].attempts), 1);
-  assert.match(rows[0].last_error, /^reasoning_exhausted finish=length maxTokens=unset completionTokens=6000/);
+  // 2026-11-24（t-mwuaarcz-ere0）：last_error 前面带上批次号/条数/是否重问过，后面仍是原来的摘要
+  assert.match(rows[0].last_error, /^reasoning_exhausted batch=\S+ n=3 calls=2 retried=1 finish=length maxTokens=unset completionTokens=6000/);
   assert.match(rows[0].last_error, /reasoningChars=500/);
   assert.doesNotMatch(rows[0].last_error, /empty_response|parse_fail/);
   assert.ok(readLog(cfg, '撞墙').length >= 1, '日志里单独写撞墙');
@@ -391,7 +439,7 @@ test('解析失败：两个通道各留前 600 字，带 finishReason 与 comple
     onFail: (line) => { summary = line; },
   });
   assert.equal(result, undefined);
-  assert.equal(llm.calls.length, 1, '解析失败不原地重试');
+  assert.equal(llm.calls.length, 2, '解析失败同批同输入重问 1 次');
 
   const toolLine = logs.find((line) => line.startsWith('[merge] raw channel=tool'));
   const textLine = logs.find((line) => line.startsWith('[merge] raw channel=text'));
@@ -417,7 +465,7 @@ test('解析失败落账：last_error 带原文摘要，不只是 parse_fail 四
 
   const rows = query(dbPath, "SELECT * FROM pending_ops WHERE kind='merge_batch'");
   assert.equal(rows.length, 1);
-  assert.match(rows[0].last_error, /^parse_fail finish=stop/);
+  assert.match(rows[0].last_error, /^parse_fail batch=\S+ n=3 calls=2 retried=1 finish=stop/);
   assert.match(rows[0].last_error, /tool=5字:"\{oops"/);
   assert.match(rows[0].last_error, /text=7字:/);
   const payload = JSON.parse(rows[0].payload_json);
@@ -465,7 +513,9 @@ test('merge_batch 重放：失败不换策略、不转 split，只累加 attempt
 
   const out = await sleep.organizePass({ dryRun: false });
   assert.equal(out.replay.merge_batch.failed, 1, '这一轮算一次失败，不标 done');
-  assert.equal(llm.calls.length, 1, '同一轮只问一次（刚失败的账不在收尾重放里再问）');
+  // 2026-11-24（t-mwuaarcz-ere0）：同一轮只问**一遍**（首问 + 同批同输入重问 1 次）；
+  // 刚失败的账不在收尾重放里再问
+  assert.equal(llm.calls.length, 2, '同一轮只问一遍（首问 + 原地重问 1 次），不在收尾重放里再问');
   const rows = query(dbPath, "SELECT * FROM pending_ops WHERE kind='merge_batch'");
   assert.equal(rows.length, 1);
   assert.equal(rows[0].status, 'pending', '不自动放弃');
@@ -776,7 +826,7 @@ test('重放全领：5 条 merge_batch 账在同一轮全部试过，不按 repl
   const sleep = makeSleep(store, cfg, llm);
   const out = await sleep.organizePass({ dryRun: false });
   assert.equal(out.replay.merge_batch.failed, 5, '5 条全试过');
-  assert.equal(llm.calls.length, 5, '每条一调，没有被预算截掉');
+  assert.equal(llm.calls.length, 10, '每条问一遍（首问 + 原地重问 1 次，5×2），没有被预算截掉');
   const rows = query(dbPath, "SELECT * FROM pending_ops WHERE kind='merge_batch' AND status='pending'");
   assert.equal(rows.length, 5, '全留在 pending，attempts 各加一');
   assert.ok(rows.every((r) => Number(r.attempts) === 1));

@@ -62,6 +62,10 @@ interface CurateStats {
   added: number;
   splitQueued: number;
   failed: number;
+  /** 原地重问 1 次后才拿到提案的批数（不含在首次成功里，2026-11-24 t-mwuaarcz-ere0）。 */
+  retried: number;
+  /** 回队等下一轮重排的批数（parse_fail / 提案全被挡，attempts+1）。 */
+  requeued: number;
   split?: Record<string, unknown>;
 }
 
@@ -165,7 +169,10 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
     const ingestStats = {
       scanned: planned.files, processed: 0, done: 0, failed: 0, queued: 0, dead: 0, events: 0, cand: 0, chars: 0,
     };
-    const curateStats: CurateStats = { batches: 0, planned: planned.merge, cached: planned.cached, merge: 0, updated: 0, archived: 0, added: 0, splitQueued: 0, failed: 0 };
+    const curateStats: CurateStats = {
+      batches: 0, planned: planned.merge, cached: planned.cached, merge: 0, updated: 0, archived: 0, added: 0,
+      splitQueued: 0, failed: 0, retried: 0, requeued: 0,
+    };
     const mergeCache = env.scheduler.mergeCache();
 
     // ② 有活才备份
@@ -248,7 +255,10 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
           total.rejected.push(...out.applied.rejected);
         }
         curateStats.batches += 1;
-        if (out?.failed) curateStats.failed += 1;
+        // 2026-11-24（t-mwuaarcz-ere0）：失败批（parse_fail 等，已回队等下一轮）不再偷偷算进成功；
+        // 原地重问后才拿到的提案单列 retried。
+        if (out?.failed) { curateStats.failed += 1; curateStats.requeued += 1; }
+        else if (out?.retried) curateStats.retried += 1;
         return out;
       },
       release: (op: PoolRowLike, error: unknown) => {
@@ -390,6 +400,13 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
     // ⑤ 汇总（各通道各一行，最后一行总账）
     log(cfg, formatPoolSummary('ingest', ingestPoolStats as unknown as Record<string, unknown>));
     log(cfg, formatPoolSummary('curate', mergePoolStats as unknown as Record<string, unknown>));
+    // curate 业务口径单列一行：成功（首次）/ 重试后成功 / 失败（已回队，下一轮会被重排段领到）
+    log(
+      cfg,
+      `[curate] 计数 成功 ${curateStats.batches - curateStats.failed - curateStats.retried} `
+        + `重试后成功 ${curateStats.retried} 失败 ${curateStats.failed} `
+        + `失败批已回队待下一轮重排 ${curateStats.requeued}（本文件合计 ${curateStats.batches} 批）`,
+    );
     if (splitSv && splitSv.scanned) {
       // 口径跟 pipeline-split 的汇总行一致（2026-11-22）：不可拆已经算在回队里，不再单列，
       // 否则 493 会被算成 740，差值方向也跟着反。

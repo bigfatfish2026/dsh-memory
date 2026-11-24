@@ -151,13 +151,14 @@ test('文本通道：没有工具流时解析正文 JSON，source=text', async (
   assert.deepEqual(result.ops, []);
 });
 
-test('两条通道都坏：不原地重试固定次数，一次就交上层', async () => {
+test('两条通道都坏：同批同输入只原地重问 1 次，再坏就交上层', async () => {
   const { db } = tmpDb();
   const llm = fakeLlm([brokenChunks]);
   const result = await merge({ items: ITEMS, llm });
   db.close();
   assert.equal(result, undefined);
-  assert.equal(llm.calls.length, 1, '失败重试交给 pending_ops 下一轮，不在一次调用里循环');
+  // 2026-11-24（t-mwuaarcz-ere0）：同批同输入重问 1 次，不在一次调用里无限循环
+  assert.equal(llm.calls.length, 2, '首问 + 原地重问 1 次，仍失败就交 pending_ops 下一轮');
 });
 
 test('证据校验正例：数字、日期、路径都在 quote 里 → valid', () => {

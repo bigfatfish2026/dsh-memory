@@ -204,12 +204,20 @@ export function formatStageAdaptiveLog(stage: string, pick: ConcurrencyPick): st
   return `[${stage}] 并发自适应 ${fmtPick(pick)}`;
 }
 
-/** 池收尾的固定格式：`[pool:阶段] 并发 N 路 条 X 成功 Y 失败 Z 耗时 Mms`。 */
+/**
+ * 池收尾的固定格式：`[pool:阶段] 并发 N 路 条 X 成功 Y 失败 Z 耗时 Mms`。
+ *
+ * 2026-11-24（t-mwuaarcz-ere0）：成功 / 失败(没落成) / 失败(异常) 三项分开数。
+ * 以前只打 landed / failed，而 commit 正常返回的失败批（curate 的 parse_fail 回队）算在 landed 里，
+ * 「59 成功」就是这么来的。
+ */
 export function formatPoolSummary(channel: string, stats: Record<string, unknown> = {}): string {
   const conc = Math.min(
     Number(stats.peakRunning) || Number(stats.concurrency) || 1,
     Math.max(1, Number(stats.peakRunning) || 1),
   );
+  const failedOps = Number(stats.failedOps) || 0;
   return `[pool:${channel}] 并发 ${conc} 路 条 ${Number(stats.claimed) || 0} `
-    + `成功 ${Number(stats.landed) || 0} 失败 ${Number(stats.failed) || 0} 耗时 ${Number(stats.ms) || 0}ms`;
+    + `成功 ${Number(stats.landed) || 0} 失败(没落成) ${failedOps} 失败 ${Number(stats.failed) || 0} `
+    + `耗时 ${Number(stats.ms) || 0}ms`;
 }
