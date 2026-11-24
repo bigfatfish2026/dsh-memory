@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { logStore } from './log.js';
+import { META_ROWS_BASIS, metaRowCountOf, readMetaRows, syncMetaRowCount } from './rows.js';
 import type { StoreState } from './types.js';
 
 /**
@@ -98,6 +99,49 @@ export function logVectorGaps(state: StoreState): { orphans: number; missing: nu
     return { orphans, missing };
   } catch (error) {
     logStore(cfg, 'WARN', '向量核对失败', String((error && (error as { message?: unknown }).message) || error));
+    return null;
+  }
+}
+
+/**
+ * meta.rows 对账（2026-11-24，t-mwuaarcz-ere0，挂启动、只做一次）。
+ *
+ * 口径：meta.rows = memories 表真实行数（写路径在 rows.ts 的 upsertRow 里同步）。
+ * 这里负责三件事：
+ *   ① 报一行现值 / 真值 / 基准，排障不用再去翻脚本；
+ *   ② 不一致就当场校准回真值（老库被两个重建脚本写成向量条数的那种）；
+ *   ③ 没有 meta 表的老库/测试库不建表、不写，只报「跳过」。
+ * 不抛错：诊断失败不许挡 store 启动。
+ */
+export function syncMetaRowsOnBoot(state: StoreState): { before: number | null; after: number | null; actual: number; fixed: boolean } | null {
+  const { cfg } = state;
+  try {
+    const d = state.connect();
+    const actual = metaRowCountOf(d);
+    const before = readMetaRows(d);
+    if (before === null && !state.tableExists('meta')) {
+      logStore(cfg, 'INFO', 'meta.rows 跳过（库没有 meta 表）', `memories 实际 ${actual} 条`);
+      state.metaRows = null;
+      return null;
+    }
+    const basisRow = d.prepare('SELECT value FROM meta WHERE key = ?').get(META_ROWS_BASIS) as { value?: unknown } | undefined;
+    const beforeBasis = basisRow?.value === undefined || basisRow.value === null ? '(无)' : String(basisRow.value);
+    const fixed = before !== actual;
+    const after = syncMetaRowCount(state, d);
+    state.metaRowsBasis = META_ROWS_BASIS;
+    if (fixed) {
+      logStore(
+        cfg,
+        'WARN',
+        'meta.rows 陈旧，已校准',
+        `meta.rows ${before ?? '(缺失)'}→${actual}（memories 实际 ${actual} 条，校准前基准=${beforeBasis}）`,
+      );
+    } else {
+      logStore(cfg, 'INFO', 'meta.rows 与 memories 一致', `rows=${after ?? actual} 基准=${META_ROWS_BASIS}（校准前基准=${beforeBasis}）`);
+    }
+    return { before, after, actual, fixed };
+  } catch (error) {
+    logStore(cfg, 'WARN', 'meta.rows 对账失败（不影响启动）', String((error && (error as { message?: unknown }).message) || error));
     return null;
   }
 }

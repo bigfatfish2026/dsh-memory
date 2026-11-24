@@ -103,7 +103,66 @@ export function loadMemories(state: StoreState): MemoryRecord[] {
 
 export function upsertRow(state: StoreState, rec: MemoryRecord, rowSeq: number): void {
   const row = recordToRow(rec, rowSeq);
-  state.connect().prepare(UPSERT_MEMORY_SQL).run(...MEMORY_COLUMNS.map((c) => row[c]));
+  const d = state.connect();
+  d.prepare(UPSERT_MEMORY_SQL).run(...MEMORY_COLUMNS.map((c) => row[c]));
+  syncMetaRowCount(state, d);
+}
+
+/* ── meta.rows：让它跟着 memories 真实行数走（2026-11-24，t-mwuaarcz-ere0） ──────────
+ * 毛病：库里的 meta.rows 是「建库时写一次的向量条数」（scripts/migrate-jsonl-to-sqlite.mjs:419、
+ * scripts/rebuild_vectors.mjs:107），运行时每次写记忆都不碰它，越用越旧（本机运行时差 13057）。
+ *
+ * 口径：meta.rows = SELECT count(*) FROM memories。
+ *   - meta.rows_basis = 'memories' 标记新口径；两个重建脚本只在自己写的时候覆盖 meta.rows，
+ *     重建向量以后要重跑一次校准（scripts/... 或启动诊断会把它拉回来）。
+ *   - 没有 meta 表的老库/测试库：只跑一条 count，不写（keepMissing 的容错口径）。
+ *   - 每个写事务里多一条便宜 count + 一条 upsert，跟正文同一笔提交，不会出现「行写了、数没变」。
+ */
+export const META_ROWS_KEY = 'rows';
+export const META_ROWS_BASIS_KEY = 'rows_basis';
+export const META_ROWS_BASIS = 'memories';
+
+/** meta 表在不在（老库/测试库可能没有）。 */
+function hasMetaTable(d: DatabaseSync): boolean {
+  try {
+    return Boolean(d.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='meta'").get());
+  } catch {
+    return false;
+  }
+}
+
+/** memories 真实行数。 */
+export function metaRowCountOf(d: DatabaseSync): number {
+  return Number((d.prepare('SELECT count(*) AS n FROM memories').get() as { n?: unknown } | undefined)?.n ?? 0);
+}
+
+/** 读当前 meta.rows（没表/没键返回 null）。 */
+export function readMetaRows(d: DatabaseSync): number | null {
+  if (!hasMetaTable(d)) return null;
+  const row = d.prepare('SELECT value FROM meta WHERE key = ?').get(META_ROWS_KEY) as { value?: unknown } | undefined;
+  if (row === undefined || row.value === null || row.value === undefined) return null;
+  const n = Number(row.value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 把 meta.rows 写成 memories 的真实行数，并打上 rows_basis='memories'。
+ * 调用方必须已在写事务里（upsertRow 就是这么调的）。返回写入的值；库没有 meta 表、写失败都返回 null，
+ * 绝不挡正文落库。
+ */
+export function syncMetaRowCount(state: StoreState, d: DatabaseSync = state.connect()): number | null {
+  try {
+    if (!hasMetaTable(d)) return null;
+    const actual = metaRowCountOf(d);
+    const write = d.prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+    write.run(META_ROWS_KEY, String(actual));
+    write.run(META_ROWS_BASIS_KEY, META_ROWS_BASIS);
+    state.metaRows = actual;
+    state.metaRowsBasis = META_ROWS_BASIS;
+    return actual;
+  } catch {
+    return null;
+  }
 }
 
 export function allocRowSeq(d: DatabaseSync): number {

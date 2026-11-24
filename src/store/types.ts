@@ -271,6 +271,10 @@ export interface StoreState {
   gateLlm: number;
   maxRowSeq: number;
   rowSeqById: Map<string, number>;
+  /** meta.rows 最后一次写进库的值（启动诊断 + 排障用；没 meta 表就是 null）。 */
+  metaRows?: number | null;
+  /** meta.rows 的基准口径（'memories' = 正文行数；老库可能是 'vectors' 或空）。 */
+  metaRowsBasis?: string;
   dim: number;
   vecDb: MemVectorsLike | null;
   coarseMatcher: CoarseMatcherLike | null;
