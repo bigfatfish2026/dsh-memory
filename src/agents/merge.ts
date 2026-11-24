@@ -371,6 +371,31 @@ export function failureSummary(trace: MergeTraceLike = {}, { headChars = 160 }: 
     ` tool=${head(trace.toolRaw)} text=${head(trace.textRaw)}${errs}`;
 }
 
+/**
+ * 成功返回时的 retries 账（2026-11-24，t-mwuaarcz-ere0）：原地重问过哪种失败、
+ * 最后拿到了，就给对应那一项 +1——上层据此把「重试后成功」单列，不跟首次成功混数。
+ */
+export function countRetryOf(
+  retries: { empty: number; parse: number; reasoning: number; lint: number },
+  retriedKinds: Iterable<string>,
+): { empty: number; parse: number; reasoning: number; lint: number } {
+  const out = { ...retries };
+  for (const kind of retriedKinds) {
+    if (kind === 'empty' || kind === 'parse_fail' || kind === 'reasoning_exhausted') {
+      const key = kind === 'empty' ? 'empty' : kind === 'parse_fail' ? 'parse' : 'reasoning';
+      out[key] += 1;
+    }
+  }
+  return out;
+}
+
+/** 模型返回前 200 字（工具通道优先，其次正文通道）：日志里查「模型到底吐了什么」。 */
+export function rawHeadOf(trace: MergeTraceLike = {}, chars = 200): string {
+  const raw = String(trace.toolRaw || '').trim() || String(trace.textRaw || '').trim();
+  const { text, original, truncated } = clampRaw(raw, chars);
+  return `${original}字:${JSON.stringify(text)}${truncated ? '…' : ''}`;
+}
+
 function asStringList(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.map((v) => String(v ?? '')).filter(Boolean);
@@ -636,7 +661,7 @@ async function askOps({
   }
 
   // 两个通道都没输出：撞上输出上限（finish=length）就是思考吃光预算，单独记 reasoning_exhausted；
-  // 其余算空响应。有输出但解析不了 = 解析失败。三种重试策略不同。
+  // 其余算空响应。有输出但解析不了 = 解析失败。三种失败分开记因（重试策略同一套：原地重问 1 次）。
   let kind: 'empty' | 'reasoning_exhausted' | 'parse_fail' = 'parse_fail';
   if (!toolRaw && !String(text).trim()) {
     kind = finishReason === 'length' ? 'reasoning_exhausted' : 'empty';
@@ -652,10 +677,12 @@ async function askOps({
 /**
  * 跑一次合并提案。不落库，只返回提案。
  *
- * 重试策略（2026-11-14 改）：
- *   - 模型调用失败 / 空响应 / 撞墙 / 解析失败 → **不原地重试固定次数**，直接返回 undefined；
- *     上层落 pending_ops(kind='merge_batch')，attempts+1、last_error 记原文摘要，
+ * 重试策略（2026-11-24 改，t-mwuaarcz-ere0）：
+ *   - 空响应 / 撞墙 / 解析失败 → **同批同输入原地重问 1 次**（不换提示词、不改候选），
+ *     重试成就算「重试后成功」（retries.<kind>=1）；两轮都拿不到才返回 undefined，
+ *     上层落 pending_ops(kind='merge_batch')，attempts+1、last_error 记批次号/条数/原文摘要，
  *     下一轮重新领出来再问。不自动放弃，也不会静默吞掉失败。
+ *   - 模型调用失败（call_fail）不原地重试：服务/宿主抖动，立刻重打只会再多失败一次。
  *   - 模型明确给 {"ops":[]} 是有效结论（「看过了，这批不用动」），上层按 noop 写 organizeCache。
  *   - lint 复核判 redo 的「重做一次」保留：那是内容纠错，不是失败重试（见 merge() 内 retries.lint）。
  *
@@ -685,8 +712,10 @@ export async function merge(opts: MergeOptions = {}): Promise<MergeResult | unde
 
   const batch = String(clusterId || '-');
   const retries = { empty: 0, parse: 0, reasoning: 0, lint: 0 };
+  // 本轮已经原地重问过的失败种类（最多一种、只重问一次）；命中就是「重试后成功」
+  const retriedKinds = new Set<string>();
   let calls = 0;
-  let last = null;
+  const lastRef: { last: (AskOpsResult & { ok: false }) | null } = { last: null };
   let feedback = '';
   // 复核 agent 的判据（跟其它 agent 同一条路由；不传 maxTokens）
   const lintCfg = {
@@ -745,7 +774,7 @@ export async function merge(opts: MergeOptions = {}): Promise<MergeResult | unde
         return {
           ops: dedupeOps([...keptByReview, ...linted.kept]),
           source: got.source,
-          retries,
+          retries: countRetryOf(retries, retriedKinds),
           calls,
           lintRejected: 0,
           lintReviewed: judged.keep.length,
@@ -765,7 +794,7 @@ export async function merge(opts: MergeOptions = {}): Promise<MergeResult | unde
         return {
           ops: dedupeOps([...keptByReview, ...linted.kept]),
           source: got.source,
-          retries,
+          retries: countRetryOf(retries, retriedKinds),
           calls,
           lintRejected: linted.rejected.length,
         };
@@ -773,23 +802,36 @@ export async function merge(opts: MergeOptions = {}): Promise<MergeResult | unde
       return {
         ops: dedupeOps([...(keptByReview || []), ...got.ops]),
         source: got.source,
-        retries,
+        retries: countRetryOf(retries, retriedKinds),
         calls,
       };
     }
 
-    last = got;
-    // 2026-11-14：删掉「空响应/撞墙/解析失败各原地重试 1 次」的固定次数。
-    // 一次拿不到就交上层：pending_ops 累加 attempts、记 last_error，下一轮照原样再问，
-    // 不自动放弃、也不静默吞（日志和账本都留着）。
+    lastRef.last = got;
+    // 2026-11-24（t-mwuaarcz-ere0）：同一批**同样的输入**重问 1 次——不换提示词、不改候选、不带 feedback，
+    // 重试仍是同一份 prompt。重试成就算「重试后成功」（retries.<kind>=1），两轮都拿不到才交上层
+    // 落 pending_ops（attempts+1），下一轮照原样再问。调用失败（call_fail）不原地重试：
+    // 那是服务/宿主抖动，立刻重打只会再多失败一次。
+    if (got.kind !== 'call_fail' && retriedKinds.size === 0) {
+      retriedKinds.add(got.kind);
+      log?.(`[merge] retry reason=${got.kind} batch=${batch} n=${items.length} attempt=${calls} 同批同输入重问 1 次 raw200=${rawHeadOf(got.trace)}`);
+      continue;
+    }
     break;
   }
 
+  // 走到这里一定有一轮失败：循环里除 continue 的原地重问外只有这里才退出
+  const last = lastRef.last;
+  if (!last) throw new Error('merge: 拿不到模型结果（内部状态异常）');
   // 失败也要能自查：两个通道的原文各留前 600 字（05:00 那轮就是这里一片黑）
   for (const line of rawTraceLines(last.trace)) log?.(line);
   const summary = failureSummary(last.trace);
-  log?.(`[merge] 连续 ${calls} 次没拿到可解析提案（${last.kind}），交上层落 pending（${summary}）`);
-  onFail?.(summary, last.kind);
+  // 批次号 / 条数 / 模型返回前 200 字都要进日志：只留「parse_fail」四个字查不出是哪批、模型吐了什么
+  log?.(
+    `[merge] FAIL batch=${batch} n=${items.length} kind=${last.kind} calls=${calls} `
+    + `重试后仍失败，落 pending_ops(kind='merge_batch') 下轮重排 raw200=${rawHeadOf(last.trace)}`,
+  );
+  onFail?.(`batch=${batch} n=${items.length} calls=${calls} retried=${retriedKinds.size ? 1 : 0} ${summary}`, last.kind);
   return undefined;
 }
 

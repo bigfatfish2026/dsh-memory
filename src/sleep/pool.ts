@@ -60,7 +60,7 @@ export interface MergeBox {
   batchLabel: string;
   cluster?: MemoryView[];
   groups?: MemoryView[][] | null;
-  answer?: { ops?: unknown[] } | null;
+  answer?: { ops?: unknown[]; retries?: { empty?: number; parse?: number; reasoning?: number; lint?: number } } | null;
   kind?: string;
   summary?: string;
   skip?: string;
@@ -91,6 +91,8 @@ export interface MergeCommitResult {
   noop?: boolean;
   kindMismatch?: unknown;
   degraded?: number;
+  /** 这批是「原地重问 1 次后拿到提案」的（首次调用失败过）。 */
+  retried?: boolean;
 }
 
 /** compact 通道的计数。 */
@@ -509,7 +511,15 @@ async function commitMergeBatchOp(op: DueOp, box: MergeBox | null | undefined): 
     const reasonKind = box?.kind === 'empty'
       ? 'empty_response'
       : box?.kind === 'reasoning_exhausted' ? 'reasoning_exhausted' : 'parse_fail';
-    markOp(store.db(), op.id, 'pending', `${reasonKind} ${String(box?.summary || '').slice(0, 300)}`, { log: (line: string) => log(cfg, line) });
+    const bumped = markOp(store.db(), op.id, 'pending', `${reasonKind} ${String(box?.summary || '').slice(0, 300)}`, { log: (line: string) => log(cfg, line) });
+    // 失败批照旧回 pending（attempts+1），下一轮重排段按 next_try_at<=now 领到；到 MAX_ATTEMPTS 就 dead。
+    // 日志把「多少条、下轮还捞不捞」写清，别只留一句 parse_fail（2026-11-24 t-mwuaarcz-ere0）
+    const members = Array.isArray(box?.cluster) ? box.cluster.length : 0;
+    log(
+      cfg,
+      `[curate] FAIL batch=${batchLabel.slice(0, 12)} kind=${reasonKind} n=${members} attempts=${bumped?.attempts ?? '-'} `
+        + `status=${bumped?.status || 'pending'} 下轮${bumped?.status === 'dead' ? '不再自动领（判死，等人工）' : '会被重排段领到'}`,
+    );
     return { failed: reasonKind };
   }
   const ops = Array.isArray(answer.ops) ? answer.ops : [];
@@ -548,7 +558,15 @@ async function commitMergeBatchOp(op: DueOp, box: MergeBox | null | undefined): 
     ],
   }));
   markOp(store.db(), op.id, acted ? 'done' : 'pending', acted ? null : 'noop', { log: (line: string) => log(cfg, line) });
-  return { acted, applied };
+  // 2026-11-24（t-mwuaarcz-ere0）：这批是原地重问过才拿到的提案就单列（retried / retry_kind），
+  // 上层收尾把「成功 / 重试后成功 / 失败」分开数，别把重试混进首次成功里
+  const retryCount = Number(answer.retries?.empty || 0) + Number(answer.retries?.parse || 0)
+    + Number(answer.retries?.reasoning || 0);
+  return {
+    acted,
+    applied,
+    ...(retryCount > 0 ? { retried: true } : {}),
+  };
 }
 
   return {

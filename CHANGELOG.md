@@ -2,6 +2,14 @@
 
 本插件的历史改动。日期用绝对日期，一条改动一行说明「改了什么、为什么」。
 
+## 未发布
+
+### 修复
+
+- **meta.rows 跟着真实行数走**（t-mwuaarcz-ere0）：以前只有 `migrate-jsonl-to-sqlite` / `rebuild_vectors` 两个一次性写者，值取的是**向量条数**，运行时写记忆从不更新——运行库 17855 条正文、meta.rows 还停在 4798（建库那天）。现在口径改成 `meta.rows = SELECT count(*) FROM memories`：`store/rows.ts` 的 `upsertRow` 在写事务里同步，并打 `meta.rows_basis='memories'`；`store/schema.ts` 的 `syncMetaRowsOnBoot` 启动时对账，陈旧打 `meta.rows 陈旧，已校准` WARN 并校准回真值。检索不依赖它（KNN 用 vec_map 现算），修的是审计与迁移校验口径。
+- **curate 解析失败不再算「成功」、同批同输入重试 1 次**（t-mwuaarcz-ere0）：池收尾的「成功」以前数的是 commit 正常返回（`pool.landed`），而 parse_fail 只把 op 放回 pending 就正常返回，12:30 那轮「59 成功」里混了 2 批 8 条失败批。现在 `ChannelPool` 单列 `failedOps`，收尾行拆成 `成功 / 失败(没落成) / 失败`，并另打一行 `[curate] 计数 成功 … 重试后成功 … 失败 … 失败批已回队待下一轮重排 …`；`merge()` 对空响应 / 撞墙 / 解析失败在**同批同输入**上原地重问 1 次（prompt 不变），成功后 `retries.<kind>+1` 记作「重试后成功」；两轮都失败落 `pending_ops`（attempts+1），日志 `[merge] FAIL batch=… n=… kind=… raw200=<模型返回前 200 字>`、`[curate] FAIL … 下轮会被重排段领到`。`call_fail` 不原地重试。
+- **测试**：874 条全绿（改前 866；新增 `test/meta-rows.test.mjs` 3 条、`test/curate-parse-fail.test.mjs` 3 条，另有若干处「不原地重试」旧断言随新策略更新）。
+
 ## 1.0.0（2026-11-15）
 
 全量 TypeScript 重写后的第一个大版本：`src/**/*.ts` 是唯一源码，`lib/` 从手写源码目录变成构建产物，并随包发布 `.d.ts` 声明；运行行为与 0.6.0 逐行对拍，没有变化。v0.6.0 之后到本版发布前有 42 条未打 tag 的提交（`git log --oneline v0.6.0..v1.0.0 | wc -l` = 42），按「历史漏打不补」的规矩不补中间 tag，一并归入本版。全量 `node --test test/` 638 条全绿。

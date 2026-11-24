@@ -33,6 +33,8 @@ export interface PoolState {
   batches: number;
   claimed: number;
   landed: number;
+  /** commit 正常返回、但业务上没落成（返回里带 failed 的，例如 curate 的 parse_fail 回队）。 */
+  failedOps: number;
   failed: number;
   dead: number;
   peakRunning: number;
@@ -168,6 +170,7 @@ export class ChannelPool {
     batches: 0,
     claimed: 0,
     landed: 0,
+    failedOps: 0,
     failed: 0,
     dead: 0,
     peakRunning: 0,
@@ -275,8 +278,12 @@ export class ChannelPool {
       const apply = () => (got.ok ? this.#commit!(rows[i], got.box, i) : this.#release!(rows[i], got.error, i));
       try {
         out = this.#writeLock ? await this.#writeLock(apply) : await apply();
-        if (got.ok) state.landed += 1;
-        else state.failed += 1;
+        // 2026-11-24（t-mwuaarcz-ere0）：commit 返回 {failed} 是「业务没落成」（本次 run 只用来记数——
+        // 以前这类批也加进 landed，curate 收尾才把 parse_fail 的批算成「成功」）。landed 只数真落成的。
+        const failedOut = Boolean(out) && Boolean((out as { failed?: unknown }).failed);
+        if (!got.ok) state.failed += 1;
+        else if (failedOut) state.failedOps += 1;
+        else state.landed += 1;
         if (out && out.dead) state.dead += 1;
       } catch (error) {
         state.failed += 1;

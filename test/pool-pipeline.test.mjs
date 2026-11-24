@@ -210,7 +210,7 @@ test('pool 模式：6 个文件全部入库，ingest 池收口，逐文件日志
 
   const log = sleepLog(env.cfg);
   assert.match(log, /\[pool\] 轮开始 mode=pool ingest=3\/3/);
-  assert.match(log, /\[pool:ingest\] 并发 3 路 条 6 成功 6 失败 0/);
+  assert.match(log, /\[pool:ingest\] 并发 3 路 条 6 成功 6 失败\(没落成\) 0 失败 0/);
   assert.equal((log.match(/\[ingest\] file=session-\d+\.jsonl ok=\d+ ms=\d+/g) || []).length, 6, '逐文件日志要 6 行');
   // 每次模型调用都要留一行 usage（成功路径也记），12:30 那轮 0 条 usage 就是这么漏的
   assert.match(log, /\[usage\] site=sleep:askModel provider=fake model=fake in=\S+ out=\S+ cacheRead=\S+ .* ok=1/);

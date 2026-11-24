@@ -156,7 +156,7 @@ test('空动作：有效 noop 写 organizeCache，不落 pending，下一轮命�
   assert.equal(active.length, 3, '明确不动，一条记忆都不许改');
 });
 
-test('解析失败：attempts 每轮累加，到第 5 次判死（不再无限重试）', async () => {
+test('解析失败：attempts 每轮累加，到第 5 次判死（每轮只问一遍，不无限重试）', async () => {
   const { store, cfg, dbPath } = makeStore();
   const broken = () => [
     { type: 'text-delta', text: '不是 JSON' },
@@ -175,7 +175,8 @@ test('解析失败：attempts 每轮累加，到第 5 次判死（不再无限�
   assert.match(rows[0].last_error, /^parse_fail /, 'last_error 带摘要前缀');
   assert.match(rows[0].last_error, /finish=stop/);
   assert.match(rows[0].last_error, /raw=|tool=|text=/, '原文片段要留进 last_error');
-  assert.equal(llm.calls.length, 5, '每轮只问一次（不再原地重试），同一轮也不重复问');
+  // 2026-11-24（t-mwuaarcz-ere0）：每轮 = 首问 1 次 + 同批同输入重问 1 次；attempts 仍每轮只 +1
+  assert.equal(llm.calls.length, 10, '每轮原地重问 1 次（5 轮 × 2），同一轮不重复问第三次');
   assert.deepEqual(Object.keys(readState(cfg).organizeCache || {}), []);
 });
 
