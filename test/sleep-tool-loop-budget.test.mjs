@@ -113,16 +113,64 @@ test('累计预算：超阈值后旧工具结果只留片段，最近一轮与�
   assert.ok(logs.some((line) => line.startsWith('[sleep] 工具上下文预算汇总 ') && /压缩=\d+/.test(line)));
 });
 
-test('定向查证：第一轮后注入 start、第 3 轮后注入 wrap，各只一次', async () => {
+test('定向查证：start 进首轮 user message，第 3 轮后注入 wrap，各只一次', async () => {
   const { model, seen } = harness();
   await model.askModel('对话记录', existing, 'low');
   const allUser = seen.map((messages) => messages
     .filter((m) => m.role === 'user')
     .map((m) => m.content[0].text)
     .filter((t) => t.includes('定向查证')));
-  assert.deepEqual(allUser.map((x) => x.length), [0, 1, 1, 2], 'start 一次、wrap 一次');
-  assert.match(allUser[1][0], /定向查证：先在 3 轮里只查最可疑的 1-3 条/);
+  // 2026-11-25（t-mwufux05-kykx）：start 挪进首轮 user message——以前要等第一轮工具结果返回，
+  // 模型第一轮往往已把候选一口气翻完。所以第 1 轮请求就带着，之后不再重复注入。
+  assert.deepEqual(allUser.map((x) => x.length), [1, 1, 1, 2], 'start 首轮就在、wrap 一次');
+  assert.match(allUser[0][0], /定向查证：先在 3 轮里只查最可疑的 1-3 条/);
   assert.match(allUser[3][1], /定向查证轮次已到（3 轮）/);
+  // start 提示和候选 listing 同一条 user message：listing 在前，提示在后
+  assert.match(allUser[0][0], /现有记忆：[\s\S]*id=m-1[\s\S]*定向查证：先在 3 轮里/);
+});
+
+/** 分簇整理（askCluster）走同一份首轮口径：start 在首轮，wrap 在轮次用完后。 */
+function clusterScript() {
+  return [
+    [toolCall('c1', '树莓派')],
+    [toolCall('c2', '温度')],
+    [toolCall('c3', '路径')],
+    [{ type: 'text-delta', text: '{"merge":[],"update":[],"archive":[]}' }],
+  ];
+}
+
+test('askCluster 同步：start 进首轮 user message，轮次用完补 wrap，各只一次', async () => {
+  const seen = [];
+  const model = createModelCalls({
+    ctx: { get: (name) => (name === 'llm' ? fakeLlm(clusterScript(), seen) : undefined) },
+    store: { listAll: () => [], recall: async () => recallItems('cluster') },
+    cfg: { provider: 'test', model: 'test' },
+    log: () => {},
+    lint: {},
+  });
+  await model.askCluster([{ id: 'm-1', type: 'world', text: '树莓派温度 45 度' }]);
+  const allUser = seen.map((messages) => messages
+    .filter((m) => m.role === 'user')
+    .map((m) => m.content[0].text)
+    .filter((t) => t.includes('定向查证')));
+  assert.deepEqual(allUser.map((x) => x.length), [1, 1, 1, 2], 'start 首轮就在、wrap 一次');
+  assert.match(allUser[0][0], /定向查证：先在 3 轮里/);
+  assert.match(allUser[3][1], /定向查证轮次已到（3 轮）/);
+});
+
+test('askCluster 关掉定向查证：首轮不拼提示', async () => {
+  const seen = [];
+  const model = createModelCalls({
+    ctx: { get: (name) => (name === 'llm' ? fakeLlm(clusterScript(), seen) : undefined) },
+    store: { listAll: () => [], recall: async () => recallItems('cluster') },
+    cfg: { provider: 'test', model: 'test', sleepToolCheck: { enabled: false } },
+    log: () => {},
+    lint: {},
+  });
+  await model.askCluster([{ id: 'm-1', type: 'world', text: '树莓派温度 45 度' }]);
+  for (const messages of seen) {
+    assert.equal(messages.some((m) => JSON.stringify(m).includes('定向查证')), false);
+  }
 });
 
 test('两个开关都关：消息体与改前一致（无压缩、无定向查证提示）', async () => {

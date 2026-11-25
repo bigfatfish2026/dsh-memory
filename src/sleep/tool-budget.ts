@@ -11,8 +11,8 @@
  *      最新一条工具结果永远保留原文；已经压过的条目不重算（幂等），这样上一轮发过的
  *      消息不会被反复改写，前缀缓存只在「这一轮新压掉的那一条」处断开。
  *      只改 role='tool' 的消息，候选 listing（user 首条）与顺序一个字不碰。
- *   ② buildToolCheckHint：定向查证的两条 user 提示——先只查最可疑的 1-3 条，
- *      轮次用完后只有会改变归因/状态的补查才做。开关关掉就不注入，
+ *   ② buildToolCheckHint：定向查证的两条 user 提示——先只查最可疑的 1-3 条（start 进首轮 user
+ *      message），轮次用完后只有会改变归因/状态的补查才做。开关关掉就不注入，
  *      消息体与加这层之前逐字节一致。
  */
 import { estimateTokens } from '../token-window.js';
@@ -376,7 +376,8 @@ export function compactToolHistory(
 
 /**
  * 定向查证的提示文本。
- * start：第一轮工具结果之后注入一次，要求先查最可疑的 1-3 条；
+ * start：首轮 user message 里就带上（2026-11-25，t-mwufux05-kykx：以前要等第一轮工具结果
+ *        返回才注入，模型第一轮往往已经把候选一口气翻完，提示来晚了），要求先查最可疑的 1-3 条；
  * wrap：定向轮次用完后注入一次，之后只做会改变归因/状态的补查。
  */
 export function buildToolCheckHint(phase: 'start' | 'wrap', cfg: ToolCheckCfg): string {
