@@ -79,7 +79,7 @@ async function askModel(transcript: string, existing: MemoryView[], effort: unkn
       return `id=${m.id} | type=${m.type}${conf}${date}${ents} | tags=${(m.tags || []).join(',')} | ${m.text}`;
     })
     .join('\n');
-  const prompt = [
+  let prompt = [
     '现有记忆：',
     listing || '（空）',
     '',
@@ -89,6 +89,14 @@ async function askModel(transcript: string, existing: MemoryView[], effort: unkn
   ].join('\n');
 
   const useTools = cfg.sleepTools !== false;
+  // 累计工具上下文预算：同一个文件（一次 askModel）多轮往返共用一份。
+  // 旧轮工具结果超过阈值后不再原文重发，只留带出处的相关片段；候选 listing 与顺序不动。
+  const budgetCfg = toolBudgetCfgOf(cfg.sleepToolBudget);
+  const checkCfg = toolCheckCfgOf(cfg.sleepToolCheck);
+  // 定向查证 start 提示：2026-11-25 起进首轮 user message（以前等第一轮工具结果返回才注入，
+  // 模型第一轮往往已把候选一口气翻完，提示来晚了）。工具直接关掉时不拼——那时「先用工具查」是空话。
+  const startHinted = useTools && checkCfg.enabled && checkCfg.rounds > 0;
+  if (startHinted) prompt += `\n\n${buildToolCheckHint('start', checkCfg)}`;
   const msgs: ChatMessage[] = [{ role: 'user', content: [{ type: 'text', text: prompt }] }];
   let out = '';
   const seen: string[] = [];
@@ -97,14 +105,9 @@ async function askModel(transcript: string, existing: MemoryView[], effort: unkn
   // 循环只在模型不再调工具时结束；原地转圈/无新信息由活性守卫中断（src/agent-loop.ts）。
   const guard = createToolLoopGuard({ log: (line: string) => log(cfg, line), label: 'sleep:askModel' } as unknown as { label?: string });
   let toolsOpen = useTools;
-  // 2026-11-23：同一个文件（一次 askModel）多轮往返共用一份累计工具上下文预算。
-  // 旧轮工具结果超过阈值后不再原文重发，只留带出处的相关片段；候选 listing 与顺序不动。
-  const budgetCfg = toolBudgetCfgOf(cfg.sleepToolBudget);
-  const checkCfg = toolCheckCfgOf(cfg.sleepToolCheck);
   const focus = focusTermsOf(existing);
   let toolRounds = 0;
   let compactedTotal = 0;
-  let startHinted = false;
   let wrapHinted = false;
   for (;;) {
     // 发请求前先把旧轮工具结果压进预算；已压过的不重算（幂等），前缀缓存不会每轮被改写
@@ -175,19 +178,11 @@ async function askModel(transcript: string, existing: MemoryView[], effort: unkn
         source: { kind: 'user' },
       });
     }
-    // 定向查证（2026-11-23）：第一轮工具结果后先把火力集中到最可疑的几条；轮次用完后
-    // 只给「会改变归因/状态」的补查开口子。开关关掉时这两条提示都不注入，消息体与改前一致。
+    // 定向查证（2026-11-23）：start 提示已在首轮 user message 里；这里只管轮次用完后
+    // 的收口——只给「会改变归因/状态」的补查开口子。开关关掉时这条提示不注入，消息体与改前一致。
     if (!tripped) {
       toolRounds += 1;
       const hintRounds = checkCfg.enabled ? checkCfg.rounds : 0;
-      if (hintRounds > 0 && !startHinted) {
-        startHinted = true;
-        msgs.push({
-          role: 'user',
-          content: [{ type: 'text', text: buildToolCheckHint('start', checkCfg) }],
-          source: { kind: 'user' },
-        });
-      }
       if (hintRounds > 0 && !wrapHinted && toolRounds >= hintRounds) {
         wrapHinted = true;
         msgs.push({
@@ -214,12 +209,22 @@ async function askCluster(cluster: MemoryView[], feedback = ''): Promise<string>
     })
     .join('\n');
   const useTools = cfg.sleepTools !== false;
+  // 定向查证：与 askModel 同一口径，start 提示进首轮 user message（2026-11-25），
+  // 轮次用完后再补一条收口提示。开关关掉时不拼、不注入，消息体与加这层之前一致。
+  const checkCfg = toolCheckCfgOf(cfg.sleepToolCheck);
+  const hintRounds = useTools && checkCfg.enabled ? checkCfg.rounds : 0;
+  const startHint = hintRounds > 0 ? buildToolCheckHint('start', checkCfg) : '';
   // 每个簇从头到尾用同一份 msgs：查过的东西留在上下文里，后面几轮和收尾都能看见
   const msgs: ChatMessage[] = [{
     role: 'user',
-    content: [{ type: 'text', text: `这一批记忆：\n${listing}${feedback ? `\n\n${feedback}` : ''}` }],
+    content: [{
+      type: 'text',
+      text: `这一批记忆：\n${listing}${feedback ? `\n\n${feedback}` : ''}${startHint ? `\n\n${startHint}` : ''}`,
+    }],
   }];
   let out = '';
+  let toolRounds = 0;
+  let wrapHinted = false;
   // 2026-11-14：工具调用次数不设上限（toolRounds 2..5 删了）。
   // 收敛靠模型自己停手 + 活性守卫（同工具同参连续 3 次 / 连续 20 次无新信息）。
   const guard = createToolLoopGuard({ log: (line: string) => log(cfg, line), label: 'sleep:askCluster' } as unknown as { label?: string });
@@ -277,6 +282,18 @@ async function askCluster(cluster: MemoryView[], feedback = ''): Promise<string>
         }],
         source: { kind: 'user' },
       });
+    }
+    // 定向查证轮次收口（与 askModel 同一口径）：只给「会改变归因/状态」的补查开口子。
+    if (!tripped) {
+      toolRounds += 1;
+      if (hintRounds > 0 && !wrapHinted && toolRounds >= hintRounds) {
+        wrapHinted = true;
+        msgs.push({
+          role: 'user',
+          content: [{ type: 'text', text: buildToolCheckHint('wrap', checkCfg) }],
+          source: { kind: 'user' },
+        });
+      }
     }
   }
   return out;

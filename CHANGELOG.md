@@ -4,6 +4,13 @@
 
 ## 未发布
 
+### 改动
+
+- **定向查证 start 提示提前进首轮**（t-mwufux05-kykx；来源是任务书，不是 `plans/backlog-bl-mwuf10gc-a948.md`——该文档全文没有「定向查证」这一项）：以前 `buildToolCheckHint('start')` 要等第一轮工具结果返回才作为独立 user 消息注入，模型第一轮往往已经把候选一口气翻完，提示来晚了。现在 `src/sleep/model-calls.ts` 的 `askModel` 把它拼进首轮 user message 的 prompt 末尾（候选 listing 在前、提示在后），`askCluster` 同样拼到首轮；`startHinted` 保留，只防重复注入；wrap 收口提示位置不变。`cfg.sleepTools === false` 或 `sleepToolCheck.enabled=false` / `rounds=0` 时一律不拼，消息体与改前逐字节一致。文案本体没改（`src/sleep/tool-budget.ts` 只更新注释）。
+- **候选上限 K 只有 `sleepCandidateCap` 一个来源**（t-mwufux05-kykx）：`src/sleep/env.ts` 把口径钉在注释里——`DEFAULT_MEMORY_CANDIDATE_CAP`=120 就是方案文档说的 K=120，读坏退 `MEMORY_CANDIDATE_CAP`=300，全链没有第二处硬编码 K；`pickCandidates` 的 `cap` 由调用方传，保底 quota 随 `cap` 按 30% 算；装了不到 cap 条是正常的（token 预算先撞上就少带，不硬凑 120）。行为未变，只补注释与文档；`test/sleep-memory-texts.test.mjs` 补两条钉住（cap=7/1 照办、池子不够不补凑）。
+- **测试**：890 条全绿（改前 886；`test/sleep-tool-loop-budget.test.mjs` 的 start 注入点断言随口径更新，另新增 askCluster 两条；`test/sleep-memory-texts.test.mjs` 新增两条）。
+- 本条目同时带上 2026-11-24 那轮候选池收口（`sleepVectorTopN` 默认 200、近期兜底 7→1 天、实体命中拿余弦分）此前未提交的部分——它们落在同一批文件里。
+
 ### 修复
 
 - **meta.rows 跟着真实行数走**（t-mwuaarcz-ere0）：以前只有 `migrate-jsonl-to-sqlite` / `rebuild_vectors` 两个一次性写者，值取的是**向量条数**，运行时写记忆从不更新——运行库 17855 条正文、meta.rows 还停在 4798（建库那天）。现在口径改成 `meta.rows = SELECT count(*) FROM memories`：`store/rows.ts` 的 `upsertRow` 在写事务里同步，并打 `meta.rows_basis='memories'`；`store/schema.ts` 的 `syncMetaRowsOnBoot` 启动时对账，陈旧打 `meta.rows 陈旧，已校准` WARN 并校准回真值。检索不依赖它（KNN 用 vec_map 现算），修的是审计与迁移校验口径。
