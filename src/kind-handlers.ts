@@ -43,6 +43,8 @@ export const KIND_DEFS: readonly KindDef[] = Object.freeze([
   { kind: 'resolve_pending_names', channel: 'compact', pool: 'compact', maxAttempts: 5 },
   // S5 观测：每周一行人物指标进 memory_person_metrics.log。纯读，weekly dedupe key 保证一周一次。
   { kind: 'person_metrics', channel: 'compact', pool: 'compact', maxAttempts: 5 },
+  // S8 派生边：co-player 周级全量重算（person_plays + sbi speaker 对），纯本地、只读 sbi。
+  { kind: 'co_player_recalc', channel: 'compact', pool: 'compact', maxAttempts: 5 },
   // entity_extract 单独一张表、单独一个 10 分钟 tick 池
   { kind: 'entity_extract', channel: 'entity', pool: 'entity', maxAttempts: 3 },
 ]);

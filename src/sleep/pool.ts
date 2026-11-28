@@ -8,6 +8,8 @@ import { resolvePendingNames, scanPendingNameIssues } from '../person-maintain.j
 import { scanRelationSuspects } from '../person-relation.js';
 import type { PendingResolveResult } from '../person-maintain.js';
 import { computePersonMetrics, formatPersonMetrics, writePersonMetrics, weekKeyOf } from '../person-metrics.js';
+import { recalcCoPlayer } from '../person-co-player.js';
+import type { CoPlayerRecalcResult } from '../person-co-player.js';
 import { createChannelPool, runListPool } from '../pool.js';
 import { kindsOfPool } from '../kind-handlers.js';
 import { merge as askMergeOps, validateOps, groupOpsOf } from '../agents/merge.js';
@@ -113,6 +115,8 @@ export interface CompactStats {
   pendingNames?: PendingResolveResult;
   /** S5：本周指标落盘路径（空串 = 没写）。 */
   metricsFile?: string;
+  /** S8：co-player 全量重算的账。 */
+  coPlayer?: CoPlayerRecalcResult;
 }
 
 /** planPoolQueues 的计数。 */
@@ -129,6 +133,8 @@ export interface PlanCounts {
   /** S5：本轮入队的待审名字重算 / 周指标（1 条各算 1）。 */
   pendingNames?: number;
   metrics?: number;
+  /** S8：本轮入队的 co-player 周级重算（1 条）。 */
+  coPlayer?: number;
   funnel?: unknown;
 }
 
@@ -254,6 +260,25 @@ function startCompactPool({ dryRun, db, writeLock = null }: { dryRun: boolean; d
           markOp(db, op.id, 'done', null, { log: (line: string) => log(cfg, line) });
         }
         local = 1;
+      } else if (op.kind === 'co_player_recalc') {
+        // S8：co-player 周级全量重算。先删 derived 旧边再插，单事务幂等。
+        // 失败只记日志 + 把这一条放回 pending（attempts+1），池继续领下一件活，不拖整轮。
+        try {
+          const co = recalcCoPlayer(db, {
+            sbiDbPath: cfg.sbiDbPath || '',
+            storePath: cfg.storePath,
+            dryRun,
+            log: (line: string) => log(cfg, line),
+          });
+          stats.coPlayer = co;
+          local = Math.max(1, co.inserted);
+          if (!dryRun) markOp(db, op.id, 'done', null, { log: (line: string) => log(cfg, line) });
+        } catch (error) {
+          const reason = shortErr(error);
+          log(cfg, `[co-player] 重算失败 op=${op.id}：${reason}`);
+          local = 1;
+          if (!dryRun) markOp(db, op.id, 'pending', reason, { log: (line: string) => log(cfg, line) });
+        }
       } else {
         const out = await replayPendingOps({ dryRun, onlyOps: [op] as unknown as DueOp[] });
         stats.replay[op.kind] = out[op.kind] || null;
@@ -394,6 +419,11 @@ function planPoolQueues(db: DatabaseSync, { dryRun, lastSleepAt }: { dryRun: boo
     dryRun, log: (line: string) => log(cfg, line),
   });
   out.metrics = 1;
+  // S8：co-player 也是周级整表重算，ISO 周做 dedupe key；跟 person_metrics 同一档节奏。
+  enqueue(db, 'co_player_recalc', `co_player_recalc:${week}`, { week }, {
+    dryRun, reviveDead: true, reviveKeys: ['week'], log: (line: string) => log(cfg, line),
+  });
+  out.coPlayer = 1;
   return out;
 }
 

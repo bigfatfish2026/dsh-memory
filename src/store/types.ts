@@ -255,6 +255,10 @@ export interface StoreConfig {
     writeGate?: boolean;
     writeGateThreshold?: number;
   };
+  /** whois 态度段开关（S9）：默认开，关掉回到一期输出。 */
+  whoisAttitude?: boolean;
+  /** co-player 重算的跑团库路径（S8）：空 = 按 storePath 同级推。 */
+  sbiDbPath?: string;
   [key: string]: unknown;
 }
 
