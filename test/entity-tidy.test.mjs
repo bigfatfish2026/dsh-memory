@@ -455,3 +455,127 @@ test('runEntityTidyPass：apply=true 但 dryRun=true 时零写库（睡觉 dry-r
   assert.equal(Number(db.prepare('SELECT count(*) AS n FROM entity_merge').get().n), 0);
   db.close();
 });
+
+/* ---------- 人物三表：合并搬移与撤回（S3 回填依赖） ---------- */
+
+const PERSON_DDL = `
+CREATE TABLE person_identifiers (id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL, namespace TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT '', key TEXT NOT NULL, source TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 1.0,
+  valid_from TEXT NOT NULL DEFAULT '', valid_to TEXT NOT NULL DEFAULT '', UNIQUE(namespace, scope, key));
+CREATE TABLE person_names (id INTEGER PRIMARY KEY, entity_id INTEGER, scope TEXT NOT NULL, norm TEXT NOT NULL,
+  display TEXT NOT NULL, kind TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '', confidence REAL NOT NULL DEFAULT 0.5,
+  first_seen TEXT, last_seen TEXT);
+CREATE TABLE person_plays (id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL, camp_id TEXT NOT NULL,
+  role_norm TEXT NOT NULL, role_disp TEXT NOT NULL, source TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 0.8);
+CREATE UNIQUE INDEX uq_plays ON person_plays(entity_id, camp_id, role_norm);`;
+
+function freshPersonDb() {
+  const db = freshDb();
+  db.exec(PERSON_DDL);
+  return db;
+}
+
+/** src=2 并进 dst=1；名字一行、饰演一行、硬键一行，另造一条与 dst 撞键的饰演/硬键。 */
+function seedPerson(db) {
+  seed(db);
+  const name = db.prepare(`INSERT INTO person_names(id,entity_id,scope,norm,display,kind,evidence,confidence)
+    VALUES (?,?,?,?,?,?,?,?)`);
+  name.run(501, 1, 'global', 'majsoul watch', 'majsoul watch', 'alias', 'entities:1', 1.0);
+  name.run(502, 2, 'global', 'majsoul_watch', 'majsoul_watch', 'alias', 'entities:2', 1.0);
+  name.run(503, 2, 'c:camp1', '鱼鱼', '鱼鱼', 'speaker', 'speaker:camp1', 0.8);
+  const play = db.prepare(`INSERT INTO person_plays(id,entity_id,camp_id,role_norm,role_disp,source,confidence)
+    VALUES (?,?,?,?,?,?,?)`);
+  play.run(601, 1, 'camp1', '角色a', '角色a', 'speaker', 0.8);
+  play.run(602, 2, 'camp2', '角色b', '角色b', 'pc_player.json', 0.9);
+  play.run(603, 2, 'camp1', '角色a', '角色a', 'speaker', 0.6); // 与 dst 撞 (entity,camp,role)
+  const ident = db.prepare(`INSERT INTO person_identifiers(id,entity_id,namespace,scope,key,source,confidence)
+    VALUES (?,?,?,?,?,?,?)`);
+  ident.run(701, 2, 'sbi:player', '', '玩家甲', 'pc_player.json', 0.9);
+  ident.run(703, 2, 'qq:group', 'G1', 'OPENID_X', 'members.json', 1.0);
+}
+
+function personPlan() {
+  return [{
+    key: 'p1',
+    basis: ['manual'],
+    note: '依据原句：同一人被拆成两条',
+    entities: [
+      { id: 1, norm: 'majsoul-watch', display: 'majsoul-watch', etype: 'person', memCount: 2 },
+      { id: 2, norm: 'majsoul_watch', display: 'majsoul_watch', etype: 'person', memCount: 1 },
+    ],
+    dst: { id: 1, norm: 'majsoul-watch', display: 'majsoul-watch', etype: 'person', memCount: 2 },
+    planned: [{ src: 2, dst: 1, srcName: 'majsoul_watch', dstName: 'majsoul-watch' }],
+    surfaceRows: 1, mountRows: 1, surfaceMoves: 1, mountMoves: 1,
+  }];
+}
+
+test('人物三表：合并搬 names/plays/identifiers，撞键按保留 dst、并 source 取高 confidence', () => {
+  const db = freshPersonDb();
+  seedPerson(db);
+  const out = applyEntityTidy(db, { plan: personPlan(), runId: 'p1' });
+  assert.equal(out.merged, 1);
+  const names = db.prepare('SELECT id,entity_id,norm FROM person_names ORDER BY id').all()
+    .map((r) => `${r.id}|${r.entity_id}|${r.norm}`);
+  assert.deepEqual(names, ['501|1|majsoul watch', '502|1|majsoul_watch', '503|1|鱼鱼'], 'names 全部改指 dst');
+  const plays = db.prepare('SELECT id,entity_id,camp_id,role_norm,source,confidence FROM person_plays ORDER BY id').all()
+    .map((r) => `${r.id}|${r.entity_id}|${r.camp_id}|${r.role_norm}|${r.source}|${r.confidence}`);
+  assert.deepEqual(plays, ['601|1|camp1|角色a|speaker|0.8', '602|1|camp2|角色b|pc_player.json|0.9'],
+    '撞键的 603 并进 601，source 合并、confidence 取高');
+  const idents = db.prepare('SELECT id,entity_id,key,source,confidence FROM person_identifiers ORDER BY id').all()
+    .map((r) => `${r.id}|${r.entity_id}|${r.key}|${r.source}|${r.confidence}`);
+  assert.deepEqual(idents, ['701|1|玩家甲|pc_player.json|0.9', '703|1|OPENID_X|members.json|1'],
+    '硬键随实体改指 dst');
+  const ev = JSON.parse(db.prepare('SELECT evidence FROM entity_merge').get().evidence);
+  assert.equal(ev.judgement, '依据原句：同一人被拆成两条');
+  assert.equal(ev.person.names.length, 3, 'evidence 里要有合并前 names 快照（src 2 行 + dst 1 行）');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM person_names WHERE entity_id=2').get().n, 0);
+  db.close();
+});
+
+test('人物三表：undo 按 evidence 快照把三表原样搬回，src 恢复独立行', () => {
+  const db = freshPersonDb();
+  seedPerson(db);
+  applyEntityTidy(db, { plan: personPlan(), runId: 'p2' });
+  const undo = undoEntityMerge(db);
+  assert.equal(undo.ok, true);
+  assert.equal(undo.restored, 10, 'surface 1 + mount 1 + 人物快照 8（3 names + 3 plays + 2 identifiers）');
+  const names = db.prepare('SELECT id,entity_id,norm FROM person_names ORDER BY id').all()
+    .map((r) => `${r.id}|${r.entity_id}|${r.norm}`);
+  assert.deepEqual(names, ['501|1|majsoul watch', '502|2|majsoul_watch', '503|2|鱼鱼']);
+  const plays = db.prepare('SELECT id,entity_id,camp_id,role_norm,source,confidence FROM person_plays ORDER BY id').all()
+    .map((r) => `${r.id}|${r.entity_id}|${r.camp_id}|${r.role_norm}|${r.source}|${r.confidence}`);
+  assert.deepEqual(plays, ['601|1|camp1|角色a|speaker|0.8', '602|2|camp2|角色b|pc_player.json|0.9', '603|2|camp1|角色a|speaker|0.6'],
+    'undo 要把并掉的行按原 id/原值拆回来');
+  const idents = db.prepare('SELECT id,entity_id,key,source,confidence FROM person_identifiers ORDER BY id').all()
+    .map((r) => `${r.id}|${r.entity_id}|${r.key}|${r.source}|${r.confidence}`);
+  assert.deepEqual(idents, ['701|2|玩家甲|pc_player.json|0.9', '703|2|OPENID_X|members.json|1']);
+  db.close();
+});
+
+test('人物三表：老库没有 person_* 时合并照旧，不因缺表跳过', () => {
+  const db = freshDb(); // 只有基础三表
+  seed(db);
+  const out = applyEntityTidy(db, { plan: personPlan(), runId: 'p3' });
+  assert.equal(out.merged, 1, '缺人物表也要能合并 surface/mount');
+  assert.equal(db.prepare('SELECT status FROM entities WHERE id=2').get().status, 'merged');
+  db.close();
+});
+
+test('外层事务裹整批合并：调用方 BEGIN 后 apply/undo 走 SAVEPOINT，不重复 BEGIN', () => {
+  const db = freshPersonDb();
+  seedPerson(db);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const out = applyEntityTidy(db, { plan: personPlan(), runId: 'p4' });
+    assert.equal(out.merged, 1);
+    const undo = undoEntityMerge(db);
+    assert.equal(undo.ok, true);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  assert.equal(db.prepare('SELECT status FROM entities WHERE id=2').get().status, 'active', '整批提交后状态可查');
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM person_names WHERE entity_id=2').get().n), 2, '撤完 persons 回 src=2');
+  db.close();
+});
