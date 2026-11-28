@@ -143,6 +143,30 @@ test('resolvePendingNames dryRun 只算不写', () => {
   assert.equal(db.prepare('SELECT count(*) AS n FROM person_names WHERE entity_id IS NULL').get().n, before);
 });
 
+test('P0-7 外层事务里重算待审名字：不重复 BEGIN，失败只回滚重算这一段', () => {
+  const db = makeDb();
+  db.exec('BEGIN IMMEDIATE');
+  db.exec("INSERT INTO meta(key,value) VALUES('outer_marker','1')");
+  const out = resolvePendingNames(db, { now: Date.now() });
+  assert.equal(out.resolved, 1);
+  db.exec('COMMIT');
+  assert.equal(String(db.prepare("SELECT value FROM meta WHERE key='outer_marker'").get().value), '1',
+    '外层事务的写入要跟重算一起提交');
+
+  // 写失败时只回滚重算这一段，外层事务还能继续用
+  const db2 = makeDb();
+  db2.exec(`CREATE TRIGGER boom BEFORE UPDATE ON person_names WHEN NEW.entity_id IS NOT NULL
+    BEGIN SELECT RAISE(ABORT,'boom'); END;`);
+  db2.exec('BEGIN IMMEDIATE');
+  db2.exec("INSERT INTO meta(key,value) VALUES('outer_marker2','1')");
+  assert.throws(() => resolvePendingNames(db2, { now: Date.now() }), /boom/);
+  assert.equal(db2.isTransaction, true, '外层事务不许被这次失败一起回滚');
+  db2.exec('COMMIT');
+  assert.equal(String(db2.prepare("SELECT value FROM meta WHERE key='outer_marker2'").get().value), '1');
+  db.close();
+  db2.close();
+});
+
 test('scanPendingNameIssues：四类各报一条，只读不写', () => {
   const db = makeDb();
   const before = db.prepare('SELECT count(*) AS n FROM person_names').get().n;
