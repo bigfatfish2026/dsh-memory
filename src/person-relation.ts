@@ -313,6 +313,41 @@ export function liveRelationsOf(db: DatabaseSync, entityId: number, { limit = 20
   return edges.sort((a, b) => rank(b) - rank(a)).slice(0, Math.max(0, limit));
 }
 
+/** whois 关系段一屏上限（§7.5 老口径「与鱼鱼 2 条 + 与其他人 3 条」合成一档）。 */
+export const WHOIS_RELATION_LIMIT = 5;
+
+/** 边在「某人」视角下的另一端是谁：src 是本人取 dst，否则取 src。 */
+export function relationPeerOf(edge: RelationEdge, viewerEntityId: number): string {
+  const me = Number(viewerEntityId);
+  if (edge.srcEntityId === me) {
+    return edge.dstEntityId !== null ? (edge.dstDisplay || String(edge.dstEntityId)) : (edge.dstLabel || '?');
+  }
+  return edge.srcDisplay || String(edge.srcEntityId);
+}
+
+/**
+ * whois 里的一行：前缀是「与 <对方 display>：」，不再一律写「与鱼鱼」。
+ * 箭头按本人视角：→ 本人指向对方，← 对方指向本人，↔ 无向；场合与 asserted/derived 标记照旧。
+ */
+export function formatRelationForViewer(edge: RelationEdge, viewerEntityId: number): string {
+  const peer = relationPeerOf(edge, viewerEntityId);
+  const arrow = edge.direction === 'undirected' ? '↔' : (edge.srcEntityId === Number(viewerEntityId) ? '→' : '←');
+  const mark = edge.source === 'asserted'
+    ? `[asserted]（${edge.evidence[0] || '缺证据'}）`
+    : edge.source === 'derived' ? '[derived]' : `[${edge.source}]`;
+  const at = edge.scope && edge.scope !== 'global' ? ` @ ${edge.scope}` : '';
+  return `与 ${peer}：${edge.kindLabel}${arrow}${at} ${mark}`;
+}
+
+/** 关系段截断：显示前 limit 行，其余折成「还有 N 条」（渲染与测试共用一处口径）。 */
+export function sliceRelationLines(
+  lines: string[],
+  limit = WHOIS_RELATION_LIMIT,
+): { shown: string[]; remaining: number } {
+  const shown = lines.slice(0, Math.max(0, limit));
+  return { shown, remaining: Math.max(0, lines.length - shown.length) };
+}
+
 /** 一条边给人看的写法：Anri —GM 带的团→ 鱼鱼 @ c:sky-post [asserted]（m_xxx）。 */
 export function formatRelationEdge(edge: RelationEdge): string {
   const arrow = edge.direction === 'undirected' ? '↔' : '→';

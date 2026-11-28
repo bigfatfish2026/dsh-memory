@@ -23,6 +23,7 @@ import { normalizeEntity } from '../lib/shared/entity-normalize.js';
 import { RELATION_DDL } from '../scripts/apply-person-schema.mjs';
 import {
   RELATION_KINDS, recordRelation, liveRelationsOf, scanRelationSuspects, formatRelationEdge,
+  formatRelationForViewer, sliceRelationLines, WHOIS_RELATION_LIMIT,
 } from '../lib/person-relation.js';
 
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
@@ -121,6 +122,40 @@ test('recordRelation：幂等、dst_label、字典校验、角色端点拦截（
   assert.match(formatRelationEdge(edges[0]), /主人-从属/);
   assert.match(formatRelationEdge(edges[0]), /\[asserted\]（m_1）/);
   db.close();
+});
+
+test('whois 关系行前缀：与 <对方 display>，不再一律写「与鱼鱼」', () => {
+  const db = makeDb();
+  seedPeople(db);
+  db.prepare("INSERT INTO entities(id,norm,display,etype,mem_count) VALUES(141,?, 'Jellyfish也是鱼', 'person', 2)").run(norm('Jellyfish也是鱼'));
+  const mk = (src, dst, kind, evidence, conf, scope = 'g:GROUPX') => recordRelation(db, {
+    srcEntityId: src, dstEntityId: dst, kind, scope, source: 'asserted', confidence: conf, evidence,
+  });
+  mk(102, 1, 'group-owner', ['m_owner', '主群群主是 Anri'], 0.7);
+  mk(1, 99, 'master-servant', ['m_master', '主人'], 0.9);
+  recordRelation(db, {
+    srcEntityId: 1, dstEntityId: 141, kind: 'co-player', scope: 'c:giraffe-case',
+    source: 'derived', confidence: 0.4, evidence: ['giraffe-case'],
+  });
+
+  const juliaEdges = liveRelationsOf(db, 1);
+  const byKind = (kind) => juliaEdges.find((e) => e.kind === kind);
+  assert.match(formatRelationForViewer(byKind('group-owner'), 1), /^与 Anri：群主-群友/);
+  assert.match(formatRelationForViewer(byKind('master-servant'), 1), /^与 鱼鱼：主人-从属/);
+  assert.match(formatRelationForViewer(byKind('co-player'), 1), /^与 Jellyfish也是鱼：同团玩家↔/);
+  const anriEdge = liveRelationsOf(db, 102).find((e) => e.kind === 'group-owner');
+  assert.match(formatRelationForViewer(anriEdge, 102), /^与 Julia：群主-群友/, '同一行换视角前缀跟着换');
+  db.close();
+});
+
+test('whois 关系段截断：最多 5 条，其余折成剩余条数', () => {
+  const lines = Array.from({ length: 7 }, (_, i) => `与 P${i}：同团玩家↔ @ c:x [derived]`);
+  const { shown, remaining } = sliceRelationLines(lines);
+  assert.equal(shown.length, WHOIS_RELATION_LIMIT);
+  assert.equal(WHOIS_RELATION_LIMIT, 5);
+  assert.equal(remaining, 2);
+  assert.deepEqual(shown, lines.slice(0, 5), '按传入顺序取前 5 条');
+  assert.equal(sliceRelationLines(lines.slice(0, 3)).remaining, 0, '不足上限不报剩余');
 });
 
 test('夜间待审：活边端点是角色 / person 实体只在角色名集合，各报一类', () => {

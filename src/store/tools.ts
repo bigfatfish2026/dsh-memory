@@ -9,7 +9,7 @@ import { assertMayWrite } from '../write-guard.js';
 import { needsSplitText, clampLogLine } from '../text-limit.js';
 import { enqueueSplitItem } from '../split-queue.js';
 import { observationEvidence } from './observation-records.js';
-import { liveRelationsOf, formatRelationEdge } from '../person-relation.js';
+import { liveRelationsOf, formatRelationForViewer, sliceRelationLines, WHOIS_RELATION_LIMIT } from '../person-relation.js';
 import { scopeOfSession, sessionIdOf } from '../shared/scope.js';
 import { scopeKindOf } from '../shared/scope.js';
 import { normalizeType } from './types.js';
@@ -518,7 +518,7 @@ interface EntityIdentityOut {
   aliases: AliasOut[];
   openids: Array<{ namespace: string; scope: string; short: string }>;
   plays: Array<{ camp: string; role: string }>;
-  /** 关系边（§7.5）：一行一条，已按权重×置信排好；asserted 带记忆 id。 */
+  /** 关系边（§7.5）：一行一条「与 <对方>：…」，已按权重×置信排好；asserted 带记忆 id。 */
   relations: Array<{ text: string; source: string; kind: string }>;
   memCount: number;
   candidates?: Array<{ display: string; scope: string; memCount: number; chosen: boolean }>;
@@ -699,12 +699,15 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
               head.push(`  饰演 ${camps} 个团 / ${id.plays.length} 个角色：${plays}${id.plays.length > 20 ? ` 等 ${id.plays.length} 个` : ''}`);
             }
             if (id.relations.length) {
-              // §7.5：先答「与鱼鱼」，再列「与其他人」最多 3 条；每行带场合与 [asserted]/[derived]。
-              const withFish = id.relations.filter((r) => r.kind !== 'attitude' || r.text.includes('鱼鱼'));
-              const others = id.relations.filter((r) => !withFish.includes(r)).slice(0, 3);
-              head.push(`  关系 ${id.relations.length} 条（active）`);
-              for (const r of withFish.slice(0, 2)) head.push(`  与鱼鱼：${r.text}`);
-              for (const r of others) head.push(`  · ${r.text}`);
+              // §7.5：每行前缀是「与 <对方 display>：」，最多 WHOIS_RELATION_LIMIT 条，
+              // 其余折成「还有 N 条」；排序仍由 liveRelationsOf 的权重×置信×valid_from 决定。
+              const { shown, remaining } = sliceRelationLines(id.relations.map((r) => r.text));
+              head.push(
+                `  关系 ${id.relations.length} 条（active；按 kind 权重×置信度×valid_from 降序，`
+                + `最多显示 ${WHOIS_RELATION_LIMIT} 条）`,
+              );
+              for (const line of shown) head.push(`  ${line}`);
+              if (remaining) head.push(`  还有 ${remaining} 条`);
             }
             if (id.path === 'none' && id.candidates?.length) {
               head.push('  近似候选（按同前缀 / 包含 / 编辑距离，非向量）：');
@@ -770,8 +773,8 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
             : [],
           plays: profile ? profile.plays.map((p) => ({ camp: p.campId || '(未知团)', role: p.role })) : [],
           relations: profile && resolved.entityId !== null
-            ? liveRelationsOf(store.db(), Number(resolved.entityId)).map((r) => ({
-              text: formatRelationEdge(r), source: r.source, kind: r.kind,
+            ? liveRelationsOf(store.db(), Number(resolved.entityId), { limit: 200 }).map((r) => ({
+              text: formatRelationForViewer(r, Number(resolved.entityId)), source: r.source, kind: r.kind,
             }))
             : [],
           memCount: profile?.memCount ?? 0,
