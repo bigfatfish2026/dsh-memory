@@ -22,7 +22,7 @@ import { runEntityQueueOnce } from '../lib/entity-worker.js';
 import { normalizeEntity } from '../lib/shared/entity-normalize.js';
 import { RELATION_DDL } from '../scripts/apply-person-schema.mjs';
 import {
-  RELATION_KINDS, recordRelation, liveRelationsOf, scanRelationSuspects, formatRelationEdge,
+  RELATION_KINDS, recordRelation, liveRelationsOf, whoisRelationsOf, scanRelationSuspects, formatRelationEdge,
   formatRelationForViewer, sliceRelationLines, WHOIS_RELATION_LIMIT,
 } from '../lib/person-relation.js';
 
@@ -34,6 +34,10 @@ CREATE TABLE entities (id INTEGER PRIMARY KEY, norm TEXT NOT NULL, display TEXT 
   etype TEXT NOT NULL DEFAULT 'unknown', aliases_note TEXT NOT NULL DEFAULT '',
   attrs TEXT NOT NULL DEFAULT '{}', first_seen TEXT NOT NULL DEFAULT '', last_seen TEXT NOT NULL DEFAULT '',
   mem_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', UNIQUE (norm));
+CREATE TABLE memories (id TEXT PRIMARY KEY, text TEXT NOT NULL, tags TEXT, source TEXT, ts TEXT, type TEXT,
+  entities TEXT, validFrom TEXT, supersedes TEXT, updatedAt TEXT, status TEXT, reason TEXT,
+  supersededBy TEXT, validTo TEXT, confidence REAL, scope TEXT NOT NULL DEFAULT 'unknown',
+  extra TEXT, present TEXT, rowSeq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE memory_entity (memory_id TEXT NOT NULL, entity_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'about',
   ts TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', attrs TEXT NOT NULL DEFAULT '{}',
   version INTEGER NOT NULL DEFAULT 0, prev_memory_id TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '',
@@ -81,6 +85,7 @@ function seedPeople(db) {
 test('recordRelation：幂等、dst_label、字典校验、角色端点拦截（plays 例外）', () => {
   const db = makeDb();
   seedPeople(db);
+  db.prepare("INSERT INTO memories(id,text,ts,status) VALUES('m_1','“主人”身份只按 Julia 的 openid 认定','2026-11-25T00:00:00Z','active')").run();
   const first = recordRelation(db, {
     srcEntityId: 1, dstEntityId: 99, kind: 'master-servant', source: 'asserted', confidence: 0.9,
     evidence: ['m_1', '主人'], validFrom: '2026-11-28',
@@ -145,6 +150,54 @@ test('whois 关系行前缀：与 <对方 display>，不再一律写「与鱼鱼
   assert.match(formatRelationForViewer(byKind('co-player'), 1), /^与 Jellyfish也是鱼：同团玩家↔/);
   const anriEdge = liveRelationsOf(db, 102).find((e) => e.kind === 'group-owner');
   assert.match(formatRelationForViewer(anriEdge, 102), /^与 Julia：群主-群友/, '同一行换视角前缀跟着换');
+  db.close();
+});
+
+test('evidence 首项校验：含 kind 关键词的原句提到首位；缺原句落 pending 且显示待核', () => {
+  const db = makeDb();
+  seedPeople(db);
+  const mem = db.prepare('INSERT INTO memories(id,text,ts,status) VALUES(?,?,?,?)');
+  mem.run('m_pos', '自由睡觉者让鱼鱼排本群地位，主人第一、自由睡觉者第二', '2026-11-28T00:00:00Z', 'active');
+  mem.run('m_owner', '主群 BD816D36 的群主是 Anri（群昵称自由睡觉者）', '2026-11-09T00:00:00Z', 'active');
+  const out = recordRelation(db, {
+    srcEntityId: 102, dstEntityId: 1, kind: 'group-owner', scope: 'g:GROUPX', source: 'asserted',
+    confidence: 0.7, evidence: ['m_pos', 'm_owner'],
+  });
+  assert.equal(out.status, 'active');
+  const edge = liveRelationsOf(db, 102).find((e) => e.kind === 'group-owner');
+  assert.deepEqual(edge.evidence.slice(0, 2), ['m_owner', 'm_pos'], '含「群主」的原句排到首位');
+
+  const weak = recordRelation(db, {
+    srcEntityId: 102, dstEntityId: 99, kind: 'group-owner', scope: 'g:GROUPX', source: 'asserted',
+    confidence: 0.7, evidence: ['m_pos'],
+  });
+  assert.equal(weak.status, 'pending', 'evidence 里没有群主句 → 待核，不硬算 active');
+  const pending = liveRelationsOf(db, 102).find((e) => e.id === weak.id);
+  assert.equal(pending.status, 'pending');
+  assert.match(formatRelationForViewer(pending, 102), /（待核）$/, 'pending 在 whois 行尾标待核');
+  db.close();
+});
+
+test('gm-of：dst 只有团名也显示成团；whois 关系段不含 attitude', () => {
+  const db = makeDb();
+  seedPeople(db);
+  db.prepare("INSERT INTO memories(id,text,ts,status) VALUES('m_gm','Anri 在 SBI 语料中主持多个团，至少包括《天空邮局》','2026-11-22T00:00:00Z','active')").run();
+  const gm = recordRelation(db, {
+    srcEntityId: 102, dstLabel: '天空邮局', kind: 'gm-of', scope: 'c:sky-post', source: 'asserted',
+    confidence: 0.9, evidence: ['m_gm', '至少包括《天空邮局》'],
+  });
+  assert.equal(gm.status, 'active');
+  const gmEdge = liveRelationsOf(db, 102).find((e) => e.kind === 'gm-of');
+  const line = formatRelationForViewer(gmEdge, 102);
+  assert.match(line, /^与 团《天空邮局》：GM 带的团→ @ c:sky-post/);
+  assert.match(line, /\[asserted\]（m_gm）/);
+
+  // 态度边：liveRelationsOf 读得到，whois 关系段（whoisRelationsOf）过滤掉
+  recordRelation(db, {
+    srcEntityId: 1, dstEntityId: 99, kind: 'attitude', source: 'derived', confidence: 0.7, evidence: ['m_x'],
+  });
+  assert.equal(liveRelationsOf(db, 99).some((e) => e.kind === 'attitude'), true);
+  assert.equal(whoisRelationsOf(db, 99).some((e) => e.kind === 'attitude'), false, '关系段不再重复「对鱼鱼的态度」');
   db.close();
 });
 
@@ -224,10 +277,6 @@ test('合并事务搬关系边：src、dst 两列都改指，撞 uq_rel_live 时
 /* ---------- 抽取拦截（跑真队列） ---------- */
 
 const QUEUE_DDL = (scope) => `
-CREATE TABLE memories (
-  id TEXT PRIMARY KEY, text TEXT NOT NULL, tags TEXT, source TEXT, ts TEXT, type TEXT,
-  entities TEXT, validFrom TEXT, supersedes TEXT, updatedAt TEXT, status TEXT, reason TEXT,
-  supersededBy TEXT, validTo TEXT, confidence REAL, ${scope ? "scope TEXT NOT NULL DEFAULT 'unknown', " : ''}extra TEXT, present TEXT, rowSeq INTEGER NOT NULL);
 CREATE TABLE entity_issue (
   memory_id TEXT NOT NULL DEFAULT '', entity_norm TEXT NOT NULL, raw_name TEXT NOT NULL DEFAULT '',
   reason TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,

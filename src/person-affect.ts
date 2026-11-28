@@ -97,6 +97,38 @@ interface Judgment {
   quote: string;
 }
 
+/**
+ * 事件去重键用的 quote 归一：去日期、空白、标点、符号，截 40 字（明细 §9.4 第 3 条）。
+ * 同一句「免费了以后笨笨的」被两条记忆各记一次时，归一后同键。
+ */
+export function normalizeEventQuote(quote: string): string {
+  return String(quote ?? '')
+    .replace(/\d{4}\s*[-/年]\s*\d{1,2}\s*[-/月]\s*\d{1,2}\s*日?/g, '')
+    .replace(/[\s\p{P}\p{S}]/gu, '')
+    .slice(0, 40);
+}
+
+/** 只有代词、没有专名的指代写法（明细 §9.3 的 A20：「你俩在非洲区浪费了多久」）。 */
+const PRONOUN_TOKENS = ['你俩', '你们', '他们', '她们', '咱俩', '我们', '他', '她', '你'];
+
+/** 复数指代：对象是第三方一群人（A20 的「你俩」=阿丽莎/吉诺），不是鱼鱼一个人。 */
+const PLURAL_TOKENS = ['你俩', '你们', '他们', '她们', '咱俩', '我们', '他俩', '她俩'];
+
+/**
+ * 引句里主体能不能定位：命中 actor 写法（明确指名）或鱼鱼写法 → 能；
+ * 只出现代词、没有专名 → 不能（上下文消解不了，不许硬算）。
+ * 空引句不拦（模型偶尔不抄引句，交给模型的 event 判定；别在这里误杀）。
+ */
+export function quoteSubjectResolvable(quote: string, names: string[], fishNames: string[]): boolean {
+  const low = String(quote ?? '').toLowerCase();
+  if (!low) return true;
+  if (mentionsAny(low, fishNames)) return true;
+  // 复数指代且没提鱼鱼 → 对象是第三方，对鱼鱼的态度不成立（A20）。
+  if (PLURAL_TOKENS.some((p) => low.includes(p))) return false;
+  if (mentionsAny(low, names)) return true;
+  return !PRONOUN_TOKENS.some((p) => low.includes(p));
+}
+
 /** 需要模型判的一条候选。 */
 interface CandidateMemory {
   memoryId: string;
@@ -172,6 +204,10 @@ export interface RecalcAffectResult {
   failedBatches: number;
   /** 判为 none 的条数（只用于观测，不落库）。 */
   noneCount: number;
+  /** 同 (actor, 鱼鱼, 归一 quote) 的重复事件被合并掉的条数（只留最早那条、只计一次权）。 */
+  dedupedEvents: number;
+  /** 引句只有代词、指代主体消解不了而被剔除的条数。 */
+  pronounSkipped: number;
   /** 候选池账：扫过的 actor、有候选的人、过筛总数/截断后、去重记忆数、送模型的对数、批数。 */
   pool: {
     actorsScanned: number;
@@ -829,6 +865,8 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
     review: [],
     failedBatches: 0,
     noneCount: 0,
+    dedupedEvents: 0,
+    pronounSkipped: 0,
     pool: {
       actorsScanned: actors.length,
       personsWithCandidates: 0,
@@ -879,6 +917,8 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
       evidence: [],
     };
     const aliases = actorAliases(db, actor.entityId);
+    // 同一个 (actor, 归一 quote) 只算一次：同一句被多条记忆各记一次时，重复的只留最早那条。
+    const evidenceIndex = new Map<string, number>();
     const pending = candidates.filter((c) => !disputed.has(c.memoryId));
     for (let i = 0; i < pending.length; i += batchSize) {
       const batch = pending.slice(i, i + batchSize);
@@ -916,7 +956,34 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
         }
         if (j.event === 'none') { out.noneCount += 1; continue; }
         if (!SCORED_EVENTS.includes(j.event)) continue;
+        // 主体校验：引句只有「你俩/你们/他」这类代词、既没指名 actor 也没提鱼鱼 → 消解不了，不计入。
+        if (!quoteSubjectResolvable(j.quote, names, surfaces)) {
+          out.pronounSkipped += 1;
+          emit(`[affect] 代词无主体剔除 person=${actor.entityId}（${actor.display}）mem=${item.memoryId} quote=${j.quote.slice(0, 40)}`);
+          continue;
+        }
+        const quoteKey = normalizeEventQuote(j.quote) || `mem:${item.memoryId}`;
+        const prevAt = evidenceIndex.get(quoteKey);
+        if (prevAt !== undefined) {
+          out.dedupedEvents += 1;
+          const prev = tally.evidence[prevAt];
+          // 只留最早那条：新来的更早才替换（计数跟着换，重复句只留一份权）。
+          if (timeOf(item.at, Number.POSITIVE_INFINITY) < timeOf(prev.at, Number.POSITIVE_INFINITY)) {
+            tally.counts[prev.event] = Math.max(0, tally.counts[prev.event] - 1);
+            tally.evidence[prevAt] = {
+              memory_id: item.memoryId,
+              event: j.event,
+              quote: j.quote.slice(0, 40),
+              at: item.at,
+              weight: AFFECT_EVENT_WEIGHTS[j.event],
+            };
+            tally.counts[j.event] += 1;
+          }
+          emit(`[affect] 事件去重 person=${actor.entityId} 保留=${tally.evidence[prevAt].memory_id} 重复=${item.memoryId} quote=${quoteKey.slice(0, 40)}`);
+          continue;
+        }
         tally.counts[j.event] += 1;
+        evidenceIndex.set(quoteKey, tally.evidence.length);
         tally.evidence.push({
           memory_id: item.memoryId,
           event: j.event,
@@ -1021,6 +1088,7 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
     `[affect] 汇总 人数=${out.persons} 行=${out.rows} 边插=${out.edgesInserted} 边撤=${out.edgesSuperseded} ` +
       `valence(正/中/负)=${out.valence.positive}/${out.valence.neutral}/${out.valence.negative} ` +
       `低置信=${out.lowConfidence} review=${out.review.length} 失败批=${out.failedBatches} none=${out.noneCount} ` +
+      `去重=${out.dedupedEvents} 代词剔除=${out.pronounSkipped} ` +
       `actor=${out.pool.actorsScanned} 有候选=${out.pool.personsWithCandidates} 过筛=${out.pool.matchedPairs} ` +
       `截断后=${out.pool.candidatePairs} 去重记忆=${out.pool.distinctMemories} 送模型=${out.pool.sentPairs} ` +
       `批=${out.pool.batches} 原文无本人=${out.pool.actorNotInText} dryRun=${dryRun}`,

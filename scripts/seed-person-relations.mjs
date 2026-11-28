@@ -27,6 +27,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openDb, resolveDbPath } from './lib/db.mjs';
 import { recordRelation, RELATION_KINDS } from '../lib/person-relation.js';
+import { normalizeEntity } from '../lib/shared/entity-normalize.js';
 
 /** 主群 openid（members.json:4；群主-群友边的 scope）。 */
 export const MAIN_GROUP = 'BD816D36C5D621AB29FFB148BC33A175';
@@ -55,24 +56,30 @@ export const ASSERTED_EDGES = [
   {
     key: 'R11', src: 102, dst: 1, kind: 'group-owner', scope: `g:${MAIN_GROUP}`, confidence: 0.7,
     evidence: [
-      'm_mwzxgo96_v0fl',
       'm_mw8t71cj_j8sp',
-      '主群 BD816D36C5D621AB29FFB148BC33A175 的群主是 Anri（群昵称自由睡觉者）；原 R11 把「主人第一」误读成 Julia→Anri，已按 openid 更正',
+      'm_mwzxgo96_v0fl',
+      '主群 BD816D36C5D621AB29FFB148BC33A175 的群主是 Anri（群昵称自由睡觉者）；地位排序句 m_mwzxgo96 只当旁证',
     ],
-    note: '群主是 Anri；原 R12 的「管辖主张」并进这一条',
+    note: '群主是 Anri；evidence 首项必须是群主句（明细 §9.4）',
   },
   {
     key: 'R13', src: 102, dst: 99, kind: 'group-owner', scope: `g:${MAIN_GROUP}`, confidence: 0.7,
-    evidence: ['m_mwzjhftw_2eiv', 'm_mwwmqpgi_erb4', 'Anri 对鱼鱼多以玩笑试探出现……追着让喊主人'], note: '群主-成员',
+    evidence: [
+      'm_mw8t71cj_j8sp',
+      'm_mwzjhftw_2eiv',
+      'm_mwwmqpgi_erb4',
+      '主群群主是 Anri；m_mwzjhftw 只讲玩笑试探，不当群主依据',
+    ],
+    note: '群主-成员；原 evidence[0] 是玩笑句，群主句补到首位',
   },
   {
     key: 'R14', src: 102, dst: 141, kind: 'group-owner', scope: `g:${MAIN_GROUP}`, confidence: 0.7,
     evidence: [
-      'm_mwzxgo96_v0fl',
       'm_mw8t71cj_j8sp',
-      '主群群主是 Anri；原 R14 把「鱼鱼第三、肥黄垫底」误读成 鱼鱼→Jellyfish，已按群主身份更正',
+      'm_mwzxgo96_v0fl',
+      '主群群主是 Anri；地位排序句只当旁证，原 R14 把「鱼鱼第三、肥黄垫底」误读成 鱼鱼→Jellyfish',
     ],
-    note: '群主是 Anri；群友/地位边',
+    note: '群主是 Anri；evidence 首项是群主句',
   },
 ];
 
@@ -91,6 +98,48 @@ export const RETIRED_EDGES = [
     reason: '原 R14：把「鱼鱼第三、肥黄垫底」当成 鱼鱼 是群主；主群群主是 Anri',
   },
 ];
+
+/**
+ * GM 带的团（gm-of）：候选清单 docs/person-relations-candidates-2026-11-28.md B2–B14，
+ * src 全是 Anri（102）。dst 口径（明细 §六/§9.4）：团实体化了就填 entity id，
+ * 没建就 dst_label 记团名；13 个团里 7 个已有实体（etype 是 repo/org/project/config 四种）、6 个没建。
+ * 证据：B2–B9 有记忆（id + 原句）；B10–B14 只有 sbi/persons.json 的 gm 启发式，confidence 0.5。
+ */
+export const GM_SRC_ENTITY_ID = 102;
+
+/** B2–B7 共用同一条记忆：主持多个团、至少包括这几部。 */
+const gmMemory = (...teams) => [
+  'm_mwr33gkt_baoi',
+  `Anri 在 SBI 语料中主持多个团，至少包括${teams.map((t) => `《${t}》`).join('')}`,
+];
+
+export const GM_OF_EDGES = [
+  { key: 'B2', camp: 'sky-post', team: '天空邮局', dst: 4821, confidence: 0.9, validFrom: '2026-11-22', evidence: gmMemory('天空邮局') },
+  { key: 'B3', camp: 'giraffe-case', team: '长颈鹿窃案', dst: null, confidence: 0.9, validFrom: '2026-11-22', evidence: gmMemory('长颈鹿窃案') },
+  { key: 'B4', camp: 'caution', team: 'CAUTION！血与聚光灯', dst: null, confidence: 0.9, validFrom: '2026-11-22', evidence: gmMemory('CAUTION！血与聚光灯') },
+  { key: 'B5', camp: 'white-feather', team: '从一片白色的羽毛说起', dst: 5676, confidence: 0.9, validFrom: '2026-11-22', evidence: gmMemory('从一片白色的羽毛说起') },
+  { key: 'B6', camp: 'butt-bloom', team: '屁股开花模拟器', dst: 6512, confidence: 0.9, validFrom: '2026-11-22', evidence: gmMemory('屁股开花模拟器') },
+  { key: 'B7', camp: 'squirrel', team: '代号：松鼠', dst: 4744, confidence: 0.9, validFrom: '2026-11-22', evidence: gmMemory('代号：松鼠') },
+  {
+    key: 'B8', camp: 'future-land', team: '眺望未来之国', dst: 5793, confidence: 0.9, validFrom: '2026-11-24',
+    evidence: ['m_mwr33gkt_baoi', 'm_mwu90uhj_zglj', 'Anri 在《眺望未来之国》中同时担任 GM 和玩家，扮演 PC 老水手'],
+  },
+  {
+    key: 'B9', camp: 'little-witch', team: '小魔女她', dst: 5675, confidence: 0.9, validFrom: '2026-11-28',
+    evidence: ['m_mwr33gkt_baoi', 'm_mwzx3cav_smvi', '《小魔女她》里的安奇由 GM Anri 扮演'],
+  },
+  { key: 'B10', camp: 'gold-rush', team: '夺金狂热', dst: 4909, confidence: 0.5, validFrom: '2026-11-28', evidence: ['sbi/persons.json', 'persons.json gm=Anri（发言最多的玩家，启发式）'] },
+  { key: 'B11', camp: 'last-sky', team: '末置天穹', dst: null, confidence: 0.5, validFrom: '2026-11-28', evidence: ['sbi/persons.json', 'persons.json gm=Anri（发言最多的玩家，启发式）'] },
+  { key: 'B12', camp: 'jiangba', team: '被解救的姜巴', dst: null, confidence: 0.5, validFrom: '2026-11-28', evidence: ['sbi/persons.json', 'persons.json gm=Anri（发言最多的玩家，启发式）'] },
+  { key: 'B13', camp: 'mirror-flower', team: '镜花奇谭', dst: null, confidence: 0.5, validFrom: '2026-11-28', evidence: ['sbi/persons.json', 'persons.json gm=Anri（发言最多的玩家，启发式）'] },
+  { key: 'B14', camp: 'mouse', team: '鼠', dst: null, confidence: 0.5, validFrom: '2026-11-28', evidence: ['sbi/persons.json', 'persons.json gm=Anri（发言最多的玩家，启发式）'] },
+];
+
+/**
+ * 芙露（#1547）：kin 边存在但实体 etype=unknown、person_names 没有行，whois 解析不到（明细 R05）。
+ * 补成 person + 名字行；两次重跑幂等。
+ */
+export const FULU = { id: 1547, name: '芙露', scope: 'c:sky-post', evidence: 'm_mwre7fo0_8guf' };
 
 /** 无名端点：dst 没建人，写 dst_label（不硬造 person 实体）。 */
 export const LABEL_EDGES = [
@@ -192,7 +241,10 @@ export function seedPersonRelations(dbPath, { dryRun = false, apply = false, log
   const stats = {
     asserted: { inserted: 0, superseded: 0, skipped: {} },
     label: { inserted: 0, superseded: 0, skipped: {} },
+    gmOf: { inserted: 0, superseded: 0, skipped: {} },
     coPlayer: { inserted: 0, superseded: 0, deleted: 0, pairs: 0, edges: 0, skipped: {} },
+    /** 芙露提 etype / 补名字行改了几处（幂等：第二次 0）。 */
+    promote: 0,
     changes: 0,
   };
   const bump = (bucket, key, n = 1) => { stats[bucket][key] += n; };
@@ -215,6 +267,20 @@ export function seedPersonRelations(dbPath, { dryRun = false, apply = false, log
              AND valid_to='' AND status='active'`,
         ).run(stampDay, stamp, e.src, e.dst, e.kind, e.scope);
         stats.changes += Number(retired.changes) || 0;
+      }
+      // 0.5) 芙露 #1547：etype 提成 person + 补名字行，whois 才解析得到（明细 R05）
+      if (tableExists(db, 'person_names')) {
+        const promoted = db.prepare("UPDATE entities SET etype='person' WHERE id=? AND etype<>'person'").run(FULU.id);
+        stats.promote += Number(promoted.changes) || 0;
+        const fuluNorm = normalizeEntity(FULU.name).norm;
+        const named = db.prepare('SELECT id FROM person_names WHERE entity_id=? AND norm=? LIMIT 1').get(FULU.id, fuluNorm);
+        if (!named) {
+          db.prepare(
+            `INSERT INTO person_names(entity_id, scope, norm, display, kind, evidence, confidence)
+             VALUES(?, ?, ?, ?, 'nickname', ?, 0.9)`,
+          ).run(FULU.id, FULU.scope, fuluNorm, FULU.name, FULU.evidence);
+          stats.promote += 1;
+        }
       }
       // 1) 断言边
       for (const e of ASSERTED_EDGES) {
@@ -249,6 +315,24 @@ export function seedPersonRelations(dbPath, { dryRun = false, apply = false, log
         if (out.skipped) { skip('label', out.skipped); continue; }
         if (out.inserted) bump('label', 'inserted');
         if (out.superseded) bump('label', 'superseded');
+        stats.changes += out.inserted + out.superseded;
+      }
+      // 2.5) GM 带的团：B2–B14 共 13 条，7 团填实体、6 团只记团名；幂等靠 recordRelation
+      for (const e of GM_OF_EDGES) {
+        const out = recordRelation(db, {
+          srcEntityId: GM_SRC_ENTITY_ID,
+          dstEntityId: e.dst,
+          dstLabel: e.team,
+          kind: 'gm-of',
+          scope: `c:${e.camp}`,
+          source: 'asserted',
+          confidence: e.confidence,
+          evidence: e.evidence,
+          validFrom: e.validFrom || validFromOf(db, e.evidence[0]),
+        });
+        if (out.skipped) { skip('gmOf', out.skipped); continue; }
+        if (out.inserted) bump('gmOf', 'inserted');
+        if (out.superseded) bump('gmOf', 'superseded');
         stats.changes += out.inserted + out.superseded;
       }
       // 3) 同团派生：每 (对, 团) 一条，confidence 按这一对的总团数；全量对账删旧行

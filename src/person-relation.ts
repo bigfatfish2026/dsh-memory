@@ -17,7 +17,7 @@ import type { DatabaseSync } from 'node:sqlite';
 
 /** kind 字典初表 10 条（§7.2；与 scripts/apply-person-schema.mjs 的种子逐条对齐）。 */
 export const RELATION_KINDS = [
-  { kind: 'gm-of', label: 'GM 带的团', direction: 'directed', source: 'asserted', note: 'src=GM→dst=玩家，团由 scope=c:<camp> 承担；不从 co-player 反推' },
+  { kind: 'gm-of', label: 'GM 带的团', direction: 'directed', source: 'asserted', note: 'src=GM→dst=团：团实体化了就填 dst_entity_id，没建就 dst_label 记团名；scope=c:<camp>；不从 co-player 反推' },
   { kind: 'co-player', label: '同团玩家', direction: 'undirected', source: 'derived', note: 'person_plays 同 camp 自连接，scope=c:<camp>，两两按 id 归一' },
   { kind: 'group-owner', label: '群主-群友', direction: 'directed', source: 'asserted', note: 'src=群主→dst=群友，scope=g:<群 openid>；QQ 消息头无群主字段，只认原句' },
   { kind: 'master-servant', label: '主人-从属', direction: 'directed', source: 'asserted', note: 'src=主人→dst=从属；「主人」是关系不是名字' },
@@ -89,6 +89,8 @@ export interface RecordRelationResult {
   inserted: number;
   superseded: number;
   skipped: string;
+  /** 落地后的行状态：active / pending（asserted 边证据撑不住 kind 时落待核）/ skipped。 */
+  status: 'active' | 'pending' | 'skipped';
 }
 
 const nowIso = (now: number) => new Date(now).toISOString();
@@ -181,6 +183,81 @@ export function isRoleOnlyEntity(db: DatabaseSync, entityId: number, roles = rol
   return true;
 }
 
+/* ---------- 证据与 kind 对不对得上（写入校验与展示共用） ---------- */
+
+/**
+ * whois 关系段不显示的 kind：态度单独成段（S9），别在关系清单里再来一行
+ * 「与 鱼鱼：对鱼鱼的态度」。过滤口径只在这里写一次，工具与测试都调它。
+ */
+export const WHOIS_RELATION_EXCLUDED_KINDS: readonly string[] = ['attitude'];
+
+/**
+ * 各 kind 的证据关键词（稿 §9.4 第 2 条）：asserted 边的 evidence[0] 必须指向含这些词的原句。
+ * 只给字典里能落地的 kind 定词；没列出的 kind（attitude / co-player 等）不校验。
+ */
+export const KIND_EVIDENCE_KEYWORDS: Record<string, string[]> = {
+  'gm-of': ['gm', '主持', '带团'],
+  'group-owner': ['群主', 'owner'],
+  'master-servant': ['主人', '女仆', '从属'],
+  kin: ['姐', '妹', '父', '母', '养'],
+  cp: ['cp', '伴侣'],
+  rival: ['互损', '敌对'],
+  'author-of': ['作者', '作品'],
+  plays: ['扮演', '演'],
+};
+
+/** evidence 项对应的正文：m_ 开头查 memories.text；查不到或不显式带 id 就当原句本身。 */
+function evidenceTextOf(db: DatabaseSync, item: string): string {
+  const key = String(item ?? '');
+  if (!/^m_/.test(key)) return key;
+  if (!tableExists(db, 'memories')) return key;
+  try {
+    const row = db.prepare('SELECT text FROM memories WHERE id=?').get(key) as { text?: unknown } | undefined;
+    return row ? String(row.text ?? '') : key;
+  } catch {
+    return key;
+  }
+}
+
+/** evidence 每一项是否命中该 kind 的关键词。 */
+function evidenceHitFlags(db: DatabaseSync, kind: string, evidence: string[]): boolean[] {
+  const words = KIND_EVIDENCE_KEYWORDS[kind];
+  if (!words || !words.length) return evidence.map(() => false);
+  return evidence.map((item) => {
+    const low = evidenceTextOf(db, item).toLowerCase();
+    return words.some((w) => low.includes(w.toLowerCase()));
+  });
+}
+
+/** 单独一项 evidence 能不能撑住这个 kind（whois 只展示 evidence[0]，判定按首项算）。 */
+export function evidenceItemSupportsKind(db: DatabaseSync, kind: string, item: string): boolean {
+  if (!KIND_EVIDENCE_KEYWORDS[kind]) return true;
+  return evidenceHitFlags(db, kind, [item])[0] === true;
+}
+
+/** evidence 里有没有一项撑得住这个 kind；没有关键词表的 kind 一律算撑得住。 */
+export function evidenceSupportsKind(db: DatabaseSync, kind: string, evidence: string[]): boolean {
+  if (!KIND_EVIDENCE_KEYWORDS[kind]) return true;
+  if (!evidence.length) return false;
+  return evidenceHitFlags(db, kind, evidence).some(Boolean);
+}
+
+/**
+ * 写入前重排 evidence：命中的 m_ 记忆 id 按原顺序在最前，其次命中的原句，其余保持原序。
+ * 明细 §9.4：R04/R06/R07 的群主句排在 evidence[1] 或被漏掉，whois 只展示首项就撑不住 kind；
+ * id 排在原句前面是有意的——whois 展示的就是 id，原句只用来校验与旁证。
+ */
+export function rankEvidenceForKind(db: DatabaseSync, kind: string, evidence: string[]): string[] {
+  const flags = evidenceHitFlags(db, kind, evidence);
+  if (!flags.some(Boolean)) return [...evidence];
+  const isMemoryId = (s: string) => /^m_/.test(String(s));
+  return [
+    ...evidence.filter((s, i) => flags[i] && isMemoryId(s)),
+    ...evidence.filter((s, i) => flags[i] && !isMemoryId(s)),
+    ...evidence.filter((_, i) => !flags[i]),
+  ];
+}
+
 /* ---------- 写边 ---------- */
 
 /**
@@ -188,7 +265,7 @@ export function isRoleOnlyEntity(db: DatabaseSync, entityId: number, roles = rol
  * 冲突时旧行落 valid_to + superseded 再插新行（§7.3 留两行，不 UPDATE 覆盖）。
  */
 export function recordRelation(db: DatabaseSync, input: RecordRelationInput): RecordRelationResult {
-  const skip = (why: string): RecordRelationResult => ({ id: 0, inserted: 0, superseded: 0, skipped: why });
+  const skip = (why: string): RecordRelationResult => ({ id: 0, inserted: 0, superseded: 0, skipped: why, status: 'skipped' });
   if (!hasRelationTables(db)) return skip('no_relation_tables');
   const src = Number(input.srcEntityId);
   const dst = input.dstEntityId === null || input.dstEntityId === undefined ? null : Number(input.dstEntityId);
@@ -197,7 +274,8 @@ export function recordRelation(db: DatabaseSync, input: RecordRelationInput): Re
   const scope = String(input.scope ?? '').trim() || 'global';
   const source = String(input.source ?? '').trim() || 'manual';
   const confidence = Number.isFinite(Number(input.confidence)) ? Number(input.confidence) : 0.5;
-  const evidence = Array.isArray(input.evidence) ? input.evidence.map(String) : [];
+  const rawEvidence = Array.isArray(input.evidence) ? input.evidence.map(String) : [];
+  const evidence = rankEvidenceForKind(db, kind, rawEvidence);
   const validFrom = String(input.validFrom ?? '');
   if (!src) return skip('src_missing');
   if (dst === null && !label) return skip('dst_missing');
@@ -225,21 +303,24 @@ export function recordRelation(db: DatabaseSync, input: RecordRelationInput): Re
     if (isRoleOnlyEntity(db, src, roles)) return skip('src_role_endpoint');
     if (dst !== null && isRoleOnlyEntity(db, dst, roles)) return skip('dst_role_endpoint');
   }
+  // asserted 边：evidence 里找不到支撑该 kind 的原句 → 落 pending（whois 显示「待核」），不硬算 active。
+  const status = source === 'asserted' && !evidenceSupportsKind(db, kind, evidence) ? 'pending' : 'active';
 
   const live = db.prepare(
     `SELECT * FROM person_relations
      WHERE src_entity_id=? AND coalesce(dst_entity_id,-1)=? AND coalesce(dst_label,'')=?
        AND kind=? AND scope=? AND valid_to='' AND status IN ('active','pending')`,
   ).get(src, dst ?? -1, label, kind, scope) as
-    | { id?: unknown; source?: unknown; confidence?: unknown; evidence?: unknown; valid_from?: unknown }
+    | { id?: unknown; source?: unknown; confidence?: unknown; evidence?: unknown; valid_from?: unknown; status?: unknown }
     | undefined;
   const evidenceJson = JSON.stringify(evidence);
   if (live) {
     const same = String(live.source) === source
       && Number(live.confidence) === Number(confidence)
       && String(live.evidence ?? '[]') === evidenceJson
-      && String(live.valid_from ?? '') === validFrom;
-    if (same) return { id: Number(live.id), inserted: 0, superseded: 0, skipped: '' };
+      && String(live.valid_from ?? '') === validFrom
+      && String(live.status ?? '') === status;
+    if (same) return { id: Number(live.id), inserted: 0, superseded: 0, skipped: '', status };
     db.prepare("UPDATE person_relations SET valid_to=?, status='superseded', updated_at=? WHERE id=?").run(
       validFrom || nowIso(input.now ?? Date.now()), nowIso(input.now ?? Date.now()), Number(live.id),
     );
@@ -248,12 +329,12 @@ export function recordRelation(db: DatabaseSync, input: RecordRelationInput): Re
   const r = db.prepare(
     `INSERT INTO person_relations(src_entity_id, dst_entity_id, dst_label, kind, direction, scope, source,
        confidence, evidence, valid_from, valid_to, status, created_at, updated_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'active', ?, ?)`,
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
   ).run(
     src, dst, dst === null ? label : (label || null), kind, String(kinds.direction ?? 'directed'),
-    scope, source, confidence, evidenceJson, validFrom, stamp, stamp,
+    scope, source, confidence, evidenceJson, validFrom, status, stamp, stamp,
   );
-  return { id: Number(r.lastInsertRowid), inserted: Number(r.changes) || 0, superseded: live ? 1 : 0, skipped: '' };
+  return { id: Number(r.lastInsertRowid), inserted: Number(r.changes) || 0, superseded: live ? 1 : 0, skipped: '', status };
 }
 
 /* ---------- 读边（whois） ---------- */
@@ -285,7 +366,7 @@ export function liveRelationsOf(db: DatabaseSync, entityId: number, { limit = 20
   const rows = db.prepare(
     `SELECT r.*, coalesce(k.label, r.kind) AS kind_label
      FROM person_relations r LEFT JOIN relation_kinds k ON k.kind = r.kind
-     WHERE (r.src_entity_id=? OR r.dst_entity_id=?) AND r.valid_to='' AND r.status='active'
+     WHERE (r.src_entity_id=? OR r.dst_entity_id=?) AND r.valid_to='' AND r.status IN ('active','pending')
      ORDER BY r.updated_at DESC`,
   ).all(entityId, entityId) as Array<Record<string, unknown>>;
   const edges = rows.map((r) => ({
@@ -316,6 +397,19 @@ export function liveRelationsOf(db: DatabaseSync, entityId: number, { limit = 20
 /** whois 关系段一屏上限（§7.5 老口径「与鱼鱼 2 条 + 与其他人 3 条」合成一档）。 */
 export const WHOIS_RELATION_LIMIT = 5;
 
+/**
+ * whois 关系段读的边：活边（active + pending）去掉 attitude。
+ * 态度在 whois 里单独成段，再在关系清单里来一行「与 鱼鱼：对鱼鱼的态度」就是同一件事写两遍。
+ */
+export function whoisRelationsOf(
+  db: DatabaseSync,
+  entityId: number,
+  { limit = 200 }: { limit?: number } = {},
+): RelationEdge[] {
+  return liveRelationsOf(db, entityId, { limit })
+    .filter((e) => !WHOIS_RELATION_EXCLUDED_KINDS.includes(e.kind));
+}
+
 /** 边在「某人」视角下的另一端是谁：src 是本人取 dst，否则取 src。 */
 export function relationPeerOf(edge: RelationEdge, viewerEntityId: number): string {
   const me = Number(viewerEntityId);
@@ -330,13 +424,19 @@ export function relationPeerOf(edge: RelationEdge, viewerEntityId: number): stri
  * 箭头按本人视角：→ 本人指向对方，← 对方指向本人，↔ 无向；场合与 asserted/derived 标记照旧。
  */
 export function formatRelationForViewer(edge: RelationEdge, viewerEntityId: number): string {
-  const peer = relationPeerOf(edge, viewerEntityId);
-  const arrow = edge.direction === 'undirected' ? '↔' : (edge.srcEntityId === Number(viewerEntityId) ? '→' : '←');
+  const rawPeer = relationPeerOf(edge, viewerEntityId);
+  const me = Number(viewerEntityId);
+  // gm-of 的对方是团：有中文团名优先用团名，并标「团」，别让团名读起来像个人。
+  const peer = edge.kind === 'gm-of' && edge.srcEntityId === me
+    ? `团《${edge.dstLabel || rawPeer}》`
+    : rawPeer;
+  const arrow = edge.direction === 'undirected' ? '↔' : (edge.srcEntityId === me ? '→' : '←');
   const mark = edge.source === 'asserted'
     ? `[asserted]（${edge.evidence[0] || '缺证据'}）`
     : edge.source === 'derived' ? '[derived]' : `[${edge.source}]`;
   const at = edge.scope && edge.scope !== 'global' ? ` @ ${edge.scope}` : '';
-  return `与 ${peer}：${edge.kindLabel}${arrow}${at} ${mark}`;
+  const review = edge.status === 'pending' ? '（待核）' : '';
+  return `与 ${peer}：${edge.kindLabel}${arrow}${at} ${mark}${review}`;
 }
 
 /** 关系段截断：显示前 limit 行，其余折成「还有 N 条」（渲染与测试共用一处口径）。 */
@@ -356,7 +456,8 @@ export function formatRelationEdge(edge: RelationEdge): string {
     ? `[asserted]（${edge.evidence[0] || '缺证据'}）`
     : edge.source === 'derived' ? '[derived]' : `[${edge.source}]`;
   const at = edge.scope && edge.scope !== 'global' ? ` @ ${edge.scope}` : '';
-  return `${edge.srcDisplay || edge.srcEntityId} —${edge.kindLabel}${arrow} ${dst}${at} ${mark}`;
+  const review = edge.status === 'pending' ? '（待核）' : '';
+  return `${edge.srcDisplay || edge.srcEntityId} —${edge.kindLabel}${arrow} ${dst}${at} ${mark}${review}`;
 }
 
 /* ---------- 夜间待审扫描（只报不写） ---------- */

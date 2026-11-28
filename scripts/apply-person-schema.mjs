@@ -122,7 +122,7 @@ export const RELATION_DDL = [
 
 /** kind 字典初表 10 条（§7.2 表逐条对齐；version=1，加档只插行不动边表）。 */
 export const RELATION_KINDS = [
-  { kind: 'gm-of', label: 'GM 带的团', direction: 'directed', source: 'asserted', note: 'src=GM→dst=玩家，团由 scope=c:<camp> 承担；不从 co-player 反推' },
+  { kind: 'gm-of', label: 'GM 带的团', direction: 'directed', source: 'asserted', note: 'src=GM→dst=团：团实体化了就填 dst_entity_id，没建就 dst_label 记团名；scope=c:<camp>；不从 co-player 反推' },
   { kind: 'co-player', label: '同团玩家', direction: 'undirected', source: 'derived', note: 'person_plays 同 camp 自连接，scope=c:<camp>，两两按 id 归一' },
   { kind: 'group-owner', label: '群主-群友', direction: 'directed', source: 'asserted', note: 'src=群主→dst=群友，scope=g:<群 openid>；QQ 消息头无群主字段，只认原句' },
   { kind: 'master-servant', label: '主人-从属', direction: 'directed', source: 'asserted', note: 'src=主人→dst=从属；「主人」是关系不是名字' },
