@@ -39,6 +39,7 @@ import path from 'node:path';
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import { splitVersion } from './shared/entity-normalize.js';
 import type { PendingNameScan } from './person-maintain.js';
+import type { RelationSuspectScan } from './person-relation.js';
 import { withNestedTransaction } from './shared/tx.js';
 
 /** 参与整理的一个实体（entities 表 active 行）。 */
@@ -143,6 +144,8 @@ export interface PersonTableSnapshot {
   names: Array<Record<string, SQLInputValue>>;
   plays: Array<Record<string, SQLInputValue>>;
   identifiers: Array<Record<string, SQLInputValue>>;
+  /** S6：关系边（src 或 dst 任一端是合并实体的行），撤回合并不对称会留在墓碑上。 */
+  relations?: Array<Record<string, SQLInputValue>>;
 }
 
 /** apply 用的语句集合：缺表时整段返回 null，由调用方按「全部跳过」处理。 */
@@ -174,6 +177,13 @@ export interface TidyStmts {
   mergePersonPlay?: StatementSync;
   dropPersonPlay?: StatementSync;
   personLeft?: StatementSync;
+  /** S6：person_relations 相关语句（表不存在时为 undefined）。 */
+  personRelationsOf?: StatementSync;
+  updateRelEnds?: StatementSync;
+  findLiveRel?: StatementSync;
+  mergeRel?: StatementSync;
+  dropRel?: StatementSync;
+  relLeft?: StatementSync;
 }
 
 /** 一步合并的落库明细。 */
@@ -265,6 +275,13 @@ export interface PersonRestoreStmts {
   /** 撞唯一键被并掉的行：把并集/取高后的 source、confidence 改回快照值（CAS 由调用方先比）。 */
   setMerged: Record<'plays' | 'identifiers', StatementSync>;
   insert: Record<'names' | 'plays' | 'identifiers', StatementSync>;
+  /** S6：关系边（表不在时为 null）。 */
+  relation: {
+    byId: StatementSync;
+    setSrc: StatementSync;
+    setDst: StatementSync;
+    insert: StatementSync;
+  } | null;
 }
 
 /** 自动合的三种依据；其余 bucket 一律只报。 */
@@ -907,10 +924,15 @@ function snapshotPersonRows(stmts: TidyStmts, src: number, dst: number): PersonT
     if (!stmt) return [];
     return [stmt.all(src), stmt.all(dst)].flat().map((row) => ({ ...(row as Record<string, SQLInputValue>) }));
   };
+  const relPick = (stmt: StatementSync | undefined, id: number): Array<Record<string, SQLInputValue>> => {
+    if (!stmt) return [];
+    return stmt.all(id, id).map((row) => ({ ...(row as Record<string, SQLInputValue>) }));
+  };
   return {
     names: pick(stmts.personNamesOf),
     plays: pick(stmts.personPlaysOf),
     identifiers: pick(stmts.personIdentifiersOf),
+    relations: [...relPick(stmts.personRelationsOf, src), ...relPick(stmts.personRelationsOf, dst)],
   };
 }
 
@@ -960,6 +982,64 @@ function movePersonRows(stmts: TidyStmts, { src, dst, snapshot }: { src: number;
   }
   const left = Number((stmts.personLeft!.get(src, src, src) as { n?: unknown } | undefined)?.n || 0);
   if (left !== 0) throw new Error(`person_* 还有 ${left} 行挂在 src=${src}`);
+  moveRelationRows(stmts, { src, dst, snapshot });
+}
+
+function mergeEvidenceJson(a: unknown, b: unknown): string {
+  const parse = (v: unknown): string[] => {
+    try {
+      const x = JSON.parse(String(v ?? '[]'));
+      return Array.isArray(x) ? x.map(String) : [];
+    } catch {
+      return [];
+    }
+  };
+  return JSON.stringify([...new Set([...parse(a), ...parse(b)])]);
+}
+
+function earlierDate(a: unknown, b: unknown): string {
+  const x = String(a ?? '');
+  const y = String(b ?? '');
+  if (!x) return y;
+  if (!y) return x;
+  return x <= y ? x : y;
+}
+
+/**
+ * 迁关系边（§7.4 最后一条）：src、dst 两列都要改指合并后的实体。
+ * 撞 uq_rel_live（比如 dst 本来就有一条 A-B 边）时保留 dst 那行：evidence 合并、confidence 取高、
+ * valid_from 取早，再删 src 行。搬完 src 一个端点都不许剩，否则 throw 回滚整步。
+ */
+function moveRelationRows(stmts: TidyStmts, { src, dst, snapshot }: { src: number; dst: number; snapshot: PersonTableSnapshot }): void {
+  if (!stmts.personRelationsOf || !stmts.updateRelEnds) return;
+  const rows = (snapshot.relations || []).filter((r) => Number(r.src_entity_id) === src
+    || (r.dst_entity_id !== null && r.dst_entity_id !== undefined && Number(r.dst_entity_id) === src));
+  for (const row of rows) {
+    const newSrc = Number(row.src_entity_id) === src ? dst : Number(row.src_entity_id);
+    const newDst = row.dst_entity_id !== null && row.dst_entity_id !== undefined && Number(row.dst_entity_id) === src
+      ? dst
+      : (row.dst_entity_id === null || row.dst_entity_id === undefined ? null : Number(row.dst_entity_id));
+    try {
+      stmts.updateRelEnds.run(newSrc, newDst, Number(row.id));
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+      const target = stmts.findLiveRel!.get(
+        newSrc, newDst, String(row.dst_label ?? ''), String(row.kind), String(row.scope),
+      ) as Record<string, unknown> | undefined;
+      if (!target || Number(target.id) === Number(row.id)) throw error;
+      stmts.mergeRel!.run(
+        mergeEvidenceJson(target.evidence, row.evidence),
+        Math.max(Number(target.confidence), Number(row.confidence)),
+        earlierDate(target.valid_from, row.valid_from),
+        String(target.source),
+        new Date().toISOString(),
+        Number(target.id),
+      );
+      stmts.dropRel!.run(Number(row.id));
+    }
+  }
+  const left = Number((stmts.relLeft!.get(src, src) as { n?: unknown } | undefined)?.n || 0);
+  if (left !== 0) throw new Error(`person_relations 还有 ${left} 行挂在 src=${src}`);
 }
 
 /**
@@ -1015,6 +1095,19 @@ function prepareApplyStatements(db: DatabaseSync): { stmts: TidyStmts | null; er
           (SELECT count(*) FROM person_names WHERE entity_id=?)
         + (SELECT count(*) FROM person_plays WHERE entity_id=?)
         + (SELECT count(*) FROM person_identifiers WHERE entity_id=?) AS n`);
+      // S6：关系边表（S6 之前的老库没有）。src、dst 两列都要改指，撞 uq_rel_live 时合并。
+      const hasRel = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_relations'").get());
+      if (hasRel) {
+        stmts.personRelationsOf = db.prepare('SELECT * FROM person_relations WHERE src_entity_id=? OR dst_entity_id=?');
+        stmts.updateRelEnds = db.prepare('UPDATE person_relations SET src_entity_id=?, dst_entity_id=? WHERE id=?');
+        stmts.findLiveRel = db.prepare(`SELECT * FROM person_relations
+          WHERE src_entity_id=? AND coalesce(dst_entity_id,-1)=coalesce(?,-1)
+            AND coalesce(dst_label,'')=coalesce(?,'') AND kind=? AND scope=?
+            AND valid_to='' AND status IN ('active','pending')`);
+        stmts.mergeRel = db.prepare('UPDATE person_relations SET evidence=?, confidence=?, valid_from=?, source=?, updated_at=? WHERE id=?');
+        stmts.dropRel = db.prepare('DELETE FROM person_relations WHERE id=?');
+        stmts.relLeft = db.prepare('SELECT count(*) AS n FROM person_relations WHERE src_entity_id=? OR dst_entity_id=?');
+      }
     }
   } catch (error) {
     return { stmts: null, error: `账本表不全（${String((error as { message?: unknown } | null | undefined)?.message || error)}）` };
@@ -1494,6 +1587,7 @@ function restorePersonEvidence(stmts: PersonRestoreStmts | null, person: PersonT
     dst,
     keyOf: (row) => `${String(row.camp_id)}|${String(row.role_norm)}`,
   });
+  restored += restoreRelationEvidence(stmts, person, { src, dst });
   return restored;
 }
 
@@ -1525,7 +1619,59 @@ function preparePersonRestore(db: DatabaseSync): PersonRestoreStmts | null {
         (id, entity_id, namespace, scope, key, source, confidence, valid_from, valid_to)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
     },
+    relation: (() => {
+      const hasRel = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_relations'").get());
+      if (!hasRel) return null;
+      return {
+        byId: db.prepare('SELECT * FROM person_relations WHERE id=?'),
+        setSrc: db.prepare('UPDATE person_relations SET src_entity_id=? WHERE id=? AND src_entity_id=?'),
+        setDst: db.prepare('UPDATE person_relations SET dst_entity_id=? WHERE id=? AND dst_entity_id=?'),
+        insert: db.prepare(`INSERT INTO person_relations
+          (id, src_entity_id, dst_entity_id, dst_label, kind, direction, scope, source, confidence, evidence,
+           valid_from, valid_to, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+      };
+    })(),
   };
+}
+
+/**
+ * 撤回关系边：按快照 id 找行，被改到 dst 的端点改回 src；合并时删掉的 src 行按原 id 插回。
+ * 合后被人工改过的行不覆盖（抛 person_conflict 让整步回滚）。
+ */
+function restoreRelationEvidence(stmts: PersonRestoreStmts | null, person: PersonTableSnapshot | null, { src, dst }: { src: number; dst: number }): number {
+  const rel = stmts?.relation;
+  if (!rel || !person?.relations?.length) return 0;
+  let restored = 0;
+  for (const row of person.relations) {
+    const id = Number(row.id);
+    const cur = rel.byId.get(id) as Record<string, unknown> | undefined;
+    if (!cur) {
+      // 被并掉的行：按原 id 插回
+      rel.insert.run(
+        id, row.src_entity_id as SQLInputValue, row.dst_entity_id as SQLInputValue, row.dst_label as SQLInputValue,
+        row.kind as SQLInputValue, row.direction as SQLInputValue, row.scope as SQLInputValue,
+        row.source as SQLInputValue, row.confidence as SQLInputValue, row.evidence as SQLInputValue,
+        row.valid_from as SQLInputValue, row.valid_to as SQLInputValue, row.status as SQLInputValue,
+        row.created_at as SQLInputValue, row.updated_at as SQLInputValue,
+      );
+      restored += 1;
+      continue;
+    }
+    const curSrc = Number(cur.src_entity_id);
+    const curDst = cur.dst_entity_id === null || cur.dst_entity_id === undefined ? null : Number(cur.dst_entity_id);
+    const wantSrc = Number(row.src_entity_id);
+    const wantDst = row.dst_entity_id === null || row.dst_entity_id === undefined ? null : Number(row.dst_entity_id);
+    if (curSrc === wantSrc && curDst === wantDst) continue; // 没动过
+    if (curSrc === dst && wantSrc === src) {
+      restored += Number(rel.setSrc.run(src, id, dst).changes) || 0;
+    } else if (curDst === dst && wantDst === src) {
+      restored += Number(rel.setDst.run(src, id, dst).changes) || 0;
+    } else {
+      throw new Error(`person_conflict: rel id=${id} 端点在合并后被改过，撤回不覆盖`);
+    }
+  }
+  return restored;
 }
 
 export function undoEntityMerge(db: DatabaseSync, { mergeId = 0, log = null, now = Date.now() }: { mergeId?: number; log?: ((line: string) => void) | null; now?: number } = {}): TidyUndoResult {
@@ -1709,7 +1855,18 @@ export function undoEntityTidyRun(db: DatabaseSync, { runId = '', log = null, no
  *
  * @returns {string} 实际写入的文件路径
  */
-export function writeEntityTidyReport(file: string, { runId = '', scan = null, applied = null, personPending = null, now = Date.now(), log = null }: { runId?: string; scan?: TidyScanResult | null; applied?: TidyApplyResult | null; personPending?: PendingNameScan | null; now?: number; log?: ((line: string) => void) | null } = {}): string {
+export function writeEntityTidyReport(file: string, {
+  runId = '', scan = null, applied = null, personPending = null, relationSuspects = null, now = Date.now(), log = null,
+}: {
+  runId?: string;
+  scan?: TidyScanResult | null;
+  applied?: TidyApplyResult | null;
+  personPending?: PendingNameScan | null;
+  /** §9.7 关系维护：端点是角色 / person 实体混进角色名集合，只报不写。 */
+  relationSuspects?: RelationSuspectScan | null;
+  now?: number;
+  log?: ((line: string) => void) | null;
+} = {}): string {
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
   const target = String(file || '');
   if (!target) throw new Error('writeEntityTidyReport: file 必填');
@@ -1780,6 +1937,28 @@ export function writeEntityTidyReport(file: string, { runId = '', scan = null, a
     }
     lines.push('');
     lines.push('这张表只报不合：待审名字的解析由 resolve_pending_names 每晚重算，四类问题留给人看。');
+  }
+  lines.push('');
+  lines.push('## 关系待审（只报不写，§9.7）');
+  lines.push('');
+  if (!relationSuspects) {
+    lines.push('本轮没扫（调用方没给 relationSuspects；夜间链会在 entity_tidy 里带上）。');
+  } else if (!relationSuspects.total) {
+    lines.push(`无。扫描活边 ${relationSuspects.scanned} 条，端点为角色或 person 实体混进角色名集合的均为 0。`);
+  } else {
+    const c = relationSuspects.counts;
+    lines.push(
+      `合计 ${relationSuspects.total} 条：边端点是角色 ${c.role_endpoint} / person 实体只在角色名集合里 ${c.role_person_entity}。`,
+    );
+    lines.push('');
+    lines.push('| 类别 | 明细 |');
+    lines.push('| --- | --- |');
+    for (const item of relationSuspects.items) lines.push(`| ${item.kind} | ${esc(item.detail)} |`);
+    if (relationSuspects.total > relationSuspects.items.length) {
+      lines.push(`| - | 另有 ${relationSuspects.total - relationSuspects.items.length} 条，按类别看上面的计数 |`);
+    }
+    lines.push('');
+    lines.push('只报不删：角色实体可能哪天被人工确认为人，删了没法回头。');
   }
   lines.push('');
   lines.push('## 撤回');
