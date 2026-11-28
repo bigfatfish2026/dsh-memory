@@ -134,6 +134,11 @@ export interface SleepCfg {
     [key: string]: unknown;
   };
   entityTidy?: { apply?: unknown; [key: string]: unknown };
+  /**
+   * co-player 重算的跑团库（S8）：空 = 按 storePath 同级推 sbi/kb/kb.db，DSH_SBI_DB 优先。
+   * 只读打开，不在 sbi 库里写一个字节。
+   */
+  sbiDbPath?: string;
   pipeline?: {
     lintReview?: boolean;
     lintReviewTimeoutMs?: number;

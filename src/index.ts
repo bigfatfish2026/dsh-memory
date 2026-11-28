@@ -103,6 +103,16 @@ export interface MemoryConfig {
     [key: string]: unknown;
   };
   /**
+   * whois 的「态度」段（S9）：默认开。关掉后 memory_entity 回到一期输出，
+   * 不读 person_affect、不出现态度行。
+   */
+  whoisAttitude?: boolean;
+  /**
+   * co-player 重算用的跑团库路径（S8）：空 = 按 storePath 的同级推 sbi/kb/kb.db，
+   * 环境变量 DSH_SBI_DB 优先。只读，不写 sbi 库。
+   */
+  sbiDbPath?: string;
+  /**
    * 实体待观察（observation）登记与夜间提炼（docs/observation-plan-v2.md §4/§6/§8）。
    * enabled 默认 false：写路径不写 observe_task、夜间也不跑提炼，行为与加这项之前一致。
    */
@@ -220,6 +230,12 @@ export const Config: Schema<MemoryConfig> = Schema.object({
       maxInput: Schema.number().step(1).min(1).default(30),
     })
     .default({ enabled: false, dryRun: false, maxEntities: 20, maxInput: 30 }),
+
+  // ── 人物二期读侧（S8/S9）──
+  /** whois 态度段：默认开；关掉 = memory_entity 回到一期输出（不读 person_affect）。 */
+  whoisAttitude: Schema.boolean().default(true),
+  /** co-player 重算的跑团库：空 = 按 storePath 同级推 sbi/kb/kb.db，DSH_SBI_DB 优先。只读。 */
+  sbiDbPath: Schema.string().default(''),
 
   // ── 每轮自动回忆注入（2026-11-01 加：分级触发，让「动手前先翻记忆」变成机制）──
   /** 用户消息进来时自动检索长期记忆，拼进 system prompt。 */

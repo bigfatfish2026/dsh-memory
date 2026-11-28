@@ -29,7 +29,7 @@ test('compact 通道的 kind 都在注册表，channelStats 能报 pending/runni
   const db = freshDb();
   assert.deepEqual(
     kindsOfChannel('compact').sort(),
-    ['dedupe_check', 'entity_tidy', 'merge_op', 'person_metrics', 'resolve_pending_names', 'revocation_sweep'],
+    ['co_player_recalc', 'dedupe_check', 'entity_tidy', 'merge_op', 'person_metrics', 'resolve_pending_names', 'revocation_sweep'],
   );
   for (const kind of ['revocation_sweep', 'merge_op', 'dedupe_check', 'entity_tidy']) {
     enqueue(db, kind, `k-${kind}`, { k: kind }, { now: 1 });

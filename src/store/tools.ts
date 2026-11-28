@@ -10,6 +10,9 @@ import { needsSplitText, clampLogLine } from '../text-limit.js';
 import { enqueueSplitItem } from '../split-queue.js';
 import { observationEvidence } from './observation-records.js';
 import { liveRelationsOf, formatRelationForViewer, sliceRelationLines, WHOIS_RELATION_LIMIT } from '../person-relation.js';
+import {
+  resolveFishEntity, whoisAttitudeOf, formatWhoisAttitude, type WhoisAttitude,
+} from '../person-affect.js';
 import { scopeOfSession, sessionIdOf } from '../shared/scope.js';
 import { scopeKindOf } from '../shared/scope.js';
 import { normalizeType } from './types.js';
@@ -510,6 +513,19 @@ interface AliasOut {
   confidence: number;
 }
 
+/** whois 的「态度」段（S9）：数值直接来自 person_affect 读侧，text 是给人看的一句。 */
+interface AttitudeOut {
+  label: string;
+  valence: number;
+  evidence: number;
+  latest: string;
+  confidence: string;
+  algoVersion: string;
+  /** 按 at 时点重算时的 ISO 时刻；读当前行时不出现。 */
+  at?: string;
+  text: string;
+}
+
 /** memory_entity 回执里的身份块（S4-5）。 */
 interface EntityIdentityOut {
   path: string;
@@ -520,6 +536,8 @@ interface EntityIdentityOut {
   plays: Array<{ camp: string; role: string }>;
   /** 关系边（§7.5）：一行一条「与 <对方>：…」，已按权重×置信排好；asserted 带记忆 id。 */
   relations: Array<{ text: string; source: string; kind: string }>;
+  /** S9：与鱼鱼的态度一行（开关关 / 查鱼鱼本人 / 非 person 时不出现）。 */
+  attitude?: AttitudeOut;
   memCount: number;
   candidates?: Array<{ display: string; scope: string; memCount: number; chosen: boolean }>;
   note?: string;
@@ -542,6 +560,33 @@ function scopeLabel(scope: unknown): string {
   return '无场合信息';
 }
 
+/** whois 态度段的输出形状：数值来自读侧，text 与渲染共用 formatWhoisAttitude。 */
+function attitudeOutOf(a: WhoisAttitude): AttitudeOut {
+  return {
+    label: a.label,
+    valence: Number(Number(a.valence).toFixed(2)),
+    evidence: a.evidenceCount,
+    latest: a.latestAt,
+    confidence: a.confidence,
+    algoVersion: a.algoVersion,
+    ...(a.at ? { at: a.at } : {}),
+    text: formatWhoisAttitude(a),
+  };
+}
+
+/** 没有 affect 行时的态度段：不硬造数值，只如实说没记录。 */
+function missingAttitudeOut(): AttitudeOut {
+  return {
+    label: '还没有足够记录',
+    valence: 0,
+    evidence: 0,
+    latest: '',
+    confidence: 'unknown',
+    algoVersion: '',
+    text: '还没有足够记录',
+  };
+}
+
 /** 把 profile 的名字行折成 aliases（同 norm 合并 scope）。 */
 function aliasesOf(names: Array<{ scope: string; display: string; norm: string; kind: string; confidence: number }>): AliasOut[] {
   const byNorm = new Map<string, AliasOut>();
@@ -558,7 +603,7 @@ function aliasesOf(names: Array<{ scope: string; display: string; norm: string; 
   return [...byNorm.values()].sort((a, b) => b.confidence - a.confidence);
 }
 
-function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
+function registerEntityTool(ctx: ToolContextLike, store: MemoryStore, cfg: StoreConfig): void {
   ctx.tools.register(
     defineTool({
       name: 'memory_entity',
@@ -568,6 +613,11 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
         name: { type: 'string', required: true, description: 'Entity name or openid, e.g. "Alice" or "example-host" or "dsh-memory"' },
         limit: { type: 'number', description: 'How many entries to list. Defaults to 8.' },
         scope: { type: 'string', description: 'Optional scope override, e.g. "c:sky-post" or "g:<group openid>". Defaults to the current session.' },
+        at: {
+          type: 'string',
+          description:
+            'Optional ISO 8601 instant. Recompute the attitude section from events before that instant (display only, writes nothing). Omit for now.',
+        },
       },
       output: {
         schema: {
@@ -657,6 +707,20 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
                     },
                   },
                 },
+                attitude: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    label: { type: 'string', required: true },
+                    valence: { type: 'number', required: true },
+                    evidence: { type: 'number', required: true },
+                    latest: { type: 'string', required: true },
+                    confidence: { type: 'string', required: true },
+                    algoVersion: { type: 'string', required: true },
+                    at: { type: 'string' },
+                    text: { type: 'string', required: true },
+                  },
+                },
                 candidates: {
                   type: 'array',
                   items: {
@@ -709,6 +773,8 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
               for (const line of shown) head.push(`  ${line}`);
               if (remaining) head.push(`  还有 ${remaining} 条`);
             }
+            // S9：态度单独一行（attitude 边不再混进上面的关系清单，避免同一件事写两遍）。
+            if (id.attitude) head.push(`  态度 ${id.attitude.text}`);
             if (id.path === 'none' && id.candidates?.length) {
               head.push('  近似候选（按同前缀 / 包含 / 编辑距离，非向量）：');
               for (const [i, c] of id.candidates.entries()) {
@@ -773,12 +839,34 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
             : [],
           plays: profile ? profile.plays.map((p) => ({ camp: p.campId || '(未知团)', role: p.role })) : [],
           relations: profile && resolved.entityId !== null
-            ? liveRelationsOf(store.db(), Number(resolved.entityId), { limit: 200 }).map((r) => ({
-              text: formatRelationForViewer(r, Number(resolved.entityId)), source: r.source, kind: r.kind,
-            }))
+            ? liveRelationsOf(store.db(), Number(resolved.entityId), { limit: 200 })
+              // attitude 单独成段（见下面的 attitude 字段），不再在关系清单里重复一次。
+              .filter((r) => r.kind !== 'attitude')
+              .map((r) => ({
+                text: formatRelationForViewer(r, Number(resolved.entityId)), source: r.source, kind: r.kind,
+              }))
             : [],
           memCount: profile?.memCount ?? 0,
         };
+        // S9：命中 person 时读 person_affect 当前行；at 给了就按该时刻用同一套 scoreEvents 重算展示。
+        // 开关关（whoisAttitude=false）、查鱼鱼本人、非 person 实体都不出这段，回到一期输出。
+        const atRaw = String(args.at ?? '').trim();
+        if (resolved.entityId !== null && cfg.whoisAttitude !== false) {
+          const db = store.db();
+          const entityId = Number(resolved.entityId);
+          try {
+            const fishId = resolveFishEntity(db).entityId;
+            const ent = db.prepare('SELECT etype, status FROM entities WHERE id=?').get(entityId) as
+              | { etype?: unknown; status?: unknown }
+              | undefined;
+            if (entityId !== fishId && String(ent?.etype ?? '') === 'person' && String(ent?.status ?? '') === 'active') {
+              const a = whoisAttitudeOf(db, entityId, { fishId, at: atRaw || null });
+              identity.attitude = a ? attitudeOutOf(a) : missingAttitudeOut();
+            }
+          } catch {
+            // 老库没有 person_affect / person 索引：如实退回一期输出，不让 whois 整条失败。
+          }
+        }
         if (resolved.path === 'ambiguous' || (resolved.candidates.length > 1 && resolved.entityId !== null)
           || (resolved.path === 'none' && resolved.candidates.length > 0)) {
           identity.candidates = resolved.candidates.map((c, i) => ({
@@ -826,5 +914,5 @@ export function registerStoreTools(ctx: ToolContextLike, store: MemoryStore, cfg
   registerArchive(ctx, store);
   registerMerge(ctx, store, cfg);
   registerReflect(ctx, store);
-  registerEntityTool(ctx, store);
+  registerEntityTool(ctx, store, cfg);
 }
