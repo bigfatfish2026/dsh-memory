@@ -28,6 +28,7 @@ import { verifySurface } from './lib/surface-invariants.mjs';
 
 export const PERSON_TABLES = ['person_identifiers', 'person_names', 'person_plays'];
 export const RELATION_TABLES = ['relation_kinds', 'person_relations'];
+export const AFFECT_TABLES = ['person_affect'];
 
 /** 与设计稿 §4.2 逐字对齐；注释说明取舍，列顺序别乱动。 */
 export const PERSON_DDL = [
@@ -133,11 +134,39 @@ export const RELATION_KINDS = [
   { kind: 'attitude', label: '对鱼鱼的态度', direction: 'directed', source: 'derived', note: 'src=人→dst=鱼鱼，数值仍存 person_affect' },
 ];
 
+/**
+ * 态度数值表（S8，§7.2 attitude 档 / §7.6 末条 / §8 S8）。
+ *
+ * 键照稿 §7.6 改成三元组 (src_entity_id, dst_entity_id, algo_version)：attitude 是
+ * 「人对鱼鱼（dst）」的一条边，数值挂在这条边上，dst 不该省。票面给的 entity_id 单键
+ * 表达不了 dst，稿子更细，按稿子落。
+ * evidence 是 JSON 数组，每项 {memory_id, event, quote, at, weight}；confidence 是
+ * high/medium/low/unknown 四档词（票面要求 TEXT）。algo_version 一换就整表重刷，旧版本行留档。
+ */
+export const AFFECT_DDL = [
+  `CREATE TABLE IF NOT EXISTS person_affect (
+  id            INTEGER PRIMARY KEY,
+  src_entity_id INTEGER NOT NULL REFERENCES entities(id),
+  dst_entity_id INTEGER NOT NULL REFERENCES entities(id),
+  valence       REAL NOT NULL DEFAULT 0,
+  intensity     REAL NOT NULL DEFAULT 0,
+  confidence    TEXT NOT NULL DEFAULT 'unknown',
+  basis         TEXT NOT NULL DEFAULT '',
+  evidence      TEXT NOT NULL DEFAULT '[]',
+  algo_version  TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  UNIQUE(src_entity_id, dst_entity_id, algo_version)
+)`,
+  `CREATE INDEX IF NOT EXISTS idx_affect_src ON person_affect(src_entity_id, algo_version)`,
+  `CREATE INDEX IF NOT EXISTS idx_affect_dst ON person_affect(dst_entity_id, algo_version)`,
+  `CREATE INDEX IF NOT EXISTS idx_affect_algo ON person_affect(algo_version, updated_at)`,
+];
+
 /** entity_surface 的 scope 列：§4.3。存量靠默认值落 'global'，不写行。 */
 export const SCOPE_COLUMN_DDL =
   `ALTER TABLE entity_surface ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'`;
 
-export const PERSON_SCHEMA_VERSION = '2';
+export const PERSON_SCHEMA_VERSION = '3';
 
 function open(dbPath, readOnly = false) {
   const db = openDb(dbPath, { readOnly });
@@ -177,14 +206,14 @@ export function applyPersonSchema(dbPath, { dryRun = false, logger = console.log
     try {
       const cols = tableExists(db, 'entity_surface') ? columnsOf(db, 'entity_surface') : [];
       logger(`[dry-run] ${dbPath}`);
-      for (const sql of [...PERSON_DDL, ...RELATION_DDL]) logger(`${sql.replace(/\s+/g, ' ').trim()};`);
+      for (const sql of [...PERSON_DDL, ...RELATION_DDL, ...AFFECT_DDL]) logger(`${sql.replace(/\s+/g, ' ').trim()};`);
       logger(`scope 列：${cols.includes('scope') ? '已存在' : '缺，将 ALTER'}`);
-      for (const t of [...PERSON_TABLES, ...RELATION_TABLES]) logger(`${t}: ${tableExists(db, t) ? '已存在' : '缺'}`);
+      for (const t of [...PERSON_TABLES, ...RELATION_TABLES, ...AFFECT_TABLES]) logger(`${t}: ${tableExists(db, t) ? '已存在' : '缺'}`);
       const kinds = tableExists(db, 'relation_kinds')
         ? Number(db.prepare('SELECT count(*) AS n FROM relation_kinds').get()?.n || 0)
         : 0;
       logger(`relation_kinds：现有 ${kinds} 条，种子 ${RELATION_KINDS.length} 条（INSERT OR IGNORE）`);
-      return { applied: false, statements: PERSON_DDL.length + RELATION_DDL.length + (cols.includes('scope') ? 0 : 1) };
+      return { applied: false, statements: PERSON_DDL.length + RELATION_DDL.length + AFFECT_DDL.length + (cols.includes('scope') ? 0 : 1) };
     } finally {
       db.close();
     }
@@ -196,6 +225,7 @@ export function applyPersonSchema(dbPath, { dryRun = false, logger = console.log
     try {
       for (const sql of PERSON_DDL) db.exec(sql);
       for (const sql of RELATION_DDL) db.exec(sql);
+      for (const sql of AFFECT_DDL) db.exec(sql);
       scopeAdded = ensureScopeColumn(db).added;
       // 10 档 kind 种子：字典只增不改，OR IGNORE 保证重跑 changes=0；人工改过的行不覆盖。
       const kindStmt = db.prepare(
@@ -208,8 +238,8 @@ export function applyPersonSchema(dbPath, { dryRun = false, logger = console.log
       try { db.exec('ROLLBACK'); } catch { /* 交给 sqlite */ }
       throw error;
     }
-    logger(`已应用人物索引结构：${dbPath}（三表 + 关系两表 + scope 列${scopeAdded ? '，本次新增' : '，原本就有'}）`);
-    return { applied: true, statements: PERSON_DDL.length + RELATION_DDL.length + (scopeAdded ? 1 : 0), scopeAdded };
+    logger(`已应用人物索引结构：${dbPath}（三表 + 关系两表 + 态度表 + scope 列${scopeAdded ? '，本次新增' : '，原本就有'}）`);
+    return { applied: true, statements: PERSON_DDL.length + RELATION_DDL.length + AFFECT_DDL.length + (scopeAdded ? 1 : 0), scopeAdded };
   } finally {
     db.close();
   }
@@ -290,7 +320,7 @@ export function verifyPersonSchema(dbPath) {
     }
 
     // 关系两表（S6）：表/字典/索引/dst_label 约束/端点有效性
-    for (const t of RELATION_TABLES) {
+    for (const t of [...RELATION_TABLES, ...AFFECT_TABLES]) {
       if (!tableExists(db, t)) {
         report.tables[t] = { exists: false, columns: [], indexes: [], rows: null };
         continue;
@@ -337,6 +367,20 @@ export function verifyPersonSchema(dbPath) {
       push(inv, 'P17', 'person_relations.dst 非空时指向有效实体', badDst.length, badDst.slice(0, 10));
     }
 
+    // 态度数值表（S8）：表/取值域/JSON/唯一键
+    const affectMissing = AFFECT_TABLES.filter((t) => !tableExists(db, t));
+    push(inv, 'P18', 'person_affect 表存在', affectMissing.length, affectMissing);
+    if (tableExists(db, 'person_affect')) {
+      const badValence = db.prepare('SELECT id, valence FROM person_affect WHERE valence < -1 OR valence > 1').all();
+      push(inv, 'P19', 'person_affect.valence ∈ [-1,1]', badValence.length, badValence.slice(0, 10));
+      const badIntensity = db.prepare('SELECT id, intensity FROM person_affect WHERE intensity < 0').all();
+      push(inv, 'P20', 'person_affect.intensity >= 0', badIntensity.length, badIntensity.slice(0, 10));
+      const badJson = db.prepare("SELECT id FROM person_affect WHERE json_valid(evidence) = 0").all();
+      push(inv, 'P21', 'person_affect.evidence 是合法 JSON', badJson.length, badJson.slice(0, 10));
+      push(inv, 'P22', 'person_affect 有 UNIQUE(src_entity_id, dst_entity_id, algo_version)',
+        hasUniqueIndex(db, 'person_affect', null, ['src_entity_id', 'dst_entity_id', 'algo_version']) ? 0 : 1, '缺唯一索引');
+    }
+
     report.invariants = inv;
     report.surface = verifySurface(db);
     report.ok = report.integrity === 'ok'
@@ -350,12 +394,12 @@ export function verifyPersonSchema(dbPath) {
 
 export function printVerify(report, logger = console.log) {
   logger(`库：${report.dbPath}  journal_mode=${report.journalMode}  integrity_check=${report.integrity}`);
-  for (const id of ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10', 'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17']) {
+  for (const id of ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10', 'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19', 'P20', 'P21', 'P22']) {
     const r = report.invariants.find((x) => x.id === id);
     if (r) logger(`${r.id} ${r.ok ? 'ok' : 'FAIL'} rows=${r.rows}  ${r.name}`);
   }
   for (const r of report.surface) logger(`${r.id} ${r.ok ? 'ok' : 'FAIL'} rows=${r.rows}  ${r.name}`);
-  for (const t of [...PERSON_TABLES, ...RELATION_TABLES]) {
+  for (const t of [...PERSON_TABLES, ...RELATION_TABLES, ...AFFECT_TABLES]) {
     const row = report.tables[t];
     logger(`${t}: ${row?.exists ? `rows=${row.rows} indexes=${row.indexes.join(',')}` : '缺失'}`);
   }

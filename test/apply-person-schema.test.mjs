@@ -215,3 +215,33 @@ test('S6：关系两表 + 10 档 kind 种子，重跑幂等，dst_label 至少�
   assert.equal(Number(db.prepare('SELECT count(*) AS n FROM person_relations').get().n), 1);
   db.close();
 });
+
+test('S8：person_affect 建表 / 索引 / 版本 3 / UNIQUE 幂等', () => {
+  const { dbPath } = tmpMemoryDb();
+  applyPersonSchema(dbPath, { logger: () => {} });
+  const q = new DatabaseSync(dbPath, { readOnly: true });
+  assert.ok(q.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_affect'").get(), 'person_affect 要在');
+  const cols = q.prepare('PRAGMA table_info(person_affect)').all().map((c) => String(c.name));
+  for (const c of ['id', 'src_entity_id', 'dst_entity_id', 'valence', 'intensity', 'confidence', 'basis', 'evidence', 'algo_version', 'updated_at']) {
+    assert.ok(cols.includes(c), `缺列 ${c}`);
+  }
+  const idx = q.prepare("PRAGMA index_list('person_affect')").all().map((i) => String(i.name));
+  assert.ok(idx.includes('idx_affect_src') && idx.includes('idx_affect_dst') && idx.includes('idx_affect_algo'), '索引齐全');
+  assert.equal(String(q.prepare("SELECT value FROM meta WHERE key='person_schema_version'").get().value), '3');
+  q.close();
+
+  const db = new DatabaseSync(dbPath);
+  db.exec("INSERT INTO entities(id,norm,display,etype) VALUES(1,'a','A','person')");
+  db.exec("INSERT INTO entities(id,norm,display,etype) VALUES(99,'fish','鱼鱼','person')");
+  const ins = db.prepare(`INSERT INTO person_affect(src_entity_id,dst_entity_id,valence,intensity,confidence,basis,evidence,algo_version,updated_at)
+    VALUES(1,99,0.5,0.4,'low','x','[]','affect-v1','2026-11-29')`);
+  ins.run();
+  assert.throws(() => ins.run(), /UNIQUE constraint failed/, 'UNIQUE(src,dst,algo_version) 要生效');
+  // 自检五项全过
+  const report = verifyPersonSchema(dbPath);
+  for (const id of ['P18', 'P19', 'P20', 'P21', 'P22']) {
+    const r = report.invariants.find((x) => x.id === id);
+    assert.ok(r && r.ok, `${id} 要 ok：${r?.name}`);
+  }
+  db.close();
+});
