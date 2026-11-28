@@ -19,15 +19,58 @@ import type { DatabaseSync } from 'node:sqlite';
 export const MEMORY_COLUMNS = [
   'id', 'text', 'tags', 'source', 'ts', 'type', 'entities', 'validFrom',
   'supersedes', 'updatedAt', 'status', 'reason', 'supersededBy', 'validTo',
-  'confidence', 'extra', 'present', 'rowSeq',
+  'confidence', 'scope', 'extra', 'present', 'rowSeq',
 ];
 const MEMORY_PLAIN_COLUMNS = [
-  'source', 'ts', 'type', 'validFrom', 'updatedAt', 'status', 'reason', 'supersededBy', 'validTo',
+  'source', 'ts', 'type', 'validFrom', 'updatedAt', 'status', 'reason', 'supersededBy', 'validTo', 'scope',
 ];
 const MEMORY_JSON_COLUMNS = ['tags', 'entities', 'supersedes'];
 export const UPSERT_MEMORY_SQL = `INSERT INTO memories (${MEMORY_COLUMNS.join(', ')})
 VALUES (${MEMORY_COLUMNS.map(() => '?').join(', ')})
 ON CONFLICT(id) DO UPDATE SET ${MEMORY_COLUMNS.filter((c) => c !== 'id').map((c) => `${c}=excluded.${c}`).join(', ')}`;
+
+/* ── memories.scope 列的存在性 ────────────────────────────────────────────
+ * S4 给 memories 加了 scope 列（apply-memory-scope.mjs）。老库/测试库可能还没跑脚本，
+ * 这里照 entityGraph.hasOriginColumn 的口径做一次探测：没有列就按老列集读写，
+ * 记忆照常落库，只是 scope 不生效——不许因为缺一列把整条记忆写失败。
+ * 探测结果按连接缓存；脚本跑完要重载插件（本进程内连接不会自己知道加了列）。
+ */
+const SCOPE_COLUMN = new WeakMap<DatabaseSync, boolean>();
+const UPSERT_SQL_CACHE = new Map<string, string>();
+
+export function hasMemoryScopeColumn(db: DatabaseSync): boolean {
+  const hit = SCOPE_COLUMN.get(db);
+  if (hit !== undefined) return hit;
+  let ok = false;
+  try {
+    ok = (db.prepare("PRAGMA table_info('memories')").all() as Array<{ name?: unknown }>)
+      .some((r) => String(r.name) === 'scope');
+  } catch {
+    ok = false;
+  }
+  SCOPE_COLUMN.set(db, ok);
+  return ok;
+}
+
+/** 当前库里 memories 实际可用的列（老库少 scope 一列）。 */
+export function memoryColumnsOf(db: DatabaseSync): string[] {
+  return hasMemoryScopeColumn(db) ? MEMORY_COLUMNS : MEMORY_COLUMNS.filter((c) => c !== 'scope');
+}
+
+/** 按列集取 UPSERT 语句（同一列集只拼一次）。 */
+export function upsertMemorySqlOf(db: DatabaseSync): string {
+  const cols = memoryColumnsOf(db);
+  const key = cols.join(',');
+  let sql = UPSERT_SQL_CACHE.get(key);
+  if (!sql) {
+    sql = `INSERT INTO memories (${cols.join(', ')})
+VALUES (${cols.map(() => '?').join(', ')})
+ON CONFLICT(id) DO UPDATE SET ${cols.filter((c) => c !== 'id').map((c) => `${c}=excluded.${c}`).join(', ')}`;
+    UPSERT_SQL_CACHE.set(key, sql);
+  }
+  return sql;
+}
+
 
 function parseJsonColumn(value: unknown, fallback: unknown): unknown {
   if (value === null || value === undefined || value === '') return fallback;
@@ -77,6 +120,7 @@ export function recordToRow(rec: MemoryRecord, rowSeq: number): MemoryRow {
     supersededBy: rec.supersededBy ?? null,
     validTo: rec.validTo ?? null,
     confidence: rec.confidence === undefined ? null : Number(rec.confidence),
+    scope: rec.scope === undefined || rec.scope === null ? null : String(rec.scope),
     extra: Object.keys(extra).length > 0 ? JSON.stringify(extra) : null,
     present: JSON.stringify(Object.keys(rec)),
     rowSeq,
@@ -86,8 +130,9 @@ export function recordToRow(rec: MemoryRecord, rowSeq: number): MemoryRow {
 
 /** 从 memories 表按 rowSeq 读出全部记录，内存结构跟原来的 jsonl 记录一致 */
 export function loadMemories(state: StoreState): MemoryRecord[] {
-  const rows = state.connect().prepare(
-    `SELECT ${MEMORY_COLUMNS.join(', ')} FROM memories ORDER BY rowSeq, id`,
+  const d = state.connect();
+  const rows = d.prepare(
+    `SELECT ${memoryColumnsOf(d).join(', ')} FROM memories ORDER BY rowSeq, id`,
   ).all();
   const out = [];
   state.rowSeqById.clear();
@@ -104,7 +149,8 @@ export function loadMemories(state: StoreState): MemoryRecord[] {
 export function upsertRow(state: StoreState, rec: MemoryRecord, rowSeq: number): void {
   const row = recordToRow(rec, rowSeq);
   const d = state.connect();
-  d.prepare(UPSERT_MEMORY_SQL).run(...MEMORY_COLUMNS.map((c) => row[c]));
+  const cols = memoryColumnsOf(d);
+  d.prepare(upsertMemorySqlOf(d)).run(...cols.map((c) => row[c]));
   syncMetaRowCount(state, d);
 }
 

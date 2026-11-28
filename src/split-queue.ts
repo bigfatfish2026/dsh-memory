@@ -31,6 +31,8 @@ export interface SplitQueueItem {
   op?: string;
   batch?: string;
   reason?: string;
+  /** 来源场合（S4）：拆出来的子段继承它，别丢成 unknown。 */
+  scope?: string;
   dryRun?: boolean;
   log?: (line: string) => void;
   now?: number;
@@ -91,6 +93,7 @@ export function enqueueSplitItem(db: DatabaseSync | null, item: SplitQueueItem =
     batch: String(item.batch || ''),
     length: text.length,
     reason: String(item.reason || 'over_max'),
+    scope: String(item.scope || ''),
   };
   try {
     const row = enqueue(db, SPLIT_KIND, key, payload, {

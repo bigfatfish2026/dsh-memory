@@ -31,6 +31,8 @@ export interface MemoryRecord {
   supersededBy?: string | null;
   validTo?: string;
   confidence?: number;
+  /** 来源场合（S4）：g:<群 openid> / c2c:<私聊 openid> / c:<camp_id> / s:<会话 id> / unknown。 */
+  scope?: string;
   [key: string]: unknown;
 }
 
@@ -127,6 +129,8 @@ export interface RecordMeta {
   status?: string;
   /** 拆分子段的组标记（source/expected/index），落进 extra，整组收尾时按它核对。 */
   __splitGroup?: { source: string; expected: number; index: number };
+  /** 来源场合（S4）：调用方按会话/团号填，空 = 落 unknown。 */
+  scope?: string;
   [key: string]: unknown;
 }
 

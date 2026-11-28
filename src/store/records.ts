@@ -14,6 +14,7 @@ import { entityKeysMountedOn, entityKeysOf, notifyEntityNamesChanged } from './o
 import { reviewObservationsOnEvidenceChange } from './observation-review.js';
 import type { ReviewResult } from './observation-review.js';
 import { clamp01, dateFromHead, dateOnly, entityList, normalizeType } from './types.js';
+import { inheritScope } from '../shared/scope.js';
 import { logStore } from './log.js';
 import type {
   CoarseHit, DiscardedRecord, MemoryPatch, MemoryRecord, MemoryView, RecordMeta, SavedRecord,
@@ -72,6 +73,8 @@ interface MergeFields {
   type?: string;
   confidence?: number;
   validFrom: string;
+  /** 合并后条目的来源场合：源条一致才继承，否则 unknown（S4）。 */
+  scope: string;
 }
 
 /**
@@ -134,6 +137,8 @@ export function buildNewRecord({ trimmed, tagList, type, source, meta, entities 
     source: source || 'agent',
     ts: new Date().toISOString(),
   };
+  // 来源场合（S4）：调用方知道就填，不知道落 unknown，别留空让人以为没写
+  record.scope = String(meta.scope ?? '').trim() || 'unknown';
   if (type === 'opinion') record.confidence = clamp01(meta.confidence, 0.7);
   else if (meta.confidence !== undefined) record.confidence = clamp01(meta.confidence, 1);
   // 拆分子段要「写入那一刻就不可召回」：status 在同一笔 save 事务里落库，别事后再补一次 UPDATE。
@@ -440,6 +445,7 @@ function aggregateMergeFields(sources: MemoryRecord[], meta: RecordMeta): MergeF
   let type = meta.type;
   let confidence = meta.confidence;
   let validFrom = dateOnly(meta.validFrom);
+  const scopes = sources.map((m) => m.scope as string | undefined);
   for (const m of sources) {
     for (const e of m.entities || []) entities.add(e);
     if (!type) type = m.type;
@@ -449,7 +455,8 @@ function aggregateMergeFields(sources: MemoryRecord[], meta: RecordMeta): MergeF
     const from = dateOnly(m.validFrom) || dateOnly(m.ts);
     if (from && (!validFrom || from < validFrom)) validFrom = from;
   }
-  return { entities, type, confidence, validFrom };
+  const scope = String(meta.scope ?? '').trim() || inheritScope(scopes);
+  return { entities, type, confidence, validFrom, scope };
 }
 
 /**
@@ -474,7 +481,7 @@ export async function mergeMemories(
   if (!meta.__lintChecked) assertTextLint(state, 'merge', trimmed, meta.sourceFile || 'merge', meta.__lintReview);
   const tagList = Array.isArray(tags) ? tags.map(String) : [];
   const sources = list.map((id) => state.metas.find((m) => m.id === id)) as MemoryRecord[];
-  const { entities, type, confidence, validFrom } = aggregateMergeFields(sources, meta);
+  const { entities, type, confidence, validFrom, scope } = aggregateMergeFields(sources, meta);
 
   // 写入闸先于任何落库：DUPLICATE 连新条带旧条都不动
   // 2026-11-05 t-fix-first-run：本批源 id + supersedes 里点名的 id 全部排除出召回。
@@ -506,7 +513,7 @@ export async function mergeMemories(
     tagList,
     type: normalizeType(type, tagList, trimmed),
     source: 'sleep:merge',
-    meta: { ...meta, confidence },
+    meta: { ...meta, confidence, scope },
     entities: [...entities],
     validFrom,
     supersedes,

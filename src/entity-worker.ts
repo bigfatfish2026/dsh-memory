@@ -38,6 +38,8 @@ import {
 } from './entity-queue.js';
 import type { CurateClaim } from './entity-queue.js';
 import { gateEntityName, upsertEntity, insertMemoryEntity, entityIssue } from './entity-gate.js';
+import { hasMemoryScopeColumn } from './store/rows.js';
+import { personResolverOf } from './person-resolve.js';
 import { hasMemoryLinkTable, writeSupersedesLink } from './memory-link.js';
 import { keyLog } from './file-log.js';
 import type { KeyLogConfig } from './file-log.js';
@@ -76,6 +78,8 @@ export interface LinkCandidateRow {
   id: string;
   text: string;
   ts: string;
+  /** 来源场合（S4，老库没 scope 列时缺省）。 */
+  scope?: string;
 }
 
 /** 领到的一条 + 它对应的 memories 行（可能已经被删，故为 undefined）。 */
@@ -281,7 +285,9 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   const claimed = claimBatch(db, { owner, batch: Number(q.batch) || BATCH, now, leaseMs: Number(q.leaseMs) || LEASE_MS });
   if (!claimed.length) return null;
 
-  const getMem = db.prepare('SELECT id, text, ts FROM memories WHERE id=?');
+  // memories.scope 是 S4 新列：老库没跑迁移脚本时按老列读，scope 缺省按 unknown
+  const memCols = hasMemoryScopeColumn(db) ? 'id, text, ts, scope' : 'id, text, ts';
+  const getMem = db.prepare(`SELECT ${memCols} FROM memories WHERE id=?`);
   const rows = claimed.map((c) => ({ ...c, mem: getMem.get(String(c.dedupe_key)) as LinkCandidateRow | undefined }));
   const alive = rows.filter((r) => r.mem) as Array<ClaimedRow & { mem: LinkCandidateRow }>;
   for (const r of rows.filter((x) => !x.mem)) {
@@ -305,6 +311,8 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
       items: alive.map((r) => ({
         id: r.mem.id,
         text: r.mem.text,
+        // S4：来源场合跟着条目走，person 解析拿它做 scope
+        source_scope: String(r.mem.scope ?? '').trim() || 'unknown',
       })),
       log,
       // 2026-11-14：不再传 maxTokens（配置口子已删），由 provider 封顶
@@ -344,6 +352,9 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   // 只有事务本身坏了（BEGIN/COMMIT 失败）才整批退回。
   const landed: LandedRow[] = [];
   const rowFailed: FailedRow[] = [];
+  const resolveMs: number[] = [];
+  // 每库一个解析器（WeakMap 注册表），这里取一次给整批复用
+  const resolver = personResolverOf(db);
   try {
     withTransaction(db, () => {
       for (const it of items) {
@@ -374,6 +385,55 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
                   now,
                 });
               }
+              return;
+            }
+            // S4-2：person 先过 resolve(name, scope) 再落 memory_entity；
+            // 解析不出（none/ambiguous）走 entity_issue + 待审名字行，不硬塞成新实体。
+            if (g.etype === 'person') {
+              const scope = String(target.mem.scope ?? '').trim() || 'unknown';
+              const at = Date.now();
+              const resolved = resolver.resolveAndRecord(it.name, scope, {
+                campId: scope.startsWith('c:') ? scope.slice(2) : '',
+              });
+              resolveMs.push(Date.now() - at);
+              if (resolved.entityId === null) {
+                const reason = resolved.path === 'ambiguous' ? 'person_ambiguous' : 'person_unresolved';
+                rejected[reason] = (rejected[reason] || 0) + 1;
+                entityIssue(db, {
+                  memoryId: target.mem.id,
+                  norm: g.norm,
+                  raw: it.name,
+                  reason,
+                  detail: JSON.stringify({
+                    scope,
+                    path: resolved.path,
+                    reason: resolved.reason,
+                    candidates: resolved.candidates.slice(0, 5).map((c) => `${c.display}@${c.scope}`),
+                  }).slice(0, 400),
+                  now,
+                });
+                return;
+              }
+              // 证据链落 memory_entity.attrs：解析路径 + 置信 + 场合（回查「这话按谁算的」）
+              const attrs: Record<string, string> = {
+                ...(g.attrs || {}),
+                resolve: resolved.path,
+                resolve_confidence: String(Number(resolved.confidence.toFixed(3))),
+                resolve_scope: scope,
+              };
+              if (resolved.candidates.length > 1) {
+                attrs.resolve_candidates = resolved.candidates.slice(0, 5).map((c) => `${c.display}@${c.scope}`).join('|');
+              }
+              if (insertMemoryEntity(db, {
+                memoryId: target.mem.id,
+                entityId: resolved.entityId,
+                ts: target.mem.ts,
+                attrs,
+                origin: 'agent',
+                log: (line) => keyLog(cfg, line),
+              })) written += 1;
+              accepted += 1;
+              landed.push({ id: target.mem.id, attempts: target.attempts, ms: Date.now() - rowAt });
               return;
             }
             const ent = upsertEntity(db, {
@@ -494,6 +554,11 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
     for (const r of alive) failOne(db, { id: r.id, attempts: r.attempts, error: `db: ${msg}`, now });
     log?.(`[entity-queue] 一批收尾失败（实体已落库，重跑幂等）：${msg}`);
     return { claimed: claimed.length, accepted, written, rejected, failed: alive.length, done: 0, llmCalls, error: msg };
+  }
+  if (resolveMs.length) {
+    const sorted = resolveMs.slice().sort((a, b) => a - b);
+    const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+    log?.(`[entity-queue] person resolve ${resolveMs.length} 次，p50=${sorted[Math.floor(sorted.length / 2)]}ms p95=${p95}ms max=${sorted[sorted.length - 1]}ms`);
   }
   return {
     claimed: claimed.length,
