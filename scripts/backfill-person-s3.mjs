@@ -24,12 +24,10 @@ import { openDb, resolveDbPath } from './lib/db.mjs';
 import { verifySurface } from './lib/surface-invariants.mjs';
 import { applyEntityTidy, hasPersonTables } from '../lib/entity-tidy.js';
 import { normalizeEntity } from '../lib/shared/entity-normalize.js';
+import { parseSpeakers } from './lib/speaker.mjs';
 
 const normOf = (s) => normalizeEntity(String(s ?? '').trim()).norm;
 const nowIso = () => new Date().toISOString();
-
-/** 正文 speaker 形态：角色|玩家: 台词（稿 §8 S2.3 原正则）。 */
-const SPEAKER_RE = /([^\n:|]{1,12})\|([^\n:|]{1,12}): /g;
 
 /**
  * 判重清单：每条都是模型判定，evidence 写依据原句 / 同团同 speaker 对 / 关系，不靠字面相似。
@@ -146,6 +144,29 @@ export const CANDIDATES = [
   },
 ];
 
+/**
+ * 合组 dst 的期望身份（norm 已过 normalizeEntity）：写锁内拿它核对「这份库是不是清单描述的那份」。
+ * 只核 dst：src 的 norm 不参与合并判断，重复执行时可能已被改成别的名字。
+ */
+export const S3_EXPECT_NORM = {
+  99: '鱼鱼',
+  141: 'jellyfish也是鱼',
+  1: 'julia',
+  102: 'anri',
+  6590: '七叶咕咕',
+  7959: '辣鸡浣熊',
+  6008: '摩根',
+  638: '凯瑟琳',
+  6521: '兰克儿·罗迪斯',
+  6582: '娜娜莉',
+  6030: '米拉贝拉',
+  5068: '青蛙',
+  4997: '雪球',
+  5284: '霍纳斯',
+  6857: '莉莉艾尔-凯伦',
+  6577: '神无月玲奈',
+};
+
 /* ---------- 基础工具 ---------- */
 
 function tableCount(db, table) {
@@ -181,18 +202,33 @@ function countsSnapshot(db) {
   };
 }
 
-function backup(dbPath) {
+/**
+ * 备份：先 checkpoint 并检查 busy，再用 VACUUM INTO 出一份自洽副本（不再顺序拷 db/wal/shm）。
+ * 副本当场打开核 integrity 与 entities 行数，md5 覆盖的是这份自洽副本。
+ * @returns {{path:string, md5:string, entities:number}}
+ */
+function backup(dbPath, db) {
   const dir = path.join(path.dirname(dbPath), 'backup');
   fs.mkdirSync(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const dst = path.join(dir, `memory-before-person-s3-${stamp}.db`);
-  fs.copyFileSync(dbPath, dst);
-  for (const suffix of ['-wal', '-shm']) {
-    if (fs.existsSync(`${dbPath}${suffix}`)) fs.copyFileSync(`${dbPath}${suffix}`, `${dst}${suffix}`);
+  let dst = path.join(dir, `memory-before-person-s3-${stamp}.db`);
+  for (let n = 1; fs.existsSync(dst); n += 1) dst = path.join(dir, `memory-before-person-s3-${stamp}-${n}.db`);
+  const ckpt = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+  if (ckpt && Number(ckpt.busy) > 0) throw new Error(`备份前 checkpoint 未完成：busy=${ckpt.busy}`);
+  db.exec(`VACUUM INTO '${dst.replace(/'/g, "''")}'`);
+  const expectRows = Number(db.prepare('SELECT count(*) AS n FROM entities').get()?.n || 0);
+  const check = new DatabaseSync(dst, { readOnly: true });
+  try {
+    const integ = String(check.prepare('PRAGMA integrity_check').get()?.integrity_check ?? '');
+    if (integ !== 'ok') throw new Error(`备份 integrity_check=${integ}`);
+    const rows = Number(check.prepare('SELECT count(*) AS n FROM entities').get()?.n || 0);
+    if (rows !== expectRows) throw new Error(`备份 entities ${rows} 行 ≠ 当前 ${expectRows} 行`);
+  } finally {
+    check.close();
   }
   const md5 = crypto.createHash('md5').update(fs.readFileSync(dst)).digest('hex');
   fs.writeFileSync(`${dst}.md5`, `${md5}  ${dst}\n`);
-  return { path: dst, md5 };
+  return { path: dst, md5, entities: expectRows };
 }
 
 /* ---------- 三项未测 ---------- */
@@ -233,45 +269,49 @@ function playerIndex(db) {
   return out;
 }
 
-/** 扫全量 chunk，产 (entity|roleNorm) → Set(camp) 与未知玩家对。只读 kb。 */
-function scanSpeakers(kbPath, players) {
-  const byCamp = new Map();
-  const unknown = new Map();
-  let chunks = 0;
-  let withSpeaker = 0;
-  if (!fs.existsSync(kbPath)) return { byCamp, unknown, chunks, withSpeaker, error: `kb 不存在：${kbPath}` };
+/** 扫全量 chunk，产 speaker 原文对；连接当场关掉，写事务里不再读 kb。只读 kb。 */
+function scanSpeakers(kbPath) {
+  const out = { pairs: [], chunks: 0, withSpeaker: 0, error: '' };
+  if (!kbPath) { out.error = '未指定 kb 路径'; return out; }
+  if (!fs.existsSync(kbPath)) { out.error = `kb 不存在：${kbPath}`; return out; }
   const kb = new DatabaseSync(kbPath, { readOnly: true });
   try {
-    for (const row of kb.prepare('SELECT camp_id, text FROM chunks').all()) {
-      chunks += 1;
-      const text = String(row?.text ?? '');
-      const camp = String(row.camp_id);
-      let hit = false;
-      let m;
-      SPEAKER_RE.lastIndex = 0;
-      while ((m = SPEAKER_RE.exec(text))) {
-        const role = m[1].trim();
-        const player = m[2].trim();
-        const roleNorm = normOf(role);
-        const playerNorm = normOf(player);
-        if (!roleNorm || !playerNorm) continue;
-        hit = true;
-        const entityId = players.get(playerNorm);
-        if (entityId) {
-          const key = `${entityId}|${roleNorm}`;
-          if (!byCamp.has(key)) byCamp.set(key, new Set());
-          byCamp.get(key).add(camp);
-        } else {
-          const key = `${role}｜${player}｜${camp}`;
-          unknown.set(key, (unknown.get(key) || 0) + 1);
-        }
-      }
-      if (hit) withSpeaker += 1;
+    if (!kb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'").get()) {
+      out.error = `kb 缺 chunks 表：${kbPath}`;
+      return out;
     }
+    for (const row of kb.prepare('SELECT camp_id, text FROM chunks').all()) {
+      out.chunks += 1;
+      const hits = parseSpeakers(row?.text);
+      if (hits.length) out.withSpeaker += 1;
+      for (const h of hits) out.pairs.push({ camp: String(row.camp_id), role: h.role, player: h.player });
+    }
+    return out;
   } finally {
     kb.close();
   }
-  return { byCamp, unknown, chunks, withSpeaker };
+}
+
+/** 把 speaker 原文对映射成 (entity|role) → Set(camp)；未匹配的玩家对单独计数。 */
+function mapSpeakers(scan, players) {
+  const byCamp = new Map();
+  const unknown = new Map();
+  for (const pair of scan.pairs || []) {
+    const { camp, role, player } = pair;
+    const roleNorm = normOf(role);
+    const playerNorm = normOf(player);
+    if (!roleNorm || !playerNorm) continue;
+    const entityId = players.get(playerNorm);
+    if (entityId) {
+      const key = `${entityId}|${roleNorm}`;
+      if (!byCamp.has(key)) byCamp.set(key, new Set());
+      byCamp.get(key).add(camp);
+    } else {
+      const key = `${role}｜${player}｜${camp}`;
+      unknown.set(key, (unknown.get(key) || 0) + 1);
+    }
+  }
+  return { byCamp, unknown };
 }
 
 /** 空 camp 的饰演边按 (entity, role) 的 speaker 对补团；多团就各留一行。 */
@@ -318,16 +358,19 @@ function addMissingPlays(db) {
 }
 
 /**
- * 饰演角色名去截断：speaker 正则把「角色|玩家」从名字中间切开（西尔薇娅→尔薇娅→娅），
- * 同一 (entity,camp) 下若 A 是 B 的后缀，A 只留最长那条。只动纯后缀，不碰同团不同角色。
- * @returns {{before:number, removed:number, after:number}}
+ * 饰演角色名去截断：speaker 解析器曾从名字中间起匹配（西尔薇娅→尔薇娅→娅），
+ * 同一 (entity,camp) 下若 A 是 B 的后缀，A 且**没有在正文里独立出现过**才删。
+ * 「小明」「明」都各自作为 speaker 出现过时两条都留；只有长名、没有短名原文的碎片才删。
+ * 手工边（source='manual'）不动。
+ * @param {{seenRoles?: Set<string>}} opts seenRoles: `${entityId}|${camp}|${roleNorm}`
+ * @returns {{before:number, removed:number, after:number, keptShort:number}}
  */
-function collapseTruncatedRoles(db) {
+function collapseTruncatedRoles(db, { seenRoles = new Set() } = {}) {
   const tailOf = (raw) => {
     const m = String(raw).match(/[\p{Script=Han}A-Za-z·]+$/u);
     return m ? m[0] : String(raw);
   };
-  const rows = db.prepare('SELECT id, entity_id, camp_id, role_norm, confidence FROM person_plays ORDER BY id').all();
+  const rows = db.prepare('SELECT id, entity_id, camp_id, role_norm, confidence, source FROM person_plays ORDER BY id').all();
   const groups = new Map();
   for (const r of rows) {
     const key = `${Number(r.entity_id)}|${String(r.camp_id)}`;
@@ -336,6 +379,7 @@ function collapseTruncatedRoles(db) {
   }
   const del = db.prepare('DELETE FROM person_plays WHERE id=?');
   let removed = 0;
+  let keptShort = 0;
   for (const list of groups.values()) {
     const keep = new Map(); // 干净名 -> 保留行（取最长原文）
     for (const r of list) {
@@ -349,17 +393,22 @@ function collapseTruncatedRoles(db) {
     const keepIds = new Set([...keep.values()].map((r) => Number(r.id)));
     for (const r of list) {
       const clean = tailOf(r.role_norm);
-      const suffix = cleans.some((other) => other !== clean && other.endsWith(clean));
-      if (suffix || !keepIds.has(Number(r.id))) {
+      const suffixOfLonger = cleans.some((other) => other !== clean && other.endsWith(clean));
+      if (suffixOfLonger) {
+        const independent = seenRoles.has(`${Number(r.entity_id)}|${String(r.camp_id)}|${String(r.role_norm)}`);
+        if (independent) { keptShort += 1; continue; }
+        if (String(r.source) === 'manual') continue;
         removed += Number(del.run(Number(r.id)).changes) || 0;
+        continue;
       }
+      if (!keepIds.has(Number(r.id))) removed += Number(del.run(Number(r.id)).changes) || 0;
     }
     for (const [clean, r] of keep) {
       if (String(r.role_norm) === clean) continue;
       db.prepare('UPDATE person_plays SET role_norm=?, role_disp=? WHERE id=?').run(clean, clean, Number(r.id));
     }
   }
-  return { before: rows.length, removed, after: tableCountWhere(db, 'SELECT count(*) AS n FROM person_plays') };
+  return { before: rows.length, removed, after: tableCountWhere(db, 'SELECT count(*) AS n FROM person_plays'), keptShort };
 }
 
 /* ---------- 合并 ---------- */
@@ -378,31 +427,108 @@ function memberStats(db, ids) {
   return out;
 }
 
+/**
+ * 清单身份核对：16 个合组 dst 必须在库里、norm 与 S3_EXPECT_NORM 一致且 active。
+ * 只核 dst，不核 src——src 在重复执行时本来就已经是 merged。
+ * 写之前核一次（干跑也核），拿到写锁后再核一次。
+ */
+function verifyPlanIdentity(db) {
+  const entityOf = db.prepare('SELECT id, norm, status FROM entities WHERE id=?');
+  const problems = [];
+  for (const c of CANDIDATES.filter((x) => x.conclusion === '合')) {
+    const dst = entityOf.get(c.dst);
+    if (!dst) { problems.push(`dst=${c.dst} 不在库`); continue; }
+    const expect = S3_EXPECT_NORM[c.dst];
+    if (String(dst.norm) !== expect) problems.push(`dst=${c.dst} 期望 norm=${expect} 实际 ${String(dst.norm)}`);
+    if (String(dst.status) !== 'active') problems.push(`dst=${c.dst} 状态=${String(dst.status)}，不是 active`);
+  }
+  if (problems.length) throw new Error(`库不匹配清单：${problems.slice(0, 5).join('；')}`);
+}
+
+/**
+ * 计划：每对区分「待执行 / 已执行 / 过期」。
+ *   - src active → 待执行；
+ *   - src merged 且 entity_merge 记着 src→dst → 已执行（重复跑就跳过，不报 stale）；
+ *   - 其余（不在库 / 合到别处 / archived）→ 报错，不静默跳过。
+ */
 function buildPlan(db) {
-  const groups = CANDIDATES.filter((c) => c.conclusion === '合');
-  return groups.map((c) => {
-    const dst = db.prepare("SELECT id, norm, display, status FROM entities WHERE id=?").get(c.dst);
+  const entityOf = db.prepare('SELECT id, norm, display, status FROM entities WHERE id=?');
+  const mergedTo = db.prepare("SELECT dst_entity FROM entity_merge WHERE src_entity=? AND undone_at='' ORDER BY id DESC LIMIT 1");
+  const groups = [];
+  const preMerged = [];
+  const problems = [];
+  for (const c of CANDIDATES.filter((x) => x.conclusion === '合')) {
+    const dst = entityOf.get(c.dst);
+    if (!dst) { problems.push(`dst=${c.dst} 不在库`); continue; }
     const stats = memberStats(db, c.members);
     const members = c.members.map((id) => stats.get(id)).filter(Boolean);
-    const planned = c.members.filter((id) => id !== c.dst).map((id) => ({
-      src: id, dst: c.dst,
-      srcName: stats.get(id)?.display || '',
-      dstName: dst ? String(dst.display) : '',
-    }));
-    return {
+    const planned = [];
+    for (const id of c.members) {
+      if (id === c.dst) continue;
+      const e = entityOf.get(id);
+      if (!e) { problems.push(`成员 ${id} 不在库`); continue; }
+      if (String(e.status) === 'active') {
+        planned.push({ src: id, dst: c.dst, srcName: stats.get(id)?.display || '', dstName: String(dst.display || '') });
+        continue;
+      }
+      if (String(e.status) === 'merged') {
+        const m = mergedTo.get(id);
+        if (m && Number(m.dst_entity) === c.dst) { preMerged.push({ src: id, dst: c.dst }); continue; }
+        problems.push(`成员 ${id} 已合到 ${m ? Number(m.dst_entity) : '(无合并记录)'}，不是 ${c.dst}`);
+        continue;
+      }
+      problems.push(`成员 ${id} 状态=${String(e.status)}，既不是 active 也不是已合到 ${c.dst}`);
+    }
+    groups.push({
       key: `s3:${c.dst}`,
       basis: ['model'],
       note: c.evidence,
       entities: members.map((m) => ({ id: m.id, norm: m.norm, display: m.display, etype: 'person', memCount: m.memories })),
-      dst: { id: c.dst, norm: String(dst?.norm || ''), display: String(dst?.display || ''), etype: 'person', memCount: 0 },
+      dst: { id: c.dst, norm: String(dst.norm || ''), display: String(dst.display || ''), etype: 'person', memCount: 0 },
       planned,
       surfaceRows: members.reduce((n, m) => n + m.surfaces, 0),
       mountRows: members.reduce((n, m) => n + m.memories, 0),
       surfaceMoves: planned.reduce((n, p) => n + (stats.get(p.src)?.surfaces || 0), 0),
       mountMoves: planned.reduce((n, p) => n + (stats.get(p.src)?.memories || 0), 0),
       stats,
-    };
-  });
+    });
+  }
+  if (problems.length) throw new Error(`计划与库不一致：${problems.slice(0, 5).join('；')}`);
+  return { groups, preMerged, steps: groups.reduce((n, g) => n + g.planned.length, 0) };
+}
+
+/** 合并结果必须与计划逐对对上；任何 stale / failed / 少一步都抛错，交给外层整批回滚。 */
+function assertAppliedComplete(groups, out) {
+  const expected = groups.reduce((n, g) => n + g.planned.length, 0);
+  if (Number(out.merged) !== expected || Number(out.skipped) !== 0 || Number(out.stale) !== 0) {
+    throw new Error(`合并步不齐：计划 ${expected} 步，merged=${out.merged} skipped=${out.skipped} stale=${out.stale}`);
+  }
+  const done = new Set((out.pairs || []).map((p) => `${Number(p.src)}->${Number(p.dst)}`));
+  for (const g of groups) {
+    for (const s of g.planned) {
+      const key = `${Number(s.src)}->${Number(s.dst)}`;
+      if (!done.has(key)) throw new Error(`合并步失败：${key} 没有落地`);
+    }
+  }
+}
+
+/** 输出路径不能与库、WAL、SHM 是同一个文件（同 inode 优先，文件不存在时比绝对路径）。 */
+function assertOutputPaths(dbPath, { mapFile = '', statsFile = '' } = {}) {
+  const dbFiles = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`];
+  for (const [label, file] of [['map', mapFile], ['stats', statsFile]]) {
+    if (!file) continue;
+    for (const dbFile of dbFiles) {
+      let same = false;
+      try {
+        const a = fs.statSync(file);
+        const b = fs.statSync(dbFile);
+        same = a.dev === b.dev && a.ino === b.ino;
+      } catch {
+        same = path.resolve(file) === path.resolve(dbFile);
+      }
+      if (same) throw new Error(`输出路径与库重合：--${label} ${file}`);
+    }
+  }
 }
 
 /** 「主人」「凯瑟琳-库珀」不进 person_names（稿 §5/§11）；按合并后的 entity 删。 */
@@ -542,46 +668,67 @@ export function backfillPersonS3(dbPath, {
   kb = '', dryRun = false, mapFile = '', statsFile = '', logger = console.log,
 } = {}) {
   if (!fs.existsSync(dbPath)) throw new Error(`库不存在：${dbPath}`);
+  assertOutputPaths(dbPath, { mapFile, statsFile });
   const db = openDb(dbPath);
   db.exec('PRAGMA busy_timeout = 15000');
   try {
     if (!hasPersonTables(db)) throw new Error('缺 person_* 三表：先跑 apply-person-schema.mjs --apply');
+    // kb 在写事务之前读完并关连接：写锁里不再开第二个库（审计 P1 WAL）。
+    const scan = scanSpeakers(kb);
     const beforeCounts = countsSnapshot(db);
     const beforePersons = personRows(db);
     const beforeEtypes = etypeDistribution(db);
     const beforeSurface = verifySurface(db);
     const survey1 = surveyUnmapped(db);
     const survey2 = surveySeparators(db);
-    const plan = buildPlan(db);
+    verifyPlanIdentity(db);
+    const planned = buildPlan(db);
+    const plan = planned.groups;
     const beforeMembers = new Map();
     for (const g of plan) for (const [id, m] of g.stats) beforeMembers.set(id, m);
 
-    const backupInfo = dryRun ? { path: '(dry-run 未备份)', md5: '-' } : backup(dbPath);
     const runId = `s3_${Date.now().toString(36)}`;
-    const applied = { groups: plan.length, merged: 0, surfaceMoved: 0, mountsMoved: 0, skipped: 0, stale: 0, rows: [], pairs: [] };
+    const applied = {
+      groups: plan.length, merged: 0, surfaceMoved: 0, mountsMoved: 0,
+      skipped: 0, stale: 0, preMerged: planned.preMerged.length, rows: [], pairs: [],
+    };
     let plays = { emptyBefore: 0, filled: 0, added: 0, stillEmpty: 0, emptyAfter: 0 };
     let extra = { playAdded: 0, identifierAdded: 0, nameAdded: 0 };
     let dropped = { master: 0, catherine: 0 };
-    let campaign = { chunks: 0, withSpeaker: 0, unknownPairs: 0 };
+    let campaign = { chunks: scan.chunks, withSpeaker: scan.withSpeaker, unknownPairs: 0, error: scan.error };
     let afterCounts = beforeCounts;
     let afterEtypes = beforeEtypes;
     let afterSurface = beforeSurface;
     let afterPersons = beforePersons;
+    const backupInfo = dryRun ? { path: '(dry-run 未备份)', md5: '-' } : backup(dbPath, db);
 
     if (!dryRun) {
       db.exec('BEGIN IMMEDIATE');
       try {
-        const out = applyEntityTidy(db, { plan: plan.map(({ stats, ...g }) => g), runId, log: (l) => logger(l) });
+        // 写锁内再核一遍：锁外快照可能已经过期（别的合并 / 人工改动）
+        verifyPlanIdentity(db);
+        const locked = buildPlan(db);
+        const out = applyEntityTidy(db, { plan: locked.groups.map(({ stats, ...g }) => g), runId, log: (l) => logger(l) });
         Object.assign(applied, {
           merged: out.merged, surfaceMoved: out.surfaceMoved, mountsMoved: out.mountsMoved,
           skipped: out.skipped, stale: out.stale, rows: out.rows, pairs: out.pairs,
+          preMerged: locked.preMerged.length, groups: locked.groups.length,
         });
+        // 任何 stale / failed / 少一步都抛错，外层 ROLLBACK，不留半截
+        assertAppliedComplete(locked.groups, out);
         const players = playerIndex(db);
-        const scan = scanSpeakers(kb, players);
-        campaign = { chunks: scan.chunks, withSpeaker: scan.withSpeaker, unknownPairs: scan.unknown.size, error: scan.error };
-        plays = fillPlayCamps(db, scan.byCamp);
+        const mapped = mapSpeakers(scan, players);
+        campaign = { chunks: scan.chunks, withSpeaker: scan.withSpeaker, unknownPairs: mapped.unknown.size, error: scan.error };
+        plays = fillPlayCamps(db, mapped.byCamp);
         const missing = addMissingPlays(db);
-        const collapsed = collapseTruncatedRoles(db);
+        const seenRoles = new Set();
+        for (const [key, camps] of mapped.byCamp) {
+          const cut = key.indexOf('|');
+          const entityId = key.slice(0, cut);
+          const roleNorm = key.slice(cut + 1);
+          for (const camp of camps) seenRoles.add(`${entityId}|${camp}|${roleNorm}`);
+        }
+        const collapsed = collapseTruncatedRoles(db, { seenRoles });
         extra = { playAdded: missing.added, identifierAdded: missing.identifier, nameAdded: missing.name, collapsed };
         dropped = dropRoleNames(db);
         db.exec('COMMIT');
@@ -607,19 +754,23 @@ export function backfillPersonS3(dbPath, {
       const ckpt = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
       payload.integrity = String(integ);
       payload.checkpoint = ckpt ? { ...ckpt } : null;
+      // 输出显式开启：dry-run 一个文件都不写
+      if (statsFile) writeStats(statsFile, payload);
+      if (mapFile) writeMap(mapFile, {
+        runId, backupInfo, before: { counts: beforeCounts, members: beforeMembers }, after: { counts: afterCounts },
+        applied, candidates, campaign, plays, extra,
+      });
+    } else {
+      payload.output = 'dry-run 不写 map/stats';
     }
-    if (statsFile) writeStats(statsFile, payload);
-    if (mapFile) writeMap(mapFile, {
-      runId, backupInfo, before: { counts: beforeCounts, members: beforeMembers }, after: { counts: afterCounts },
-      applied, candidates, campaign, plays, extra,
-    });
     logger(JSON.stringify({
       dbPath, dryRun, runId, backup: backupInfo,
       before: beforeCounts, after: afterCounts,
-      merged: applied.merged, surfaceMoved: applied.surfaceMoved, mountsMoved: applied.mountsMoved,
+      merged: applied.merged, preMerged: applied.preMerged, surfaceMoved: applied.surfaceMoved, mountsMoved: applied.mountsMoved,
       plays, extra, dropped, campaign,
       survey: { unmapped: survey1.rows, separators: survey2, personEntities: beforeCounts.personEntities },
       integrity: payload.integrity, checkpoint: payload.checkpoint,
+      output: payload.output,
       invariantsBefore: beforeSurface.map((r) => `${r.id}:${r.ok ? 'ok' : 'FAIL'}`),
       invariantsAfter: afterSurface.map((r) => `${r.id}:${r.ok ? 'ok' : 'FAIL'}`),
     }, null, 2));
@@ -636,22 +787,36 @@ async function main() {
   const dbPath = argOf('--db', resolveDbPath());
   const kb = argOf('--kb', path.resolve(cwd, 'sbi/kb/kb.db'));
   const dryRun = argv.includes('--dry-run');
-  const mapFile = argOf('--map', path.resolve(cwd, 'docs/dsh-memory-person-s3-map-2026-11-28.md'));
-  const statsFile = argOf('--stats', '/tmp/person-s3-stats.json');
+  // 输出显式开启：不带 --map / --stats 就不写文件（dry-run 也不写）
+  const mapFile = argv.includes('--map') ? argOf('--map', '') : '';
+  const statsFile = argv.includes('--stats') ? argOf('--stats', '') : '';
   if (argv.includes('--map-only')) {
     rebuildMapFromStats(dbPath, { statsFile, mapFile });
     return;
   }
   if (argv.includes('--collapse-only')) {
     const db = openDb(dbPath);
-    db.exec('BEGIN IMMEDIATE');
+    const scan = scanSpeakers(kb);
     try {
-      const out = collapseTruncatedRoles(db);
-      db.exec('COMMIT');
-      console.log(JSON.stringify(out));
-    } catch (error) {
-      try { db.exec('ROLLBACK'); } catch { /* 交给 sqlite */ }
-      throw error;
+      const seenRoles = new Set();
+      if (scan.pairs.length) {
+        const mapped = mapSpeakers(scan, playerIndex(db));
+        for (const [key, camps] of mapped.byCamp) {
+          const cut = key.indexOf('|');
+          const entityId = key.slice(0, cut);
+          const roleNorm = key.slice(cut + 1);
+          for (const camp of camps) seenRoles.add(`${entityId}|${camp}|${roleNorm}`);
+        }
+      }
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const out = collapseTruncatedRoles(db, { seenRoles });
+        db.exec('COMMIT');
+        console.log(JSON.stringify(out));
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch { /* 交给 sqlite */ }
+        throw error;
+      }
     } finally {
       db.close();
     }
