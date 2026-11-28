@@ -38,23 +38,15 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openDb, resolveDbPath } from './lib/db.mjs';
 import { verifySurface } from './lib/surface-invariants.mjs';
+import { normalizeEntity } from '../lib/shared/entity-normalize.js';
+import { parseSpeakers } from './lib/speaker.mjs';
 
 export const SCOPE_COLUMN_DDL =
   `ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'unknown'`;
 export const SCOPE_INDEX_DDL = 'CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope)';
 
-/** 正文 speaker 形态：角色|玩家: 台词（稿 §8 S2.3 原正则，和 seed/backfill 脚本同一份）。 */
-const SPEAKER_RE = /([^\n:|]{1,12})\|([^\n:|]{1,12}): /g;
-
-/** 与 entity-normalize 的 norm 口径一致：NFKC、小写、空白折叠、去首尾符号。够用即可，不改归一化链。 */
-function normOf(s) {
-  return String(s ?? '')
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^[\s'"“”‘’《》〈〉【】\[\]()（）<>·、,，.。!！?？:：;；-]+|[\s'"“”‘’《》〈〉【】\[\]()（）<>·、,，.。!！?？:：;；-]+$/g, '');
-}
+/** norm 与 seed/backfill/运行时同一份（NFKC、小写、去首尾符号），不再各写一套。 */
+const normOf = (s) => normalizeEntity(String(s ?? '').trim()).norm;
 
 function open(dbPath, readOnly = false) {
   const db = openDb(dbPath, { readOnly });
@@ -96,11 +88,9 @@ export function backupDb(dbPath) {
 export function campOfText(db, text) {
   const camps = new Set();
   let hit = null;
-  const re = new RegExp(SPEAKER_RE.source, 'g');
-  let m;
-  while ((m = re.exec(String(text ?? '')))) {
-    const role = normOf(m[1]);
-    const player = normOf(m[2]);
+  for (const speaker of parseSpeakers(text)) {
+    const role = normOf(speaker.role);
+    const player = normOf(speaker.player);
     if (!role || !player) continue;
     // 角色在哪个团、同一行里的玩家是谁：只有 (role_norm, camp) 与玩家对得上才算一条证据
     const rows = db.prepare(
@@ -117,14 +107,14 @@ export function campOfText(db, text) {
             AND pn.scope = ? AND pn.norm = ?
             AND pi.namespace = 'sbi:player' AND pi.key = ?
           LIMIT 1`,
-      ).get(Number(r.entity_id), `c:${camp}`, player, String(m[2]).trim());
+      ).get(Number(r.entity_id), `c:${camp}`, player, String(speaker.player).trim());
       const bySpeaker = byName || db.prepare(
         `SELECT 1 AS ok FROM person_names pn
           WHERE pn.entity_id = ? AND pn.scope = ? AND pn.norm = ? LIMIT 1`,
       ).get(Number(r.entity_id), `c:${camp}`, player);
       if (bySpeaker) camps.add(camp);
     }
-    if (camps.size) hit = { role: m[1], player: m[2] };
+    if (camps.size) hit = { role: speaker.role, player: speaker.player };
   }
   if (camps.size !== 1) return null;
   return { scope: `c:${[...camps][0]}`, camp: [...camps][0], sample: hit };

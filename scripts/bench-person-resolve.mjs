@@ -125,7 +125,7 @@ function probe(dbPath) {
         entityId: r.entityId,
         display: profile?.display || '',
         names: profile ? [...new Set(profile.names.map((n) => n.display))] : [],
-        identifiers: profile ? profile.identifiers.map((i) => `${i.namespace}/${i.key}`) : [],
+        identifiers: maskIdentifiers(profile?.identifiers),
         camps: profile ? [...new Set(profile.plays.map((p) => p.campId).filter(Boolean))] : [],
         roles: profile ? profile.plays.map((p) => `${p.campId}:${p.role}`) : [],
         memCount: profile?.memCount ?? 0,
@@ -138,6 +138,16 @@ function probe(dbPath) {
   } finally {
     db.close();
   }
+}
+
+/** 标识符脱敏：只留 namespace 与条数，key 不进日志（审计 P1 开放标识符）。 */
+export function maskIdentifiers(identifiers) {
+  const byNamespace = new Map();
+  for (const i of identifiers || []) {
+    const ns = String(i?.namespace ?? '');
+    byNamespace.set(ns, (byNamespace.get(ns) || 0) + 1);
+  }
+  return [...byNamespace.entries()].map(([namespace, count]) => ({ namespace, count }));
 }
 
 export async function main() {
@@ -167,7 +177,7 @@ export async function main() {
       console.log('---');
       console.log(`query=${p.query} path=${p.path} entityId=${p.entityId} display=${p.display}`);
       console.log(`  名字 ${p.names.length} 个：${p.names.join(' / ')}`);
-      console.log(`  标识 ${p.identifiers.length} 个：${p.identifiers.join(' / ')}`);
+      console.log(`  标识 ${p.identifiers.reduce((n, x) => n + x.count, 0)} 个：${p.identifiers.map((x) => `${x.namespace} ${x.count}`).join(' / ')}`);
       console.log(`  团 ${p.camps.length} 个 / 角色 ${p.roles.length} 个：${p.roles.slice(0, 20).join(' / ')}`);
       console.log(`  挂载记忆 ${p.memCount} 条；反查实体 ${p.reverseEntityIds.length} 个、记忆 ${p.reverseMemoryIds} 条`);
       if (p.candidates.length) console.log(`  候选：${p.candidates.join(' / ')}`);
