@@ -11,7 +11,7 @@ import { enqueueSplitItem } from '../split-queue.js';
 import { observationEvidence } from './observation-records.js';
 import { liveRelationsOf, formatRelationForViewer, sliceRelationLines, WHOIS_RELATION_LIMIT } from '../person-relation.js';
 import {
-  resolveFishEntity, whoisAttitudeOf, formatWhoisAttitude, type WhoisAttitude,
+  resolveFishEntity, isFishSelfEntity, whoisAttitudeOf, formatWhoisAttitude, type WhoisAttitude,
 } from '../person-affect.js';
 import { scopeOfSession, sessionIdOf } from '../shared/scope.js';
 import { scopeKindOf } from '../shared/scope.js';
@@ -859,7 +859,8 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore, cfg: Store
             const ent = db.prepare('SELECT etype, status FROM entities WHERE id=?').get(entityId) as
               | { etype?: unknown; status?: unknown }
               | undefined;
-            if (entityId !== fishId && String(ent?.etype ?? '') === 'person' && String(ent?.status ?? '') === 'active') {
+            const self = isFishSelfEntity(db, entityId, fishId);
+            if (!self && String(ent?.etype ?? '') === 'person' && String(ent?.status ?? '') === 'active') {
               const a = whoisAttitudeOf(db, entityId, { fishId, at: atRaw || null });
               identity.attitude = a ? attitudeOutOf(a) : missingAttitudeOut();
             }
