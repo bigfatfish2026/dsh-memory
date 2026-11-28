@@ -421,6 +421,8 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
                 resolve_confidence: String(Number(resolved.confidence.toFixed(3))),
                 resolve_scope: scope,
               };
+              // 跨 scope 猜出来的命中只是候选：回执里标出来，周指标按它数 needs_confirm（审计 P0-6）
+              if (resolved.needsConfirm) attrs.resolve_needs_confirm = '1';
               if (resolved.candidates.length > 1) {
                 attrs.resolve_candidates = resolved.candidates.slice(0, 5).map((c) => `${c.display}@${c.scope}`).join('|');
               }

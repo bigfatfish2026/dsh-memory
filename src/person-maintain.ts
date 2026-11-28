@@ -10,6 +10,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { personResolverOf } from './person-resolve.js';
+import { withNestedTransaction } from './shared/tx.js';
 
 /** 一轮待审名字重算的账。 */
 export interface PendingResolveResult {
@@ -87,7 +88,7 @@ export function resolvePendingNames(
     return out;
   }
   const stamp = new Date(now).toISOString();
-  const updates: Array<{ id: number; entityId: number; confidence: number; evidence: string }> = [];
+  const updates: Array<{ id: number; entityId: number; confidence: number; evidence: string; display: string; scope: string }> = [];
   for (const row of rows) {
     const scope = String(row.scope ?? '') || 'global';
     const r = resolver.resolveWithIndex(index, row.display, scope, {
@@ -99,26 +100,38 @@ export function resolvePendingNames(
       else out.unresolved += 1;
       continue;
     }
+    // 角色反查只证明「演过这个角色」，不证明这个角色名是演员的别名：
+    // 待审行保持待审，别把它写成 person_names 的已确认名字（审计 P0-6，角色只写 plays）。
+    if (r.path === 'hit_role') {
+      out.unresolved += 1;
+      continue;
+    }
     out.resolved += 1;
     updates.push({
       id: Number(row.id),
       entityId: Number(r.entityId),
       confidence: Number(r.confidence.toFixed(3)),
       evidence: `pending_resolve ${r.path}: ${r.reason}`.slice(0, 400),
+      display: String(row.display ?? ''),
+      scope: String(row.scope ?? ''),
     });
   }
   if (!dryRun && updates.length) {
-    const stmt = db.prepare(
-      'UPDATE person_names SET entity_id = ?, confidence = ?, evidence = ?, last_seen = ? WHERE id = ? AND entity_id IS NULL',
-    );
-    try {
-      db.exec('BEGIN');
-      for (const u of updates) stmt.run(u.entityId, u.confidence, u.evidence, stamp, u.id);
-      db.exec('COMMIT');
-    } catch (error) {
-      try { db.exec('ROLLBACK'); } catch { /* 事务没起来 */ }
-      throw error;
-    }
+    const planned = out.resolved;
+    // 事务包一层：外层已有事务就走 SAVEPOINT，别再 BEGIN 把调用方的事务顶掉（审计 P0-7）。
+    // 条件带 display/scope → 扫描后名字被改写的不写；带 actors 状态 → 指向墓碑的不写；
+    // 计数按 changes 而不是待写列表长度。
+    const stmt = db.prepare(`UPDATE person_names SET entity_id = ?, confidence = ?, evidence = ?, last_seen = ?
+      WHERE id = ? AND entity_id IS NULL AND display = ? AND scope = ?
+        AND EXISTS (SELECT 1 FROM entities e WHERE e.id = ? AND e.status = 'active')`);
+    let done = 0;
+    withNestedTransaction(db, 'person_pending_resolve', () => {
+      for (const u of updates) {
+        done += Number(stmt.run(u.entityId, u.confidence, u.evidence, stamp, u.id, u.display, u.scope, u.entityId).changes) || 0;
+      }
+    });
+    out.resolved = done;
+    if (done < planned) out.unresolved += planned - done;
   }
   emit(
     `[person-pending] 待审名字 扫描 ${out.scanned} 命中 ${out.resolved} 歧义 ${out.ambiguous} 未解析 ${out.unresolved} ` +
