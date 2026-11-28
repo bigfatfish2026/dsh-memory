@@ -107,6 +107,11 @@ export interface ResolveResult {
   path: ResolvePath;
   confidence: number;
   candidates: ResolveCandidate[];
+  /**
+   * 只是可查询候选、还没到「可持久化身份」：跨 scope 唯一命中时置 true（置信 0.5）。
+   * 调用方可以拿它当候选展示，但别把名字写成这个场合的已确认 alias（审计 P0-6）。
+   */
+  needsConfirm: boolean;
   /** 说明「为什么是这个结果」：命中哪条硬键 / 哪一行名字 / 为什么判歧义。 */
   reason: string;
 }
@@ -218,7 +223,34 @@ export class PersonResolver {
       playsByRole: new Map(),
       surfaces: [],
     };
-    // 只收活实体（合并墓碑跳过）；实体行不在也收（pending 名，entity_id 为空）
+    // 合并链：名字/硬键/饰演落在 merged 实体上时沿链找活终点（审计 P0-8）。
+    // 老库没有 entity_merge 就当作「墓碑一律待审」，不硬猜。
+    const mergeTo = new Map<number, number>();
+    try {
+      for (const r of db.prepare("SELECT src_entity, dst_entity FROM entity_merge WHERE undone_at=''").all() as Array<Record<string, unknown>>) {
+        mergeTo.set(Number(r.src_entity), Number(r.dst_entity));
+      }
+    } catch { /* 老库没有合并账本 */ }
+    const statusStmt: ReturnType<DatabaseSync['prepare']> | null = (() => {
+      try { return db.prepare('SELECT status FROM entities WHERE id=?'); } catch { return null; }
+    })();
+    /** 实体 id + 已知状态 → 活终点；墓碑沿受验证合并链，链断/悬空返回 null（按待审处理）。 */
+    const liveOf = (entityId: number, status: string | null): number | null => {
+      let cur = entityId;
+      let st = status;
+      for (let hops = 0; hops < 16; hops += 1) {
+        if (st === 'active') return cur;
+        if (st !== 'merged' || !statusStmt) return null;
+        const next = mergeTo.get(cur);
+        if (!next || next === cur) return null;
+        cur = next;
+        const row = statusStmt.get(cur) as { status?: unknown } | undefined;
+        st = row ? String(row.status ?? '') : null;
+        if (!st) return null;
+      }
+      return null;
+    };
+    // 只收活实体；pending 名（entity_id 为空）照收，悬空非 NULL 也收但 entityId 置空按待审算。
     const nameRows = db.prepare(
       `SELECT pn.id, pn.entity_id, pn.scope, pn.norm, pn.display, pn.kind, pn.evidence, pn.confidence,
               e.display AS entity_display, e.status AS entity_status
@@ -226,11 +258,18 @@ export class PersonResolver {
          LEFT JOIN entities e ON e.id = pn.entity_id`,
     ).all() as Array<Record<string, unknown>>;
     for (const r of nameRows) {
-      const status = String(r.entity_status ?? 'active');
-      if (status === 'merged' || status === 'archived') continue;
+      const rawId = r.entity_id === null || r.entity_id === undefined ? null : Number(r.entity_id);
+      const rawStatus = r.entity_status === null || r.entity_status === undefined ? null : String(r.entity_status);
+      if (rawStatus === 'archived') continue;
+      let entityId: number | null = null;
+      if (rawId !== null && rawStatus !== null) {
+        // 悬空非 NULL（实体行不在）entityId 保持 null：既不当命中，也不当 pending NULL 复用旧缓存键
+        entityId = liveOf(rawId, rawStatus);
+        if (entityId === null) continue;
+      }
       const row: NameRow = {
         id: Number(r.id),
-        entityId: r.entity_id === null || r.entity_id === undefined ? null : Number(r.entity_id),
+        entityId,
         entityDisplay: String(r.entity_display ?? ''),
         scope: String(r.scope ?? ''),
         norm: String(r.norm ?? ''),
@@ -249,10 +288,12 @@ export class PersonResolver {
          LEFT JOIN entities e ON e.id = pi.entity_id`,
     ).all() as Array<Record<string, unknown>>;
     for (const r of identRows) {
-      const status = String(r.entity_status ?? 'active');
-      if (status === 'merged' || status === 'archived') continue;
+      const status = r.entity_status === null || r.entity_status === undefined ? null : String(r.entity_status);
+      if (status === null) continue; // 悬空非 NULL 的硬键不当命中
+      const entityId = liveOf(Number(r.entity_id), status);
+      if (entityId === null) continue;
       const row: IdentifierRow = {
-        entityId: Number(r.entity_id),
+        entityId,
         namespace: String(r.namespace ?? ''),
         scope: String(r.scope ?? ''),
         key: String(r.key ?? ''),
@@ -263,12 +304,16 @@ export class PersonResolver {
       push(index.identifiersByKey, String(row.key).toUpperCase(), row);
     }
     const playRows = db.prepare(
-      `SELECT entity_id, camp_id, role_norm, role_disp, source, confidence
-         FROM person_plays ORDER BY id`,
+      `SELECT p.entity_id, p.camp_id, p.role_norm, p.role_disp, p.source, p.confidence, e.status AS entity_status
+         FROM person_plays p LEFT JOIN entities e ON e.id = p.entity_id ORDER BY p.id`,
     ).all() as Array<Record<string, unknown>>;
     for (const r of playRows) {
+      const status = r.entity_status === null || r.entity_status === undefined ? null : String(r.entity_status);
+      if (status === null) continue; // 饰演指向不存在实体：跳过
+      const entityId = liveOf(Number(r.entity_id), status);
+      if (entityId === null) continue; // 墓碑链断：不把墓碑 id 当演员返回
       const play: PlayRow = {
-        entityId: Number(r.entity_id),
+        entityId,
         campId: String(r.camp_id ?? ''),
         roleNorm: String(r.role_norm ?? ''),
         roleDisp: String(r.role_disp ?? ''),
@@ -411,7 +456,7 @@ export class PersonResolver {
     const norm = normalizeEntity(raw).norm;
     const sc = normalizeScope(scope);
     const base: ResolveResult = {
-      name: raw, norm, scope: sc, entityId: null, path: 'none', confidence: 0, candidates: [], reason: '',
+      name: raw, norm, scope: sc, entityId: null, path: 'none', confidence: 0, candidates: [], needsConfirm: false, reason: '',
     };
     if (!norm) return { ...base, reason: 'empty' };
     const index = this.loadIndex();
@@ -430,7 +475,7 @@ export class PersonResolver {
     const norm = normalizeEntity(raw).norm;
     const sc = normalizeScope(scope);
     const base: ResolveResult = {
-      name: raw, norm, scope: sc, entityId: null, path: 'none', confidence: 0, candidates: [], reason: '',
+      name: raw, norm, scope: sc, entityId: null, path: 'none', confidence: 0, candidates: [], needsConfirm: false, reason: '',
     };
     if (!norm) return { ...base, reason: 'empty' };
     return this.#resolveWith(index, raw, norm, sc, hints);
@@ -442,7 +487,7 @@ export class PersonResolver {
    */
   #resolveWith(index: PersonIndex, raw: string, norm: string, sc: string, hints: ResolveHints): ResolveResult {
     const base: ResolveResult = {
-      name: raw, norm, scope: sc, entityId: null, path: 'none', confidence: 0, candidates: [], reason: '',
+      name: raw, norm, scope: sc, entityId: null, path: 'none', confidence: 0, candidates: [], needsConfirm: false, reason: '',
     };
 
     const hard = this.#hardKeyHit(index, hints, sc);
@@ -515,12 +560,14 @@ export class PersonResolver {
     const ids = uniqueIds(rows);
     if (ids.length === 1) {
       const row = rows.find((r) => r.entityId === ids[0])!;
-      // 跨 scope 只命中同一个人：置信压到 0.5，标 needs_confirm 口径（稿 §4.4-5）
+      // 跨 scope 只命中同一个人：置信压到 0.5，标 needs_confirm 口径（稿 §4.4-5）。
+      // 这是「可查询候选」不是「可持久化身份」：别把它写成目标场合的 alias（审计 P0-6）。
       return {
         ...base,
         entityId: ids[0],
         path: 'hit_name',
         confidence: Math.min(0.5, row.confidence),
+        needsConfirm: true,
         candidates: [this.#candidate(ids[0], row.entityDisplay || row.display, row.scope, row.kind, row.confidence)],
         reason: 'hit name across scopes (needs_confirm)',
       };
@@ -571,7 +618,7 @@ export class PersonResolver {
     const plays = index.playsByRole.get(norm) || [];
     if (!plays.length) return null;
     const base: ResolveResult = {
-      name: '', norm, scope, entityId: null, path: 'none', confidence: 0, candidates: [], reason: '',
+      name: '', norm, scope, entityId: null, path: 'none', confidence: 0, candidates: [], needsConfirm: false, reason: '',
     };
     const byEntity = new Map<number, { score: number; play: PlayRow }>();
     for (const p of plays) {
@@ -738,8 +785,12 @@ export class PersonResolver {
     const r = this.resolve(name, scope, hints);
     if (record && r.norm) {
       if (r.entityId !== null && r.path === 'hit_name') {
-        // 命中软名的写法不用重复记（已有行）；只有「跨 scope 唯一命中」那种才补一条本场合的软名
-        if (!r.reason.startsWith('hit name in scope') && !r.reason.startsWith('hit global')) {
+        if (r.needsConfirm) {
+          // 跨域猜出来的名字保持待审：可查询候选 ≠ 可持久化身份（审计 P0-6）。
+          // 旧实现会补一条本场合的 0.6 alias，下一次查询就变成「本场合精确命中」，猜测被洗成事实。
+          this.recordName({ entityId: null, scope: normalizeScope(scope), display: r.name, kind: 'epithet', evidence: `needs_confirm ${r.reason}`, confidence: r.confidence });
+        } else if (!r.reason.startsWith('hit name in scope') && !r.reason.startsWith('hit global')) {
+          // 命中软名的写法不用重复记（已有行）；只有「跨 scope 唯一命中」那种才补一条本场合的软名
           this.recordName({ entityId: r.entityId, scope: normalizeScope(scope), display: r.name, kind: 'alias', evidence: r.reason, confidence: 0.6 });
         }
       } else if (r.entityId === null) {
