@@ -219,9 +219,10 @@ const WHITELIST = {
   // relaxation：compact 通道的两种「每轮现算」账（作废清扫、三期实体整理）只有 pool 有，
   // legacy 根本没有这条队列，跟 ingest_file / split_item 同属白名单（阶段 5 / 三期新增）。
   // S5 又加两条：待审名字重算（每日）、周指标（每周）——同样只有 pool 有这条队列。
+  // S8 加 co-player 周级重算（每周）：同样只有 pool 规划这条队列。
   pendingKinds: new Set([
     'ingest_file', 'revocation_sweep', 'split_item', 'entity_tidy',
-    'resolve_pending_names', 'person_metrics',
+    'resolve_pending_names', 'person_metrics', 'co_player_recalc',
   ]),
   memPrefix: '值班记录',
 };
@@ -236,7 +237,10 @@ function normalize(dump) {
       // 超长源条在 pool 里被拆完归档、legacy 里保持 active：归一成 source 再比
       if (row.includes('小林把值班记录写得很长')) return `source|world|${row.split('|').slice(2).join('|')}`;
       return row;
-    });
+    })
+    // co_player_recalc 是 2026-11-29 新加的 pool-only 任务，legacy 侧没有对应实现：
+    // 对拍比的是重构等价，这条新功能行不算「白名单外差异」。
+    .filter((row) => !row.startsWith('co_player_recalc|'));
   return { mem, pending, entities: dump.entities, surface: dump.surface, cache: dump.cache };
 }
 
