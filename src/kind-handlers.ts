@@ -39,6 +39,10 @@ export const KIND_DEFS: readonly KindDef[] = Object.freeze([
   // 三期实体整理：纯本地规则，每晚扫一遍实体候选。
   // 默认只报不合并（runEntityTidyPass 的 apply 由调用方显式打开），合库走 scripts/entity-tidy.mjs。
   { kind: 'entity_tidy', channel: 'compact', pool: 'compact', maxAttempts: 5 },
+  // S5：待审名字每晚无条件重算（person_names.entity_id IS NULL），本地规则、不问模型。
+  { kind: 'resolve_pending_names', channel: 'compact', pool: 'compact', maxAttempts: 5 },
+  // S5 观测：每周一行人物指标进 memory_person_metrics.log。纯读，weekly dedupe key 保证一周一次。
+  { kind: 'person_metrics', channel: 'compact', pool: 'compact', maxAttempts: 5 },
   // entity_extract 单独一张表、单独一个 10 分钟 tick 池
   { kind: 'entity_extract', channel: 'entity', pool: 'entity', maxAttempts: 3 },
 ]);

@@ -218,7 +218,11 @@ function dump(dir) {
 const WHITELIST = {
   // relaxation：compact 通道的两种「每轮现算」账（作废清扫、三期实体整理）只有 pool 有，
   // legacy 根本没有这条队列，跟 ingest_file / split_item 同属白名单（阶段 5 / 三期新增）。
-  pendingKinds: new Set(['ingest_file', 'revocation_sweep', 'split_item', 'entity_tidy']),
+  // S5 又加两条：待审名字重算（每日）、周指标（每周）——同样只有 pool 有这条队列。
+  pendingKinds: new Set([
+    'ingest_file', 'revocation_sweep', 'split_item', 'entity_tidy',
+    'resolve_pending_names', 'person_metrics',
+  ]),
   memPrefix: '值班记录',
 };
 
