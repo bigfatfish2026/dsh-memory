@@ -9,6 +9,7 @@ import { assertMayWrite } from '../write-guard.js';
 import { needsSplitText, clampLogLine } from '../text-limit.js';
 import { enqueueSplitItem } from '../split-queue.js';
 import { observationEvidence } from './observation-records.js';
+import { liveRelationsOf, formatRelationEdge } from '../person-relation.js';
 import { scopeOfSession, sessionIdOf } from '../shared/scope.js';
 import { scopeKindOf } from '../shared/scope.js';
 import { normalizeType } from './types.js';
@@ -517,6 +518,8 @@ interface EntityIdentityOut {
   aliases: AliasOut[];
   openids: Array<{ namespace: string; scope: string; short: string }>;
   plays: Array<{ camp: string; role: string }>;
+  /** 关系边（§7.5）：一行一条，已按权重×置信排好；asserted 带记忆 id。 */
+  relations: Array<{ text: string; source: string; kind: string }>;
   memCount: number;
   candidates?: Array<{ display: string; scope: string; memCount: number; chosen: boolean }>;
   note?: string;
@@ -641,6 +644,19 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
                     },
                   },
                 },
+                relations: {
+                  type: 'array',
+                  required: true,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      text: { type: 'string', required: true },
+                      source: { type: 'string', required: true },
+                      kind: { type: 'string', required: true },
+                    },
+                  },
+                },
                 candidates: {
                   type: 'array',
                   items: {
@@ -681,6 +697,14 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
               // 文案口径见稿 §7.1：别再把（角色,团）对数写成「团」。
               const camps = new Set(id.plays.map((p) => p.camp)).size;
               head.push(`  饰演 ${camps} 个团 / ${id.plays.length} 个角色：${plays}${id.plays.length > 20 ? ` 等 ${id.plays.length} 个` : ''}`);
+            }
+            if (id.relations.length) {
+              // §7.5：先答「与鱼鱼」，再列「与其他人」最多 3 条；每行带场合与 [asserted]/[derived]。
+              const withFish = id.relations.filter((r) => r.kind !== 'attitude' || r.text.includes('鱼鱼'));
+              const others = id.relations.filter((r) => !withFish.includes(r)).slice(0, 3);
+              head.push(`  关系 ${id.relations.length} 条（active）`);
+              for (const r of withFish.slice(0, 2)) head.push(`  与鱼鱼：${r.text}`);
+              for (const r of others) head.push(`  · ${r.text}`);
             }
             if (id.path === 'none' && id.candidates?.length) {
               head.push('  近似候选（按同前缀 / 包含 / 编辑距离，非向量）：');
@@ -745,6 +769,11 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
               .map((i) => ({ namespace: i.namespace, scope: i.scope, short: shortId(i.key) }))
             : [],
           plays: profile ? profile.plays.map((p) => ({ camp: p.campId || '(未知团)', role: p.role })) : [],
+          relations: profile && resolved.entityId !== null
+            ? liveRelationsOf(store.db(), Number(resolved.entityId)).map((r) => ({
+              text: formatRelationEdge(r), source: r.source, kind: r.kind,
+            }))
+            : [],
           memCount: profile?.memCount ?? 0,
         };
         if (resolved.path === 'ambiguous' || (resolved.candidates.length > 1 && resolved.entityId !== null)

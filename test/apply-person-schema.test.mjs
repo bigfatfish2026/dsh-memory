@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  PERSON_TABLES, applyPersonSchema, verifyPersonSchema, ensureScopeColumn,
+  PERSON_TABLES, RELATION_TABLES, RELATION_KINDS, applyPersonSchema, verifyPersonSchema, ensureScopeColumn,
 } from '../scripts/apply-person-schema.mjs';
 import { seedPersonIndex, isJunkPlayer, PLAYER_ENTITY_OVERRIDES } from '../scripts/seed-person-index.mjs';
 
@@ -180,4 +180,38 @@ test('种子四路 + 鱼鱼按 scope 分离 + 重跑幂等', () => {
 test('缺表时种子脚本 fail-loud', () => {
   const { dbPath } = tmpMemoryDb();
   assert.throws(() => seedPersonIndex(dbPath, { logger: () => {} }), /缺表 person_identifiers/);
+});
+
+test('S6：关系两表 + 10 档 kind 种子，重跑幂等，dst_label 至少一个非空', () => {
+  const { dbPath } = tmpMemoryDb();
+  applyPersonSchema(dbPath, { logger: () => {} });
+  const q = new DatabaseSync(dbPath, { readOnly: true });
+  for (const t of RELATION_TABLES) {
+    assert.ok(q.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t), `${t} 要在`);
+  }
+  const kinds = q.prepare('SELECT kind FROM relation_kinds ORDER BY kind').all().map((r) => String(r.kind));
+  assert.equal(kinds.length, RELATION_KINDS.length);
+  assert.deepEqual(kinds, RELATION_KINDS.map((k) => k.kind).sort());
+  const cols = q.prepare('PRAGMA table_info(person_relations)').all().map((c) => String(c.name));
+  assert.ok(cols.includes('dst_label'));
+  const idx = q.prepare("PRAGMA index_list('person_relations')").all().map((i) => String(i.name));
+  for (const n of ['uq_rel_live', 'idx_rel_dst', 'idx_rel_src', 'idx_rel_kind', 'idx_rel_source']) {
+    assert.ok(idx.includes(n), `缺索引 ${n}`);
+  }
+  q.close();
+
+  const again = applyPersonSchema(dbPath, { logger: () => {} });
+  assert.equal(again.applied, true);
+  const q2 = new DatabaseSync(dbPath, { readOnly: true });
+  assert.equal(Number(q2.prepare('SELECT count(*) AS n FROM relation_kinds').get().n), RELATION_KINDS.length, '重跑不加 kind');
+  // CHECK：dst_entity_id 与 dst_label 全空的行插不进去（但可以插一张表里最省事的半行）
+  q2.close();
+  const db = new DatabaseSync(dbPath);
+  db.exec("INSERT INTO entities(id,norm,display,etype) VALUES(1,'a','A','person')");
+  assert.throws(() => db.prepare(`INSERT INTO person_relations(src_entity_id,kind,scope,source,created_at,updated_at)
+    VALUES(1,'kin','global','manual','','')`).run(), /CHECK constraint failed/);
+  db.prepare(`INSERT INTO person_relations(src_entity_id,dst_label,kind,scope,source,created_at,updated_at)
+    VALUES(1,'妹妹','kin','global','asserted','','')`).run();
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM person_relations').get().n), 1);
+  db.close();
 });

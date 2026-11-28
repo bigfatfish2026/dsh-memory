@@ -40,6 +40,7 @@ import type { CurateClaim } from './entity-queue.js';
 import { gateEntityName, upsertEntity, insertMemoryEntity, entityIssue } from './entity-gate.js';
 import { hasMemoryScopeColumn } from './store/rows.js';
 import { personResolverOf } from './person-resolve.js';
+import { roleNormSet } from './person-relation.js';
 import { hasMemoryLinkTable, writeSupersedesLink } from './memory-link.js';
 import { keyLog } from './file-log.js';
 import type { KeyLogConfig } from './file-log.js';
@@ -355,6 +356,15 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   const resolveMs: number[] = [];
   // 每库一个解析器（WeakMap 注册表），这里取一次给整批复用
   const resolver = personResolverOf(db);
+  // S6：角色名拦截用的两条：角色名集合按表版本缓存（roleNormSet），演员反查每行一条语句。
+  const roles = roleNormSet(db);
+  const roleActorsOf = (() => {
+    try {
+      return db.prepare('SELECT entity_id, camp_id FROM person_plays WHERE role_norm=?');
+    } catch {
+      return null; // 老库没 person_plays：不拦，照旧建实体
+    }
+  })();
   try {
     withTransaction(db, () => {
       for (const it of items) {
@@ -385,6 +395,47 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
                   now,
                 });
               }
+              return;
+            }
+            // S6：抽到 person 候选但名字在角色名全集里，就当角色提及——
+            // 不建 person 实体、不落关系边，只记饰演桥（挂到演这个角色的演员，attrs 标 role_mention）。
+            // 角色与角色之间的虚构关系归 sbi，记忆库不重复建节点（稿 §7.6 / §11）。
+            if (g.etype === 'person' && roles.has(String(g.norm ?? ''))) {
+              const roleScope = String(target.mem.scope ?? '').trim();
+              const campId = roleScope.startsWith('c:') ? roleScope.slice(2) : '';
+              const actors = roleActorsOf
+                ? (roleActorsOf.all(g.norm) as Array<{ entity_id?: unknown; camp_id?: unknown }>)
+                : [];
+              const pick = (campId ? actors.find((a) => String(a.camp_id) === campId) : null) || actors[0];
+              const actorId = Number(pick?.entity_id) || 0;
+              if (!actorId) {
+                rejected.role_mention_unmapped = (rejected.role_mention_unmapped || 0) + 1;
+                entityIssue(db, {
+                  memoryId: target.mem.id,
+                  norm: g.norm,
+                  raw: it.name,
+                  reason: 'role_mention_unmapped',
+                  detail: `角色名但 person_plays 没记演员（scope=${roleScope || 'unknown'}）`,
+                  now,
+                });
+                return;
+              }
+              const roleAttrs: Record<string, string> = {
+                ...(g.attrs || {}),
+                resolve: 'hit_role',
+                role_mention: '1',
+                resolve_scope: roleScope || 'unknown',
+              };
+              if (insertMemoryEntity(db, {
+                memoryId: target.mem.id,
+                entityId: actorId,
+                ts: target.mem.ts,
+                attrs: roleAttrs,
+                origin: 'agent',
+                log: (line) => keyLog(cfg, line),
+              })) written += 1;
+              accepted += 1;
+              landed.push({ id: target.mem.id, attempts: target.attempts, ms: Date.now() - rowAt });
               return;
             }
             // S4-2：person 先过 resolve(name, scope) 再落 memory_entity；

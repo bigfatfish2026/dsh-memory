@@ -5,6 +5,7 @@ import path from 'node:path';
 import { scanSessions, planFiles, bootstrapLegacy, enqueue, markOp, LEASE_MS, claimChannelOps, reapChannelOps, channelStats } from '../ingest-index.js';
 import { runEntityTidyPass, writeEntityTidyReport } from '../entity-tidy.js';
 import { resolvePendingNames, scanPendingNameIssues } from '../person-maintain.js';
+import { scanRelationSuspects } from '../person-relation.js';
 import type { PendingResolveResult } from '../person-maintain.js';
 import { computePersonMetrics, formatPersonMetrics, writePersonMetrics, weekKeyOf } from '../person-metrics.js';
 import { createChannelPool, runListPool } from '../pool.js';
@@ -197,6 +198,13 @@ function startCompactPool({ dryRun, db, writeLock = null }: { dryRun: boolean; d
         local = Math.max(1, tidy.stats.autoGroups + tidy.stats.reportPairs);
         // 扫待审名字（只报不写）：identity 段末尾，清单进报告，不出队列、不自动合。
         const personPending = scanPendingNameIssues(db, { log: (line: string) => log(cfg, line) });
+        // §9.7 关系维护（只报不写）：挂在 entity_tidy 之后扫 person_relations 与角色名集合。
+        const relationSuspects = scanRelationSuspects(db);
+        if (relationSuspects.total) {
+          log(cfg, `[person-relation] 待审 ${relationSuspects.total} 条（边端点是角色 ${relationSuspects.counts.role_endpoint} / person 实体只在角色名集合 ${relationSuspects.counts.role_person_entity}），只报不写`);
+        } else {
+          log(cfg, `[person-relation] 待审 0 条（扫描活边 ${relationSuspects.scanned} 条）`);
+        }
         // 汇报要求（2026-11-15）：合并了哪些对、跳过哪些候选、撤回命令，都落一份 md。
         // dry-run 轮不写，免得把没发生的合并写进报告。
         let tidyReportFile = '';
@@ -207,6 +215,7 @@ function startCompactPool({ dryRun, db, writeLock = null }: { dryRun: boolean; d
               scan: tidy,
               applied: tidy.applied,
               personPending,
+              relationSuspects,
               log: (line: string) => log(cfg, line),
             });
           } catch (error) {
