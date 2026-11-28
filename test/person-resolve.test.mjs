@@ -198,6 +198,30 @@ test('profile：本名、别名、openid、饰演、挂载数齐', () => {
   assert.equal(p.memCount, 2);
 });
 
+test('P0-6 跨域唯一命中只算可查询候选：needsConfirm，不落本场合 alias', () => {
+  const db = makeDb();
+  // 只在 c:camp-x 有名字行、global 没有：c:camp-y 查它走「跨域唯一命中」分支
+  db.prepare(
+    `INSERT INTO person_names(entity_id, scope, norm, display, kind, evidence, confidence)
+     VALUES (141, 'c:camp-x', ?, '只在此团', 'speaker', '', 0.8)`,
+  ).run(norm('只在此团'));
+  const resolver = personResolverOf(db);
+  const r = resolver.resolveAndRecord('只在此团', 'c:camp-y');
+  assert.equal(r.entityId, 141);
+  assert.equal(r.path, 'hit_name');
+  assert.equal(r.confidence, 0.5, '跨域猜测置信压 0.5');
+  assert.equal(r.needsConfirm, true);
+  const rows = db.prepare('SELECT entity_id, kind, confidence FROM person_names WHERE scope=?').all('c:camp-y')
+    .map((x) => ({ ...x }));
+  assert.equal(rows.length, 1, '只落一行待审，不补本场合的已确认 alias');
+  assert.equal(rows[0].entity_id, null, 'needs_confirm 的名字保持待审');
+  assert.equal(rows[0].confidence, 0.5);
+  // 第二次查：待审行不能把它变成「本场合精确命中」
+  const again = resolver.resolve('只在此团', 'c:camp-y');
+  assert.equal(again.confidence, 0.5, '再查仍是低置信待确认');
+  assert.equal(again.needsConfirm, true);
+});
+
 test('三表不在：resolve 返回 none，不抛（老库没跑 S1 时行为不变）', () => {
   const db = makeDb({ personTables: false });
   const r = resolvePerson(db, '鱼鱼', 'global');
@@ -215,4 +239,39 @@ test('合并墓碑不参与解析：status=merged 的名字行跳过', () => {
      VALUES (6630, 'global', ?, '小鸟游鱼见', 'penname', '', 0.6)`,
   ).run(norm('小鸟游鱼见'));
   assert.equal(resolvePerson(db, '小鸟游鱼见', 'global').path, 'none', '合并墓碑不算命中');
+});
+
+test('P0-8 悬空非 NULL 的名字行当待审，不返回悬空 id', () => {
+  const db = makeDb();
+  db.exec('PRAGMA foreign_keys = OFF'); // 造「悬空非 NULL」：实体 999 不存在
+  db.prepare(
+    `INSERT INTO person_names(entity_id, scope, norm, display, kind, evidence, confidence)
+     VALUES (999, 'global', ?, '鬼名', 'alias', '', 0.9)`,
+  ).run(norm('鬼名'));
+  const r = resolvePerson(db, '鬼名', 'global');
+  assert.equal(r.entityId, null, '实体 999 不存在，不能拿悬空 id 当人');
+  assert.notEqual(r.path, 'hit_name');
+});
+
+test('P0-8 墓碑演员的饰演沿合并链回到活人', () => {
+  const db = makeDb();
+  db.exec(`
+    CREATE TABLE entity_merge (
+      id INTEGER PRIMARY KEY, src_entity INTEGER, dst_entity INTEGER, reason TEXT,
+      evidence TEXT DEFAULT '{}', run_id TEXT DEFAULT '', created_at TEXT, undone_at TEXT DEFAULT '');
+    INSERT INTO entity_merge(src_entity, dst_entity, reason, created_at) VALUES (141, 99, 'manual', '2026-11-01');
+    UPDATE entities SET status='merged' WHERE id=141;
+  `);
+  const r = resolvePerson(db, '凯瑟琳-库珀', 'c:old-fashioned');
+  assert.equal(r.path, 'hit_role');
+  assert.equal(r.entityId, 99, '141 已合到 99，饰演反查要给活人');
+});
+
+test('P0-8 饰演指向不存在实体：跳过，不返回悬空 id', () => {
+  const db = makeDb();
+  db.prepare(
+    'INSERT INTO person_plays(entity_id, camp_id, role_norm, role_disp, source, confidence) VALUES (999, ?, ?, ?, ?, 0.8)',
+  ).run('camp-z', norm('幽灵角色'), '幽灵角色', 'speaker');
+  const r = resolvePerson(db, '幽灵角色', 'c:camp-z');
+  assert.equal(r.entityId, null, JSON.stringify(r));
 });
