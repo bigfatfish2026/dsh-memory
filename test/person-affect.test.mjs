@@ -209,7 +209,7 @@ test('样本不足的 confidence：1 条 low、2 条 medium、≥3 同向 high�
   // 同一句同一次双判给出不同答案 → needs_review，这条不计入
   {
     const db = makeDb();
-    addMemory(db, 'm_shared', '这条判不准', { persons: [1] });
+    addMemory(db, 'm_shared', 'Julia 这条判不准', { persons: [1] });
     addMemory(db, 'm_ok', 'Julia 夸鱼鱼', { persons: [1] });
     const llm = fakeLlm((id, call) => {
       if (id !== 'm_shared') return 'praise';

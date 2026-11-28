@@ -170,6 +170,18 @@ export interface RecalcAffectResult {
   failedBatches: number;
   /** 判为 none 的条数（只用于观测，不落库）。 */
   noneCount: number;
+  /** 候选池账：扫过的 actor、有候选的人、过筛总数/截断后、去重记忆数、送模型的对数、批数。 */
+  pool: {
+    actorsScanned: number;
+    personsWithCandidates: number;
+    matchedPairs: number;
+    candidatePairs: number;
+    distinctMemories: number;
+    sentPairs: number;
+    batches: number;
+    /** 过筛后被本地「原文没提到本人」挡掉的条数。 */
+    actorNotInText: number;
+  };
   criticized: AffectPersonSummary[];
   praised: AffectPersonSummary[];
   helped: AffectPersonSummary[];
@@ -238,7 +250,21 @@ function actorAliases(db: DatabaseSync, entityId: number): string[] {
       if (s) out.add(s);
     }
   } catch { /* 老库没 person_names：只认 display */ }
-  return [...out].slice(0, 12);
+  // 「主人」是关系不是名字（稿 §11），但正文里就是用它指 Julia：master-servant 边的 src 端认这个称呼。
+  try {
+    const rel = db.prepare(
+      "SELECT 1 AS ok FROM person_relations WHERE src_entity_id=? AND kind='master-servant' AND status='active' LIMIT 1",
+    ).get(entityId);
+    if (rel) out.add('主人');
+  } catch { /* 老库没边表：跳过 */ }
+  return [...out].slice(0, 13);
+}
+
+/** 原文里是否真的出现了这个人（display/别名/关系称呼）；本地兜一道，防模型把「只是挂在他名下」算成他做的。 */
+function mentionsAny(text: string, names: string[]): boolean {
+  const t = String(text || '');
+  const low = t.toLowerCase();
+  return names.some((n) => n && low.includes(n.toLowerCase()));
 }
 
 /** 候选 actor：etype='person'、active、不是纯角色（复用关系表的角色判定）。 */
@@ -257,6 +283,29 @@ function listActors(db: DatabaseSync, { entityId, limit }: { entityId?: number; 
   return typeof limit === 'number' && limit > 0 ? out.slice(0, limit) : out;
 }
 
+/** 某人候选 SQL 的公共 where 片段（计数与取行共用同一口径）。 */
+function candidateSql(surfaces: string[]): { where: string; args: (personId: number, fishId: number) => Array<string | number> } {
+  const likeClause = surfaces.length ? ` OR ${surfaces.map(() => 'm.text LIKE ?').join(' OR ')}` : '';
+  return {
+    where: `FROM memory_entity me JOIN memories m ON m.id = me.memory_id
+      WHERE me.entity_id = ?
+        AND coalesce(nullif(m.status,''),'active') = 'active'
+        AND (EXISTS (SELECT 1 FROM memory_entity f WHERE f.memory_id = m.id AND f.entity_id = ?)${likeClause})`,
+    args: (personId, fishId) => [personId, fishId, ...surfaces.map((s) => `%${s}%`)],
+  };
+}
+
+/** 某人候选记忆的「过筛总数」（不受每人上限截断）。 */
+function countCandidates(db: DatabaseSync, { personId, fishId, surfaces }: { personId: number; fishId: number; surfaces: string[] }): number {
+  const { where, args } = candidateSql(surfaces);
+  try {
+    const r = db.prepare(`SELECT count(DISTINCT m.id) AS n ${where}`).get(...args(personId, fishId)) as { n?: unknown } | undefined;
+    return Number(r?.n || 0);
+  } catch {
+    return 0;
+  }
+}
+
 /** 某人的候选记忆：与鱼鱼共挂，或正文里出现鱼鱼写法；按挂载/记忆时间倒序。 */
 function candidateMemories(
   db: DatabaseSync,
@@ -266,15 +315,9 @@ function candidateMemories(
   const atExpr = hasMeTs
     ? "coalesce(nullif(me.ts,''), nullif(m.ts,''), nullif(m.validFrom,''), '')"
     : "coalesce(nullif(m.ts,''), nullif(m.validFrom,''), '')";
-  const likeClause = surfaces.length ? ` OR ${surfaces.map(() => 'm.text LIKE ?').join(' OR ')}` : '';
-  const sql = `SELECT m.id AS id, m.text AS text, ${atExpr} AS at
-    FROM memory_entity me JOIN memories m ON m.id = me.memory_id
-    WHERE me.entity_id = ?
-      AND coalesce(nullif(m.status,''),'active') = 'active'
-      AND (EXISTS (SELECT 1 FROM memory_entity f WHERE f.memory_id = m.id AND f.entity_id = ?)${likeClause})
-    ORDER BY at DESC, m.id DESC
-    LIMIT ?`;
-  const args: Array<string | number> = [personId, fishId, ...surfaces.map((s) => `%${s}%`), cap];
+  const { where, args: whereArgs } = candidateSql(surfaces);
+  const sql = `SELECT DISTINCT m.id AS id, m.text AS text, ${atExpr} AS at ${where} ORDER BY at DESC, m.id DESC LIMIT ?`;
+  const args: Array<string | number> = [...whereArgs(personId, fishId), cap];
   try {
     const rows = db.prepare(sql).all(...args) as Array<{ id?: unknown; text?: unknown; at?: unknown }>;
     return rows.map((r) => ({ memoryId: String(r.id ?? ''), text: String(r.text ?? ''), at: String(r.at ?? '') })).filter((r) => r.memoryId && r.text);
@@ -302,26 +345,28 @@ function columnSet(db: DatabaseSync, table: string): Set<string> {
 
 /** 固定 rubric（票面：固定 rubric、temperature 0、不靠情绪词典）。 */
 const AFFECT_SYSTEM = `你在给「人物对鱼鱼的态度」打证据标签。
-鱼鱼＝这台机器上的 AI 女仆，群聊/私聊里那个 bot。注意：跑团 log 里的玩家名「鱼鱼」是另一个实体
-（Jellyfish也是鱼），不是这里的鱼鱼；跑团剧情/角色扮演内容一律不算。
+鱼鱼＝这台机器上的 AI 女仆，群聊/私聊里那个 bot。注意：跑团 log 里的玩家名/角色名「鱼鱼」是另一个人
+（Jellyfish也是鱼），打趣的是鱼鱼扮演的角色或跑团身份时，对这里的鱼鱼判 none。
 给定若干条记忆原文，逐条判断：这条里，指定人物（person 字段，person_aliases 是他的别名）对鱼鱼做了什么。
 按顺序判：
-1. 先找动作主体：谁对鱼鱼做了这件事。主体不是指定人物——只是提到他的名字、他在场、别人做的事被转述
-   ——一律 none。
-2. 原文是跑团剧情/角色扮演/小说正文（鱼鱼是玩家名或角色名）→ none。
-3. 原文只是转述第三方的看法（「X 转述 Y 说…」），主体按直接说话人算；听不出是谁 → none。
+1. 指定人物必须在这条原文里真的出现（用 person 或 person_aliases 里的写法）；原文里找不到这个人，
+   即使这条记忆挂在他名下，也判 none。
+2. 找动作主体：谁对鱼鱼做了这件事。主体不是指定人物——只是提到他的名字、他在场、别人做的事被转述
+   ——一律 none。转述第三方看法时主体按直接说话人算；听不出是谁 → none。
+3. 原文是跑团剧情/角色扮演/小说正文（鱼鱼是玩家名或角色名）→ none。
 4. 只有明确读出「指定人物 → 鱼鱼」的动作，才归下面五类之一：
-- criticize：训斥、责怪、数落、埋怨鱼鱼
+- criticize：训斥、责怪、数落、埋怨鱼鱼；或明确否定、退回、纠正鱼鱼的回答。
+  只是提问、鱼鱼自己答错、原文没有对该回答的否定表态，不算 criticize。
 - praise：夸奖、称赞、认可、表扬鱼鱼
 - tease：拿鱼鱼开玩笑、打趣、调侃、逗（负面但轻）
-- help：帮了鱼鱼、替鱼鱼做事、给鱼鱼解围、护着鱼鱼
+- help：替鱼鱼做事、帮鱼鱼解决问题、给鱼鱼解围、护着鱼鱼。
+  给鱼鱼派活、提要求、让鱼鱼去做事，不算 help。
 - none：以上都不是，或不满足 1-3
 只按原文能读到的行为判，不靠情绪词猜，不脑补原文没有的事。
 quote 抄出含「主体 + 动作」的那一段原文，不超过 40 个字。
 输出一个 JSON 对象，形如：
 {"results":[{"id":"m_xxx","event":"criticize","quote":"原文片段"}]}
 每条输入的 id 必须出现且只出现一次。`;
-
 /** 从模型回包里抠 JSON；解析失败返回 null。 */
 function parseJudgments(text: string, ids: Set<string>): Map<string, Judgment> | null {
   const start = text.indexOf('{');
@@ -599,6 +644,16 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
     review: [],
     failedBatches: 0,
     noneCount: 0,
+    pool: {
+      actorsScanned: actors.length,
+      personsWithCandidates: 0,
+      matchedPairs: 0,
+      candidatePairs: 0,
+      distinctMemories: 0,
+      sentPairs: 0,
+      batches: 0,
+      actorNotInText: 0,
+    },
     criticized: [],
     praised: [],
     helped: [],
@@ -610,12 +665,23 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
   // 同一句在本轮被任意一次双判判出分歧 → 进 disputed，全局不再计分（票面「并不计入」）。
   const disputed = new Map<string, [string, string]>();
   const tallies: PersonTally[] = [];
+  const seenMemories = new Set<string>();
   let sawCandidates = 0;
 
   for (const actor of actors) {
-    const candidates = candidateMemories(db, { personId: actor.entityId, fishId: fish.entityId, surfaces, cap: perPersonCap });
+    const matched = countCandidates(db, { personId: actor.entityId, fishId: fish.entityId, surfaces });
+    const raw = candidateMemories(db, { personId: actor.entityId, fishId: fish.entityId, surfaces, cap: perPersonCap });
+    out.pool.matchedPairs += matched;
+    if (!raw.length) continue;
+    // 本地先核一道：原文里没出现这个人的记忆不算他的证据（记忆挂在他名下不算）。
+    const names = [actor.display, ...actorAliases(db, actor.entityId)];
+    const candidates = raw.filter((c) => mentionsAny(c.text, names));
+    out.pool.actorNotInText += raw.length - candidates.length;
     if (!candidates.length) continue;
+    out.pool.personsWithCandidates += 1;
     sawCandidates += candidates.length;
+    out.pool.candidatePairs += candidates.length;
+    for (const c of candidates) seenMemories.add(c.memoryId);
     if (!llm) throw new Error('recalcAffect：有候选记忆但没给 llm（模型定类要用），拒绝写空结果');
     const tally: PersonTally = {
       entityId: actor.entityId,
@@ -628,6 +694,8 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
     const pending = candidates.filter((c) => !disputed.has(c.memoryId));
     for (let i = 0; i < pending.length; i += batchSize) {
       const batch = pending.slice(i, i + batchSize);
+      out.pool.sentPairs += batch.length;
+      out.pool.batches += 1;
       let got: BatchJudgment;
       try {
         got = await askBatch(llm, { person: actor.display, aliases, fish: fish.display, items: batch, provider, model });
@@ -659,8 +727,11 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
     }
     // 本轮判出分歧、但已经被跳过的候选：这个人的账里记 review（行照出，置信度 unknown）。
     for (const c of candidates) if (disputed.has(c.memoryId)) tally.review += 1;
-    if (tally.evidence.length || tally.review) tallies.push(tally);
+    // 只有 needs_review、零有效证据的人不落行：表里每行都得有可解释的证据。
+    if (tally.evidence.length) tallies.push(tally);
   }
+
+  out.pool.distinctMemories = seenMemories.size;
 
   // 算分 + 写库（单事务；dryRun 只算不写）
   const scored = tallies.map((t) => {
@@ -745,7 +816,9 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
     `[affect] 汇总 人数=${out.persons} 行=${out.rows} 边插=${out.edgesInserted} 边撤=${out.edgesSuperseded} ` +
       `valence(正/中/负)=${out.valence.positive}/${out.valence.neutral}/${out.valence.negative} ` +
       `低置信=${out.lowConfidence} review=${out.review.length} 失败批=${out.failedBatches} none=${out.noneCount} ` +
-      `候选=${sawCandidates} dryRun=${dryRun}`,
+      `actor=${out.pool.actorsScanned} 有候选=${out.pool.personsWithCandidates} 过筛=${out.pool.matchedPairs} ` +
+      `截断后=${out.pool.candidatePairs} 去重记忆=${out.pool.distinctMemories} 送模型=${out.pool.sentPairs} ` +
+      `批=${out.pool.batches} 原文无本人=${out.pool.actorNotInText} dryRun=${dryRun}`,
   );
   return out;
 }

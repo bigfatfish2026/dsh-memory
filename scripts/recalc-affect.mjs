@@ -89,6 +89,14 @@ function printReport(r, backup) {
   console.log(`attitude 边：本轮插入 ${r.edgesInserted} / 撤销 ${r.edgesSuperseded}`);
   console.log(`valence 分布：正 ${r.valence.positive} / 中 ${r.valence.neutral} / 负 ${r.valence.negative}`);
   console.log(`低置信=${r.lowConfidence}  needs_review=${r.review.length}  模型失败批=${r.failedBatches}  none=${r.noneCount}`);
+  if (r.pool) {
+    const p = r.pool;
+    console.log(
+      `候选池：actor 扫描 ${p.actorsScanned}，有候选 ${p.personsWithCandidates} 人；` +
+      `过筛 ${p.matchedPairs} 条（每人上限截断后 ${p.candidatePairs} 条，去重记忆 ${p.distinctMemories} 条）；` +
+      `本地挡掉（原文没提到本人）${p.actorNotInText} 条；送模型 ${p.sentPairs} 条 / ${p.batches} 批`,
+    );
+  }
   const section = (title, list) => {
     console.log(`\n${title} top${list.length}:`);
     if (!list.length) console.log('  （无）');
