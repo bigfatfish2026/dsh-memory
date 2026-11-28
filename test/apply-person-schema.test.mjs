@@ -111,11 +111,13 @@ test('种子四路 + 鱼鱼按 scope 分离 + 重跑幂等', () => {
   `);
   db.close();
 
+  const GROUP = 'C'.repeat(32);
+  const JF_KEY = '2'.repeat(32);
   const members = tmpJson(dir, 'members.json', {
-    groups: { G1: { name: '主群' } },
+    groups: { [GROUP]: { name: '主群' } },
     people: {
-      Julia: { name: 'Julia', aliases: [{ scope: 'group', openid: 'OPENID_JULIA', groupOpenid: 'G1', nickname: '深雪' }] },
-      Jellyfish也是鱼: { name: 'Jellyfish也是鱼', aliases: [{ scope: 'group', openid: 'OPENID_JF', groupOpenid: 'G1', nickname: 'Jellyfish也是鱼' }] },
+      Julia: { name: 'Julia', aliases: [{ scope: 'group', openid: '1'.repeat(32), groupOpenid: GROUP, nickname: '深雪' }] },
+      Jellyfish也是鱼: { name: 'Jellyfish也是鱼', aliases: [{ scope: 'group', openid: JF_KEY, groupOpenid: GROUP, nickname: 'Jellyfish也是鱼' }] },
     },
   });
   const pcPlayer = tmpJson(dir, 'pc_player.json', {
@@ -129,7 +131,7 @@ test('种子四路 + 鱼鱼按 scope 分离 + 重跑幂等', () => {
     ['camp2', '角色A|鱼鱼: 又走。'],
   ]);
 
-  const first = seedPersonIndex(dbPath, { members, pcPlayer, kb, logger: () => {} });
+  const first = seedPersonIndex(dbPath, { members, pcPlayer, kb, apply: true, logger: () => {} });
   assert.equal(first.consistency.chunks, 3);
   assert.equal(first.consistency.chunksWithSpeaker, 3);
   assert.equal(first.consistency.pcPlayerRows, 2);
@@ -154,7 +156,7 @@ test('种子四路 + 鱼鱼按 scope 分离 + 重跑幂等', () => {
   assert.ok(
     q.prepare("SELECT 1 FROM person_plays WHERE entity_id=? AND camp_id='camp1' AND role_norm='角色a'").get(idOf('jellyfish也是鱼')),
   );
-  assert.ok(q.prepare("SELECT 1 FROM person_identifiers WHERE key='OPENID_JF' AND namespace='qq:group' AND scope='G1'").get());
+  assert.ok(q.prepare('SELECT 1 FROM person_identifiers WHERE key=? AND namespace=? AND scope=?').get(JF_KEY, 'qq:group', GROUP));
   assert.equal(q.prepare("SELECT count(*) n FROM person_identifiers WHERE key='前置技能'").get().n, 0);
   assert.equal(isJunkPlayer('前置技能'), true);
   assert.equal(isJunkPlayer('区区的奇妙冒险 [用户]掷骰'), true);
@@ -164,7 +166,7 @@ test('种子四路 + 鱼鱼按 scope 分离 + 重跑幂等', () => {
   );
   q.close();
 
-  const second = seedPersonIndex(dbPath, { members, pcPlayer, kb, logger: () => {} });
+  const second = seedPersonIndex(dbPath, { members, pcPlayer, kb, apply: true, logger: () => {} });
   assert.equal(second.bySource.members.identifiers.inserted, 2);
   const q2 = new DatabaseSync(dbPath, { readOnly: true });
   const countsSecond = Object.fromEntries(
