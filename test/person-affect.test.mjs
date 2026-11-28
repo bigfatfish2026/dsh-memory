@@ -264,7 +264,7 @@ test('attitude 边：src=该 person、dst=鱼鱼、derived、evidence 带记忆 
   assert.ok(ev.some((x) => x.includes('原句: m1')), 'evidence 带原句');
   assert.ok(ev.includes(`recalc_affect:${AFFECT_ALGO_VERSION}`), '带算法版本标记');
   // 鱼鱼实体是解析出来的，不是硬编码
-  assert.deepEqual(resolveFishEntity(db), { entityId: 99, display: '鱼鱼' });
+  assert.deepEqual(resolveFishEntity(db), { entityId: 99, display: '鱼鱼', norm: '鱼鱼' });
   assert.equal(readAffect(db, 1, 99).dstEntityId, 99);
   db.close();
 });
@@ -279,6 +279,23 @@ test('角色名不算 actor：只在角色名集合里的 person 实体不参与
   assert.ok(readAffect(db, 1, 99));
   // 直接指定角色实体当 --entity 要报错，别静默返回空
   await assert.rejects(() => run(db, fakeLlm(labels({})), { entityId: 6517 }), /不是可算的 actor/);
+  db.close();
+});
+
+test('自边跳过：与鱼鱼共用同一名字的实体（Jellyfish也是鱼）不算 actor', async () => {
+  const db = makeDb();
+  db.prepare("INSERT INTO entities(id,norm,display,etype,mem_count) VALUES(142,?,?, 'person', 10)")
+    .run(norm('Jellyfish也是鱼'), 'Jellyfish也是鱼');
+  // 跑团场合也叫「鱼鱼」：与鱼鱼共用名字 norm → 同一个人，自边不算
+  db.prepare("INSERT INTO person_names(entity_id,scope,norm,display,kind,confidence) VALUES(142,'c:sky-post',?,?, 'speaker', 0.9)")
+    .run(norm('鱼鱼'), '鱼鱼');
+  addMemory(db, 'm_self', 'Jellyfish也是鱼 指出鱼鱼搞错了', { persons: [142] });
+  addMemory(db, 'm_j', 'Julia 夸鱼鱼', { persons: [1] });
+  const out = await run(db, fakeLlm(labels({ m_self: 'criticize', m_j: 'praise' })));
+  assert.equal(out.persons, 1, '只算 Julia');
+  assert.equal(readAffect(db, 142, 99), null, '鱼鱼自己不出 actor 行');
+  assert.equal(Number(db.prepare("SELECT count(*) AS n FROM person_relations WHERE kind='attitude' AND src_entity_id=142").get().n), 0);
+  await assert.rejects(() => run(db, fakeLlm(labels({})), { entityId: 142 }), /鱼鱼自己/);
   db.close();
 });
 

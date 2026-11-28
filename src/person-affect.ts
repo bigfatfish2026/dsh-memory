@@ -220,16 +220,66 @@ export function decayWeight(atMs: number, nowMs: number, halfLifeDays = AFFECT_H
  * 从库里解析鱼鱼实体：只走 person_names / person_identifiers 的解析链（person-resolve）。
  * 解析不到、指向已合并实体、不是 person 都报错——不许硬编码 id（票面口径）。
  */
-export function resolveFishEntity(db: DatabaseSync): { entityId: number; display: string } {
+export function resolveFishEntity(db: DatabaseSync): { entityId: number; display: string; norm: string } {
   const r = personResolverOf(db).resolve('鱼鱼', 'global');
   if (!r.entityId) throw new Error(`recalcAffect：解析不到鱼鱼实体（person_names/identifiers 里没有「鱼鱼」：${r.reason}）`);
-  const row = db.prepare('SELECT id, display, etype, status FROM entities WHERE id=?').get(r.entityId) as
-    | { id?: unknown; display?: unknown; etype?: unknown; status?: unknown }
+  const row = db.prepare('SELECT id, display, norm, etype, status FROM entities WHERE id=?').get(r.entityId) as
+    | { id?: unknown; display?: unknown; norm?: unknown; etype?: unknown; status?: unknown }
     | undefined;
   if (!row) throw new Error(`recalcAffect：鱼鱼实体 ${r.entityId} 在 entities 里不存在`);
   if (String(row.status) !== 'active') throw new Error(`recalcAffect：鱼鱼实体 ${r.entityId} 不是 active（status=${row.status}）`);
   if (String(row.etype) !== 'person') throw new Error(`recalcAffect：鱼鱼实体 ${r.entityId} 的 etype=${row.etype}，不是 person`);
-  return { entityId: Number(row.id), display: String(row.display ?? '') };
+  return { entityId: Number(row.id), display: String(row.display ?? ''), norm: String(row.norm ?? '') };
+}
+
+/**
+ * 鱼鱼自己的实体集合：鱼鱼实体 + 与它共用同一个名字 norm 的实体。
+ * 「Jellyfish也是鱼」在跑团场合也叫「鱼鱼」（person_names 里 c:* 的鱼鱼），
+ * 是同一个人在另一套名字下的实体；对他算「对鱼鱼的态度」就是自己对自己（自边）。
+ * 判定只认人名表里的同名 norm，不写死 id。
+ */
+export function fishSelfIds(db: DatabaseSync, fish: { entityId: number; norm: string }): Set<number> {
+  const ids = new Set<number>([fish.entityId]);
+  if (!fish.norm) return ids;
+  try {
+    for (const r of db.prepare('SELECT DISTINCT entity_id FROM person_names WHERE norm=? AND entity_id IS NOT NULL').all(fish.norm) as Array<{ entity_id?: unknown }>) {
+      ids.add(Number(r.entity_id));
+    }
+  } catch { /* 老库没 person_names：只有鱼鱼本体 */ }
+  return ids;
+}
+
+/**
+ * 是不是鱼鱼自己的实体：鱼鱼主实体，或在 sbi 里用「鱼鱼」当玩家名的同一实体。
+ *
+ * 跑团库把玩家名「鱼鱼」的 sbi:player 硬键挂在 Jellyfish也是鱼（141）上；whois 查它时
+ * person_affect 里 src=141、dst=99 的那条其实是同一个人对同一个人，别展示成自我评价。
+ * 只认硬键，不按 display 猜——角色名/别名都可能撞「鱼鱼」。
+ */
+export function isFishSelfEntity(
+  db: DatabaseSync,
+  entityId: number,
+  fishId?: number | null,
+): boolean {
+  const id = Number(entityId);
+  if (!id) return false;
+  const fish = Number(fishId) || resolveFishEntity(db).entityId;
+  if (id === fish) return true;
+  const fishRow = db.prepare('SELECT display, norm FROM entities WHERE id=?').get(fish) as
+    | { display?: unknown; norm?: unknown }
+    | undefined;
+  const keys = new Set<string>();
+  for (const k of [fishRow?.display, fishRow?.norm]) {
+    const v = String(k ?? '').trim();
+    if (v) keys.add(v);
+  }
+  for (const key of keys) {
+    const row = db.prepare(
+      "SELECT entity_id FROM person_identifiers WHERE namespace='sbi:player' AND key=? LIMIT 1",
+    ).get(key) as { entity_id?: unknown } | undefined;
+    if (Number(row?.entity_id) === id) return true;
+  }
+  return false;
 }
 
 /** 鱼鱼的写法池（找候选记忆用）：display + person_names + entity_surface。 */
@@ -563,6 +613,8 @@ export function whoisAttitudeOf(
   const id = Number(personId);
   if (!id) return null;
   const fish = Number(fishId) || resolveFishEntity(db).entityId;
+  // 鱼鱼自己：不读 affect 行（并发票会剔自边，读侧也兜一道，别把自评当态度）。
+  if (isFishSelfEntity(db, id, fish)) return null;
   const row = readAffect(db, id, fish);
   if (!row) return null;
   const atRaw = String(at ?? '').trim();
@@ -748,11 +800,19 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
     throw new Error('recalcAffect：person_affect 表不在，先跑 scripts/apply-person-schema.mjs --apply');
   }
   const fish = resolveFishEntity(db);
+  const selfIds = fishSelfIds(db, fish);
   const surfaces = fishSurfaces(db, fish.entityId, fish.display);
   emit(`[affect] 鱼鱼实体=${fish.entityId}（${fish.display}）写法池=${surfaces.length} 版本=${AFFECT_ALGO_VERSION} dryRun=${dryRun}`);
 
-  const actors = listActors(db, { entityId, limit }).filter((a) => a.entityId !== fish.entityId);
-  if (entityId && !actors.length) throw new Error(`recalcAffect：实体 ${entityId} 不是可算的 actor（要 etype=person、active、非纯角色）`);
+  const actors = listActors(db, { entityId, limit }).filter((a) => !selfIds.has(a.entityId));
+  if (entityId) {
+    const selfHit = selfIds.has(Number(entityId));
+    if (!actors.length) {
+      throw new Error(selfHit
+        ? `recalcAffect：实体 ${entityId} 是鱼鱼自己（或同名实体），不计「对鱼鱼的态度」自边`
+        : `recalcAffect：实体 ${entityId} 不是可算的 actor（要 etype=person、active、非纯角色）`);
+    }
+  }
 
   const out: RecalcAffectResult = {
     algoVersion: AFFECT_ALGO_VERSION,
