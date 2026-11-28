@@ -577,6 +577,8 @@ export async function runSplitPass({
             // 写入即中间态：同一笔 save 事务落 pending_split，整组齐了才激活（2026-11-22）。
             // 阶段三与 pipeline-split 走同一套口径，别让两条直写路径行为不一致。
             status: PENDING_SPLIT_STATUS,
+            // S4：子段继承父条的来源场合
+            scope: String(source.scope ?? '').trim() || undefined,
             __splitGroup: { source: groupKey, expected: localItems.length, index: partIndex },
             // 原条只排除出写入闸召回，不建立取代关系；supersededBy/validTo 由下面的 archive 同一笔事务写
             __gateExclude: [source.id],

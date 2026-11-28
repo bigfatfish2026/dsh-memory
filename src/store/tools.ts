@@ -9,6 +9,8 @@ import { assertMayWrite } from '../write-guard.js';
 import { needsSplitText, clampLogLine } from '../text-limit.js';
 import { enqueueSplitItem } from '../split-queue.js';
 import { observationEvidence } from './observation-records.js';
+import { scopeOfSession, sessionIdOf } from '../shared/scope.js';
+import { scopeKindOf } from '../shared/scope.js';
 import { normalizeType } from './types.js';
 import { brief, logStore, recallSessionInfo } from './log.js';
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
@@ -102,6 +104,7 @@ interface EntityOutputValue {
   observation: number;
   avgConfidence?: number;
   items: EntityOutputItem[];
+  identity?: EntityIdentityOut;
 }
 
 function saveParameters(cfg: StoreConfig) {
@@ -142,9 +145,11 @@ function saveOutput(cfg: StoreConfig) {
   } as const;
 }
 
-async function executeSave(store: MemoryStore, cfg: StoreConfig, args: SaveArgs, exec: ToolRunContext): Promise<SaveOutputValue> {
+async function executeSave(ctx: ToolContextLike, store: MemoryStore, cfg: StoreConfig, args: SaveArgs, exec: ToolRunContext): Promise<SaveOutputValue> {
   assertMayWrite(exec, 'memory_save');
   const text = String(args.text ?? '').trim();
+  // S4：来源场合跟着会话走（群 openid / 私聊 openid / 本机会话），落 memories.scope
+  const scope = scopeOfSession(ctx, sessionIdOf(ctx, exec)).scope;
   // 2026-11-05 t-fix-first-run：超长不再当场退回（退回等于丢），原样入队交给拆分 agent。
   // 写库路径一律不丢不截，这里只是「先拆再落」。
   if (needsSplitText(text)) {
@@ -158,6 +163,7 @@ async function executeSave(store: MemoryStore, cfg: StoreConfig, args: SaveArgs,
       op: 'add',
       batch: 'memory_save',
       reason: 'save_over_max',
+      scope,
       log: (line: string) => logStore(cfg, 'WARN', 'memory_save 超长入队', line),
     });
     logStore(cfg, 'WARN', 'memory_save 正文超长', clampLogLine('入队拆分', '', text.length, text.length, text));
@@ -188,6 +194,7 @@ async function executeSave(store: MemoryStore, cfg: StoreConfig, args: SaveArgs,
   }
   const rec = await store.save(text, tags, 'agent', {
     type: args.type,
+    scope,
   });
   // 写入闸判 DUPLICATE：不写库，但工具要给出可读的回执，别让上层以为存进去了
   if (rec.discarded) {
@@ -205,7 +212,7 @@ function registerSave(ctx: ToolContextLike, store: MemoryStore, cfg: StoreConfig
       parameters: saveParameters(cfg),
       output: saveOutput(cfg),
       async execute(args, exec) {
-        return executeSave(store, cfg, args, exec);
+        return executeSave(ctx, store, cfg, args, exec);
       },
     }),
   );
@@ -494,15 +501,70 @@ function registerReflect(ctx: ToolContextLike, store: MemoryStore): void {
   );
 }
 
+/** 一条人名在 aliases 里的合并视图：同一个 norm 的多个 scope 折成一行。 */
+interface AliasOut {
+  name: string;
+  kind: string;
+  scopes: string[];
+  confidence: number;
+}
+
+/** memory_entity 回执里的身份块（S4-5）。 */
+interface EntityIdentityOut {
+  path: string;
+  scope: string;
+  display: string;
+  aliases: AliasOut[];
+  openids: Array<{ namespace: string; scope: string; short: string }>;
+  plays: Array<{ camp: string; role: string }>;
+  memCount: number;
+  candidates?: Array<{ display: string; scope: string; memCount: number; chosen: boolean }>;
+  note?: string;
+}
+
+/** openid 缩略：前 8 + … + 后 5（稿 §6 的展示口径，日志/回执里不铺全串）。 */
+function shortId(id: unknown): string {
+  const v = String(id ?? '');
+  return v.length > 16 ? `${v.slice(0, 8)}…${v.slice(-5)}` : v;
+}
+
+/** scope 给人看的说法。 */
+function scopeLabel(scope: unknown): string {
+  const { kind, value } = scopeKindOf(scope);
+  if (kind === 'group') return `群 ${shortId(value)}`;
+  if (kind === 'c2c') return `私聊 ${shortId(value)}`;
+  if (kind === 'camp') return `跑团 ${value}`;
+  if (kind === 'session') return `会话 ${shortId(value)}`;
+  if (kind === 'global') return '全局';
+  return '无场合信息';
+}
+
+/** 把 profile 的名字行折成 aliases（同 norm 合并 scope）。 */
+function aliasesOf(names: Array<{ scope: string; display: string; norm: string; kind: string; confidence: number }>): AliasOut[] {
+  const byNorm = new Map<string, AliasOut>();
+  for (const n of names) {
+    const key = n.norm || n.display;
+    const slot = byNorm.get(key);
+    if (!slot) {
+      byNorm.set(key, { name: n.display, kind: n.kind, scopes: [n.scope], confidence: n.confidence });
+    } else {
+      if (!slot.scopes.includes(n.scope)) slot.scopes.push(n.scope);
+      slot.confidence = Math.max(slot.confidence, n.confidence);
+    }
+  }
+  return [...byNorm.values()].sort((a, b) => b.confidence - a.confidence);
+}
+
 function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
   ctx.tools.register(
     defineTool({
       name: 'memory_entity',
       description:
-        'Gather everything remembered about one entity (a person, machine, project): counts per type, average opinion confidence, and the most recent entries. Use before answering "what do you know about X".',
+        'Who is this entity? Resolves the name through the person index first (person_identifiers / person_names), then aggregates memories mounted on the resolved person. Returns the canonical name, aliases, openids, played characters and related-memory counts; when the name is ambiguous it lists the candidates and says which one the current scope picks. Use before answering "what do you know about X".',
       parameters: {
-        name: { type: 'string', required: true, description: 'Entity name, e.g. "Alice" or "example-host" or "dsh-memory"' },
+        name: { type: 'string', required: true, description: 'Entity name or openid, e.g. "Alice" or "example-host" or "dsh-memory"' },
         limit: { type: 'number', description: 'How many entries to list. Defaults to 8.' },
+        scope: { type: 'string', description: 'Optional scope override, e.g. "c:sky-post" or "g:<group openid>". Defaults to the current session.' },
       },
       output: {
         schema: {
@@ -532,12 +594,104 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
                 },
               },
             },
+            identity: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                path: { type: 'string', required: true },
+                scope: { type: 'string', required: true },
+                display: { type: 'string', required: true },
+                memCount: { type: 'number', required: true },
+                aliases: {
+                  type: 'array',
+                  required: true,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      name: { type: 'string', required: true },
+                      kind: { type: 'string', required: true },
+                      scopes: { type: 'array', required: true, items: { type: 'string' } },
+                      confidence: { type: 'number', required: true },
+                    },
+                  },
+                },
+                openids: {
+                  type: 'array',
+                  required: true,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      namespace: { type: 'string', required: true },
+                      scope: { type: 'string', required: true },
+                      short: { type: 'string', required: true },
+                    },
+                  },
+                },
+                plays: {
+                  type: 'array',
+                  required: true,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      camp: { type: 'string', required: true },
+                      role: { type: 'string', required: true },
+                    },
+                  },
+                },
+                candidates: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      display: { type: 'string', required: true },
+                      scope: { type: 'string', required: true },
+                      memCount: { type: 'number', required: true },
+                      chosen: { type: 'boolean', required: true },
+                    },
+                  },
+                },
+                note: { type: 'string' },
+              },
+            },
           },
         },
         render: (_args: unknown, value: EntityOutputValue): RenderBlock[] => {
-          if (value.total === 0) return [{ type: 'text', text: `没有关于「${value.name}」的记忆` }];
-          const head =
-            `「${value.name}」共 ${value.total} 条：world ${value.world} / experience ${value.experience}` +
+          const head: string[] = [];
+          const id = value.identity;
+          if (id) {
+            head.push(`「${id.display || value.name}」（解析 ${id.path} @ ${scopeLabel(id.scope)}）`);
+            if (id.memCount) head.push(`  挂载 ${id.memCount} 条（memory_entity 总行，含非 active）`);
+            if (id.aliases.length) {
+              const alias = id.aliases
+                .slice(0, 12)
+                .map((a) => `${a.name}(${a.kind})@${a.scopes.length > 2 ? `${a.scopes.slice(0, 2).join('/')} 等 ${a.scopes.length} 个场合` : a.scopes.map(scopeLabel).join('/')}`)
+                .join('、');
+              head.push(`  别名 ${alias}${id.aliases.length > 12 ? ` 等 ${id.aliases.length} 个` : ''}`);
+            }
+            if (id.openids.length) {
+              head.push(`  标识 ${id.openids.map((o) => `${o.namespace === 'qq:group' ? '群聊' : o.namespace === 'qq:c2c' ? '私聊' : o.namespace} ${o.short}`).join('、')}`);
+            }
+            if (id.plays.length) {
+              const plays = id.plays.slice(0, 20).map((p) => `${p.camp}→${p.role}`).join('、');
+              head.push(`  饰演 ${id.plays.length} 个团：${plays}${id.plays.length > 20 ? ` 等 ${id.plays.length} 个` : ''}`);
+            }
+            if (id.candidates?.length) {
+              head.push(`「${value.name}」有 ${id.candidates.length} 个候选：`);
+              for (const [i, c] of id.candidates.entries()) {
+                head.push(`  ${i + 1}. ${c.display}（${scopeLabel(c.scope)}）${c.memCount} 条${c.chosen ? ' ←' : ''}`);
+              }
+            }
+            if (id.note) head.push(`  ${id.note}`);
+          }
+          if (value.total === 0) {
+            return [{ type: 'text', text: [...head, `没有关于「${value.name}」的记忆`].join('\n') }];
+          }
+          const stat =
+            `  记忆 共 ${value.total} 条：world ${value.world} / experience ${value.experience}` +
             ` / opinion ${value.opinion} / observation ${value.observation}` +
             (value.avgConfidence === undefined ? '' : `，opinion 平均置信度 ${value.avgConfidence}`);
           const body = value.items.map((it) => {
@@ -547,11 +701,57 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
               ? `${line}\n  证据：${it.evidence.join(', ')}（${it.evidence.length} 条独立来源）`
               : line;
           });
-          return [{ type: 'text', text: [head, ...body].join('\n') }];
+          return [{ type: 'text', text: [...head, stat, ...body].join('\n') }];
         },
       },
-      async execute(args) {
-        const view = store.entityView(String(args.name || ''), Number(args.limit) || 8);
+      async execute(args, exec) {
+        const name = String(args.name || '');
+        const limit = Math.max(1, Math.min(Number(args.limit) || 8, 100));
+        const resolver = store.personResolver();
+        const current = scopeOfSession(ctx, sessionIdOf(ctx, exec as unknown as RecallExecLike));
+        const scope = String(args.scope || '').trim() || current.scope;
+        const resolved = resolver.resolve(name, scope);
+        const profile = resolved.entityId !== null ? resolver.profile(resolved.entityId) : null;
+        // 歧义时按当前场合的排序取第一个，但把全部候选列出来；不静默只留一个。
+        // 不歧义时走老的 entityView（文本包含 + 人物索引反查两条并集），
+        // 老条目只靠 entities 标签也能查到，行为不回归。
+        const ambiguous = resolved.path === 'ambiguous'
+          || (resolved.candidates.length > 1 && resolved.entityId === null);
+        const chosenIds = resolved.entityId !== null
+          ? [resolved.entityId]
+          : resolved.candidates.map((c) => c.entityId).filter((n): n is number => n !== null);
+        const view = ambiguous
+          ? store.entityViewOf(chosenIds, profile?.display || name, limit)
+          : store.entityView(profile?.display || name, limit);
+        const counts = resolver.memCounts(resolved.candidates.map((c) => c.entityId));
+        const identity: EntityIdentityOut = {
+          path: resolved.path,
+          scope,
+          display: profile?.display || name,
+          aliases: profile ? aliasesOf(profile.names) : [],
+          openids: profile
+            ? profile.identifiers
+              .filter((i) => i.namespace.startsWith('qq:'))
+              .map((i) => ({ namespace: i.namespace, scope: i.scope, short: shortId(i.key) }))
+            : [],
+          plays: profile ? profile.plays.map((p) => ({ camp: p.campId || '(未知团)', role: p.role })) : [],
+          memCount: profile?.memCount ?? 0,
+        };
+        if (resolved.path === 'ambiguous' || (resolved.candidates.length > 1 && resolved.entityId !== null)) {
+          identity.candidates = resolved.candidates.map((c, i) => ({
+            display: c.display || String(c.entityId),
+            scope: c.scope,
+            memCount: counts.get(Number(c.entityId)) ?? 0,
+            chosen: i === 0,
+          }));
+        }
+        if (resolved.path === 'ambiguous') {
+          identity.note = `当前场合：${scopeLabel(scope)} → 按 1（${resolved.candidates[0]?.display || '?'}）`;
+        } else if (resolved.candidates.length > 1) {
+          identity.note = `当前场合：${scopeLabel(scope)} → 按 1（${resolved.candidates[0]?.display || '?'}），其余候选在别的场合`;
+        } else if (resolved.path === 'none') {
+          identity.note = `解析不到（${resolved.reason}），下面按原文匹配列记忆`;
+        }
         // 证据链在这里补：observationEvidence 读 memory_link 的 derived_from 边，
         // 库里没有边（老观察 / 缺表）就返回空数组，条目不因此消失。
         const items: EntityOutputItem[] = view.items.map((it) => (
@@ -567,6 +767,7 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
           opinion: view.counts.opinion,
           observation: view.counts.observation,
           items,
+          identity,
         };
         if (view.avgConfidence !== null) out.avgConfidence = view.avgConfidence;
         return out;

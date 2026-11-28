@@ -9,6 +9,7 @@ import { insertMemoryEntity } from '../entity-gate.js';
 import { keyLog } from '../file-log.js';
 import type { KeyLogConfig } from '../file-log.js';
 import { isHiddenObservation } from '../memory-link.js';
+import { personResolverOf } from '../person-resolve.js';
 import { clamp01, dateOnly, normalizeType } from './types.js';
 import { isActive } from './rows.js';
 import { logStore } from './log.js';
@@ -50,13 +51,23 @@ export function entityMatches(m: MemoryRecord, name: unknown): boolean {
   return target.length >= 2 && String(m.text || '').toLowerCase().includes(target);
 }
 
-/** 按实体聚合：观察网络（S）的本机简化版，不生成摘要，只把相关的 W/B/O 摆齐 */
-export function entityView(state: StoreState, name: unknown, limit: number = 8): EntityView {
-  // 计数与列表同一口径：隐藏的自动观察（待复核 / evidence- 归档）不计数也不列出；
-  // 手工 observation 没有 autoObservation 标记，isHiddenObservation 为假，行为不变。
-  const pool = state.metas.filter(
-    (m) => isActive(m) && !isHiddenObservation(m) && entityMatches(m, name),
-  );
+/**
+ * 查询串 → 这个人在库里的挂载记忆 id（S4-4：entityMatches 之外的第二路）。
+ * 走 person_names/person_identifiers 反查实体，再按 memory_entity 取记忆；
+ * 三表不在或解析不到就是空集，entityView 行为与今天一致。
+ */
+function mountedMemoryIds(state: StoreState, name: unknown): Set<string> {
+  try {
+    const resolver = personResolverOf(state.connect());
+    const ids = resolver.entityIdsForQuery(name);
+    return ids.length ? new Set(resolver.memoryIdsOf(ids)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+/** 把一批记忆折成 EntityView（计数与列表同一口径）。 */
+function viewFromPool(pool: MemoryRecord[], name: unknown, limit: number): EntityView {
   const byType: Record<string, MemoryRecord[]> = { world: [], experience: [], opinion: [], observation: [] };
   for (const m of pool) {
     const type = normalizeType(m.type, m.tags, m.text);
@@ -88,4 +99,32 @@ export function entityView(state: StoreState, name: unknown, limit: number = 8):
       date: m.validFrom || dateOnly(m.ts),
     })),
   };
+}
+
+/** 按实体聚合：观察网络（S）的本机简化版，不生成摘要，只把相关的 W/B/O 摆齐 */
+export function entityView(state: StoreState, name: unknown, limit: number = 8): EntityView {
+  // 计数与列表同一口径：隐藏的自动观察（待复核 / evidence- 归档）不计数也不列出；
+  // 手工 observation 没有 autoObservation 标记，isHiddenObservation 为假，行为不变。
+  const mounted = mountedMemoryIds(state, name);
+  const pool = state.metas.filter(
+    (m) => isActive(m) && !isHiddenObservation(m) && (entityMatches(m, name) || mounted.has(m.id)),
+  );
+  return viewFromPool(pool, name, limit);
+}
+
+/**
+ * 按 entity_id 精确聚合（memory_entity 工具用）：只算挂在这些实体上的记忆，
+ * 不再按文本包含捞——「鱼鱼」有歧义时，不能把另一个鱼鱼的条目混进来。
+ */
+export function entityViewOf(state: StoreState, entityIds: number[], name: unknown, limit: number = 8): EntityView {
+  const ids = [...new Set(entityIds.map(Number).filter((n) => Number.isFinite(n)))];
+  if (!ids.length) return viewFromPool([], name, limit);
+  let mounted = new Set<string>();
+  try {
+    mounted = new Set(personResolverOf(state.connect()).memoryIdsOf(ids));
+  } catch {
+    mounted = new Set();
+  }
+  const pool = state.metas.filter((m) => isActive(m) && !isHiddenObservation(m) && mounted.has(m.id));
+  return viewFromPool(pool, name, limit);
 }

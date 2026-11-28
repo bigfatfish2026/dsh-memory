@@ -21,7 +21,9 @@ import type { ObservationInput, ObservationOptions, ObservationResult } from './
 import { activateSplitGroup, archiveSplitGroup, splitGroupOf } from './split-group.js';
 import type { SplitGroupView } from './split-group.js';
 import { recall } from './search.js';
-import { entityView } from './entities.js';
+import { entityView, entityViewOf } from './entities.js';
+import { personResolverOf } from '../person-resolve.js';
+import type { PersonResolver } from '../person-resolve.js';
 import { createSnapshot, vecIndexOf } from './snapshot.js';
 import { createStoreState } from './state.js';
 import { ensureSchema, logVectorGaps, syncMetaRowsOnBoot } from './schema.js';
@@ -271,6 +273,16 @@ export class MemoryStore {
 
   entityView(name: unknown, limit?: number): EntityView {
     return entityView(this.#state, name, limit);
+  }
+
+  /** 按实体 id 精确聚合（memory_entity 工具在 resolve 之后用）。 */
+  entityViewOf(entityIds: number[], name: unknown, limit?: number): EntityView {
+    return entityViewOf(this.#state, entityIds, name, limit);
+  }
+
+  /** 人物解析器（每库一个，缓存跟库连接同一生命周期）。 */
+  personResolver(): PersonResolver {
+    return personResolverOf(this.#state.connect());
   }
 
   recall(query: unknown, k: unknown, opts?: RecallOptions): Promise<HitView[]> {

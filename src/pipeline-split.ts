@@ -1046,6 +1046,8 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
               // 写入那一刻就是中间态：同一笔 save 事务里落 status=pending_split，
               // 默认召回硬剔除它；整组齐了才由 activateSplitGroup 一笔事务激活。
               status: PENDING_SPLIT_STATUS,
+              // S4：子段继承入队时带来的来源场合；父条 scope 优先（拆父条时它才是真来源）
+              scope: String(source?.scope ?? '').trim() || String(payload.scope ?? '').trim() || undefined,
               // 组键 / expected / 段下标一起进 extra：重试、重启、清理脚本都按库里这几列对账
               __splitGroup: { source: partSource, expected, index: partIndex },
               // 原条只排除出写入闸召回（否则子段会被原条判成 DUPLICATE），

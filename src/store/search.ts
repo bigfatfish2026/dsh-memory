@@ -8,6 +8,7 @@ import { brief, logRecall } from './log.js';
 import { isActive } from './rows.js';
 import { isPendingSplit } from './split-group.js';
 import { isHiddenObservation } from '../memory-link.js';
+import { personResolverOf } from '../person-resolve.js';
 import { clamp01, dateOnly, normalizeType } from './types.js';
 import type { DfCache, MemoryRecord, StoreState } from './types.js';
 
@@ -85,6 +86,8 @@ interface ScoreInput {
   semById: Map<string, number>;
   /** 管理视图：false 时剔除 isHiddenObservation（默认召回）。 */
   includeHidden: boolean;
+  /** S4 实体一路：按 person_identifiers/person_names 反查出来的记忆 id。 */
+  personMounted: Set<string>;
 }
 
 // ── 检索用的分词与打分 ──────────────────────────────────────────────────
@@ -168,8 +171,26 @@ function semanticHits(state: StoreState, qvec: Float32Array, limit: number): Map
   return semById;
 }
 
+/**
+ * 查询串 → 人物实体 → 挂载记忆 id（S4-4 的召回那一路）。
+ *
+ * 反查走 person_identifiers/person_names：同一实体在哪些名字下被叫过都认，
+ * 不依赖 memories.entities 那列老标签（它只记抽出来的写法，认不出别名）。
+ * 三表不在 / 老库没跑 S1：返回空集，召回行为与今天完全一致。
+ */
+function personMountedIds(state: StoreState, query: unknown): Set<string> {
+  try {
+    const resolver = personResolverOf(state.connect());
+    const ids = resolver.entityIdsForQuery(query);
+    if (!ids.length) return new Set();
+    return new Set(resolver.memoryIdsOf(ids));
+  } catch {
+    return new Set();
+  }
+}
+
 /** 逐条打分：语义余弦、关键词加权命中、实体命中、时间邻近。 */
-function scoreCandidates(state: StoreState, { query, wantType, dates, qTokens, tokenWeight, qWeightSum, semById, includeHidden }: ScoreInput): ScoredRow[] {
+function scoreCandidates(state: StoreState, { query, wantType, dates, qTokens, tokenWeight, qWeightSum, semById, includeHidden, personMounted }: ScoreInput): ScoredRow[] {
   const rows: ScoredRow[] = [];
   for (let i = 0; i < state.metas.length; i += 1) {
     // 候选就是 Record 本身：rows.ts 的 rowToRecord 把 extra 平铺到顶层，
@@ -196,7 +217,8 @@ function scoreCandidates(state: StoreState, { query, wantType, dates, qTokens, t
     const ents = (m.entities || []).filter((e) =>
       String(query || '').toLowerCase().includes(e.toLowerCase()),
     );
-    const entityScore = ents.length;
+    // 实体分两路：原有的 entities 标签包含 + 人物索引反查（同一实体别名下的挂载）
+    const entityScore = Math.max(ents.length, personMounted.has(m.id) ? 1 : 0);
     let timeScore = 0;
     if (dates.length) {
       const mine = [m.validFrom, m.validTo, dateOnly(m.ts)].filter(Boolean);
@@ -335,6 +357,7 @@ async function recallCore(
     query: q, wantType, dates, qTokens, tokenWeight, qWeightSum,
     semById: semanticHits(state, qvec, limit),
     includeHidden: opts.includeHidden === true,
+    personMounted: personMountedIds(state, q),
   };
   const rows = scoreCandidates(state, scoreInput);
   if (rows.length === 0) return [];

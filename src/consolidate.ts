@@ -25,6 +25,7 @@ import { SELF_CONTAINED_RULES } from './lint-prompt.js';
 import { READ_ROOT, TEXT_EXT, safePath, collectFiles, clip } from './shared/read-tools.js';
 import { ensureDirFor } from './shared/fs.js';
 import { runNotify } from './shared/notify.js';
+import { scopeOfSession } from './shared/scope.js';
 
 /** 整理 prompt 外壳（任务说明 + JSON 格式 + 工具话术）的 token 估算，算预算时先扣掉。 */
 const CONSOLIDATE_PROMPT_SHELL_TOKENS = 1200;
@@ -999,6 +1000,7 @@ export function setupConsolidate(ctx: ConsolidateCtx, store: ConsolidateStore, c
             op: 'add',
             batch: 'consolidator',
             reason: 'consolidate_over_max',
+            scope: scopeOfSession(ctx, String(options?.sessionId || '')).scope,
             log: (line) => log(cfg, line),
           });
           log(cfg, clampLogLine('入队拆分', 'consolidator', text.length, text.length, text));
@@ -1015,6 +1017,8 @@ export function setupConsolidate(ctx: ConsolidateCtx, store: ConsolidateStore, c
           validFrom: item.validFrom,
           validTo: item.validTo,
           supersedes: item.supersedes,
+          // S4：整理是在某个会话里跑的，条目来源场合跟会话走
+          scope: scopeOfSession(ctx, String(options?.sessionId || '')).scope,
         });
         // 2026-11-05：写入闸判 DUPLICATE 时不进 saved，别让统计虚高
         if (rec.discarded) {

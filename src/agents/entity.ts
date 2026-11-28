@@ -37,6 +37,11 @@ export interface EntityInput {
   id?: string;
   text?: string;
   candidates?: EntityCandidate[];
+  /**
+   * 这条记忆的来源场合（S4）：g:<群 openid> / c2c:<私聊 openid> / c:<camp_id> / s:<会话 id> / unknown。
+   * 由调用方从 memories.scope 读出来填；解析 person 时拿它做 scope，不发给模型。
+   */
+  source_scope?: string;
 }
 
 /** 关系候选：只带 id / 正文 / 时间戳。 */
