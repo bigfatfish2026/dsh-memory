@@ -17,7 +17,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createStore, registerStoreTools } from '../lib/store.js';
 import { AFFECT_DDL, RELATION_DDL, RELATION_KINDS } from '../scripts/apply-person-schema.mjs';
 import {
-  attitudeLabelOf, formatWhoisAttitude, whoisAttitudeOf,
+  attitudeLabelOf, formatWhoisAttitude, isFishSelfEntity, whoisAttitudeOf,
 } from '../lib/person-affect.js';
 import { deriveCoPlayer, recalcCoPlayer } from '../lib/person-co-player.js';
 import { normalizeEntity } from '../lib/shared/entity-normalize.js';
@@ -72,6 +72,11 @@ function seedPeople(db) {
   ent.run(1, norm('Julia'), 'Julia', 'person');
   ent.run(141, norm('Jellyfish也是鱼'), 'Jellyfish也是鱼', 'person');
   ent.run(102, norm('Anri'), 'Anri', 'person');
+  ent.run(142, norm('LowPerson'), 'LowPerson', 'person');
+  // 跑团库把「鱼鱼」玩家名的硬键挂在 Jellyfish 实体上：它就是鱼鱼的 sbi 身份。
+  db.prepare(
+    "INSERT INTO person_identifiers(entity_id,namespace,scope,key,source) VALUES(141,'sbi:player','','鱼鱼','test')",
+  ).run();
   const name = db.prepare(
     `INSERT INTO person_names(entity_id,scope,norm,display,kind,evidence,confidence)
      VALUES(?,?,?,?,?,'',?)`,
@@ -80,6 +85,7 @@ function seedPeople(db) {
   name.run(1, 'global', norm('Julia'), 'Julia', 'nickname', 0.9);
   name.run(141, 'global', norm('Jellyfish也是鱼'), 'Jellyfish也是鱼', 'nickname', 0.9);
   name.run(102, 'global', norm('Anri'), 'Anri', 'nickname', 0.9);
+  name.run(142, 'global', norm('LowPerson'), 'LowPerson', 'nickname', 0.9);
 }
 
 function affectRow(db, src, { evidence, confidence, valence, intensity = 0.2 }) {
@@ -112,9 +118,14 @@ function makeWhoisStore({ whoisAttitude = true } = {}) {
     ],
     confidence: 'medium', valence: -0.31, intensity: 0.7,
   });
-  // Jellyfish：只有一条证据 → low，文案带「样本不足，仅供参考」。
+  // Jellyfish：故意留一条 affect 行（它和鱼鱼共用「鱼鱼」名字），用来钉 whois 不再展示自评。
   affectRow(db, 141, {
     evidence: [{ memory_id: 'm_5', event: 'praise', quote: 'Jellyfish 夸鱼鱼', at: iso('2026-11-27T00:00:00Z'), weight: 1 }],
+    confidence: 'low', valence: 1, intensity: 0.6,
+  });
+  // LowPerson：只有一条证据 → low，文案带「样本不足，仅供参考」。
+  affectRow(db, 142, {
+    evidence: [{ memory_id: 'm_6', event: 'praise', quote: 'LowPerson 夸鱼鱼', at: iso('2026-11-27T00:00:00Z'), weight: 1 }],
     confidence: 'low', valence: 1, intensity: 0.6,
   });
   // Anri：判过但两次不一致 → unknown 且无证据，文案「样本不足」。
@@ -176,10 +187,21 @@ test('whois 态度段：低/未知置信文案、没行写还没有足够记录�
   // attitude 边若存在也不混进关系清单（这里没建边，只钉「态度单独成行」）
   assert.ok(!now.identity.relations.some((r) => r.kind === 'attitude'));
 
+  // 鱼鱼自己的实体（主实体 + sbi:player 鱼鱼 的 Jellyfish）：不出态度段，不显示自评。
+  assert.equal(isFishSelfEntity(store.db(), 141, 99), true);
   const jelly = await tool.execute({ name: 'Jellyfish也是鱼' }, {});
   const jellyText = tool.output.render({}, jelly)[0].text;
-  assert.match(jellyText, /态度 正面（valence 1\.00，证据 1 条/);
-  assert.match(jellyText, /样本不足，仅供参考/);
+  assert.equal(jelly.identity.attitude, undefined, 'Jellyfish 是鱼鱼的 sbi 身份，不出态度段');
+  assert.ok(!jellyText.includes('态度'));
+  const fish = await tool.execute({ name: '鱼鱼' }, {});
+  const fishText = tool.output.render({}, fish)[0].text;
+  assert.equal(fish.identity.attitude, undefined, '查鱼鱼本人不出态度段');
+  assert.ok(!fishText.includes('态度'));
+
+  const low = await tool.execute({ name: 'LowPerson' }, {});
+  const lowText = tool.output.render({}, low)[0].text;
+  assert.match(lowText, /态度 正面（valence 1\.00，证据 1 条/);
+  assert.match(lowText, /样本不足，仅供参考/);
 
   const anri = await tool.execute({ name: 'Anri' }, {});
   const anriText = tool.output.render({}, anri)[0].text;
