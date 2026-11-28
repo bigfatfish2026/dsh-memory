@@ -34,7 +34,9 @@ export const MAIN_GROUP = 'BD816D36C5D621AB29FFB148BC33A175';
 /**
  * 断言边：人-人 14 条里现实关系的 7 条。
  * 方向按稿 §7.2：master-servant src=主人→从属（候选清单写 99→1，这里翻正）；
- * group-owner src=上位/群主→下位/群友（R11/R12/R14 是同一句排位派生的地位边，压进 group-owner，缺口见稿 §8）。
+ * group-owner src=群主→群友：主群群主是 Anri（members.json:28 的 note + m_mw8t71cj_j8sp），
+ * 原 R11（Julia→Anri）/ R14（鱼鱼→Jellyfish）把群内地位当成群主依据，已一并改成 Anri 出发；
+ * 10 档里没有「地位/peer」档，这几条仍借 group-owner 落，缺口见稿 §8。
  */
 export const ASSERTED_EDGES = [
   {
@@ -51,20 +53,42 @@ export const ASSERTED_EDGES = [
     evidence: ['m_mwzxgqll_viy3', '此人在《过时之人》演凯瑟琳-库珀'], note: '真人→角色，饰演桥',
   },
   {
-    key: 'R11', src: 1, dst: 102, kind: 'group-owner', scope: `g:${MAIN_GROUP}`, confidence: 0.7,
-    evidence: ['m_mwzxgo96_v0fl', '主人第一、自由睡觉者第二、鱼鱼第三、肥黄垫底'], note: '群内地位，压 group-owner',
-  },
-  {
-    key: 'R12', src: 102, dst: 1, kind: 'group-owner', scope: `g:${MAIN_GROUP}`, confidence: 0.5,
-    evidence: ['m_mwzxgo96_v0fl', 'm_mwzxgovp_kqhq', '自由睡觉者主张自己管着主人所以更高'], note: '管辖主张，被当场否定；低置信',
+    key: 'R11', src: 102, dst: 1, kind: 'group-owner', scope: `g:${MAIN_GROUP}`, confidence: 0.7,
+    evidence: [
+      'm_mwzxgo96_v0fl',
+      'm_mw8t71cj_j8sp',
+      '主群 BD816D36C5D621AB29FFB148BC33A175 的群主是 Anri（群昵称自由睡觉者）；原 R11 把「主人第一」误读成 Julia→Anri，已按 openid 更正',
+    ],
+    note: '群主是 Anri；原 R12 的「管辖主张」并进这一条',
   },
   {
     key: 'R13', src: 102, dst: 99, kind: 'group-owner', scope: `g:${MAIN_GROUP}`, confidence: 0.7,
     evidence: ['m_mwzjhftw_2eiv', 'm_mwwmqpgi_erb4', 'Anri 对鱼鱼多以玩笑试探出现……追着让喊主人'], note: '群主-成员',
   },
   {
-    key: 'R14', src: 99, dst: 141, kind: 'group-owner', scope: `g:${MAIN_GROUP}`, confidence: 0.7,
-    evidence: ['m_mwzxgo96_v0fl', 'm_mwzxgovp_kqhq', 'Jellyfish也是鱼 指出饭其实是主人发的'], note: '群友/地位，压 group-owner',
+    key: 'R14', src: 102, dst: 141, kind: 'group-owner', scope: `g:${MAIN_GROUP}`, confidence: 0.7,
+    evidence: [
+      'm_mwzxgo96_v0fl',
+      'm_mw8t71cj_j8sp',
+      '主群群主是 Anri；原 R14 把「鱼鱼第三、肥黄垫底」误读成 鱼鱼→Jellyfish，已按群主身份更正',
+    ],
+    note: '群主是 Anri；群友/地位边',
+  },
+];
+
+/**
+ * 已作废的边：每次 seed 前把同键活行落成 superseded（留历史，不硬删）。
+ * 2026-11-28：原 R11（Julia→Anri group-owner）把群内地位「主人第一」当成群主依据；
+ * 主群群主是 Anri（members.json:28 的 note；m_mw8t71cj_j8sp），已改为 Anri→Julia。
+ */
+export const RETIRED_EDGES = [
+  {
+    src: 1, dst: 102, kind: 'group-owner', scope: `g:${MAIN_GROUP}`,
+    reason: '原 R11：群内地位「主人第一」被误当群主边；主群群主是 Anri',
+  },
+  {
+    src: 99, dst: 141, kind: 'group-owner', scope: `g:${MAIN_GROUP}`,
+    reason: '原 R14：把「鱼鱼第三、肥黄垫底」当成 鱼鱼 是群主；主群群主是 Anri',
   },
 ];
 
@@ -181,6 +205,17 @@ export function seedPersonRelations(dbPath, { dryRun = false, apply = false, log
     try {
       const pairs = deriveCoPlayerPairs(db);
       stats.coPlayer.pairs = pairs.length;
+      // 0) 作废边：同键活行落 superseded，留历史（重跑幂等）
+      const stamp = new Date().toISOString();
+      const stampDay = stamp.slice(0, 10);
+      for (const e of RETIRED_EDGES) {
+        const retired = db.prepare(
+          `UPDATE person_relations SET valid_to=?, status='superseded', updated_at=?
+           WHERE src_entity_id=? AND coalesce(dst_entity_id,-1)=? AND kind=? AND scope=?
+             AND valid_to='' AND status='active'`,
+        ).run(stampDay, stamp, e.src, e.dst, e.kind, e.scope);
+        stats.changes += Number(retired.changes) || 0;
+      }
       // 1) 断言边
       for (const e of ASSERTED_EDGES) {
         const out = recordRelation(db, {
