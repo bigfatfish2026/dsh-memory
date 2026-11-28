@@ -38,6 +38,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import { splitVersion } from './shared/entity-normalize.js';
+import type { PendingNameScan } from './person-maintain.js';
 import { withNestedTransaction } from './shared/tx.js';
 
 /** 参与整理的一个实体（entities 表 active 行）。 */
@@ -1333,7 +1334,7 @@ export function undoEntityTidyRun(db: DatabaseSync, { runId = '', log = null, no
  *
  * @returns {string} 实际写入的文件路径
  */
-export function writeEntityTidyReport(file: string, { runId = '', scan = null, applied = null, now = Date.now(), log = null }: { runId?: string; scan?: TidyScanResult | null; applied?: TidyApplyResult | null; now?: number; log?: ((line: string) => void) | null } = {}): string {
+export function writeEntityTidyReport(file: string, { runId = '', scan = null, applied = null, personPending = null, now = Date.now(), log = null }: { runId?: string; scan?: TidyScanResult | null; applied?: TidyApplyResult | null; personPending?: PendingNameScan | null; now?: number; log?: ((line: string) => void) | null } = {}): string {
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
   const target = String(file || '');
   if (!target) throw new Error('writeEntityTidyReport: file 必填');
@@ -1381,6 +1382,29 @@ export function writeEntityTidyReport(file: string, { runId = '', scan = null, a
       );
     }
     if (skippedPairs.length > 100) lines.push(`| - | - | - | - | 另外 ${skippedPairs.length - 100} 对，跑 --json 看全量 |`);
+  }
+  lines.push('');
+  lines.push('## 待审名字（只报不写）');
+  lines.push('');
+  if (!personPending) {
+    lines.push('本轮没扫（调用方没给 personPending；夜间链会在 entity_tidy 里带上）。');
+  } else if (!personPending.total) {
+    lines.push(`无。待审行 ${personPending.pending} 条，四类问题均为 0。`);
+  } else {
+    const c = personPending.counts;
+    lines.push(
+      `待审行 ${personPending.pending} 条；四类问题合计 ${personPending.total} 条：` +
+        `低置信 ${c.pending_low_confidence} / scope 冲突 ${c.scope_conflict} / 多 global 名 ${c.multi_global} / 指向墓碑 ${c.points_merged}。`,
+    );
+    lines.push('');
+    lines.push('| 类别 | 明细 |');
+    lines.push('| --- | --- |');
+    for (const item of personPending.items) lines.push(`| ${item.kind} | ${esc(item.detail)} |`);
+    if (personPending.total > personPending.items.length) {
+      lines.push(`| - | 另有 ${personPending.total - personPending.items.length} 条，按类别看上面的计数 |`);
+    }
+    lines.push('');
+    lines.push('这张表只报不合：待审名字的解析由 resolve_pending_names 每晚重算，四类问题留给人看。');
   }
   lines.push('');
   lines.push('## 撤回');

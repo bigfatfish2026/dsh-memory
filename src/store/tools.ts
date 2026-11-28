@@ -677,9 +677,18 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
             }
             if (id.plays.length) {
               const plays = id.plays.slice(0, 20).map((p) => `${p.camp}→${p.role}`).join('、');
-              head.push(`  饰演 ${id.plays.length} 个团：${plays}${id.plays.length > 20 ? ` 等 ${id.plays.length} 个` : ''}`);
+              // 团与角色分开数：Jellyfish 是 15 个团 / 17 个（角色,团）对（瑞秋、艾莎各跨两团）。
+              // 文案口径见稿 §7.1：别再把（角色,团）对数写成「团」。
+              const camps = new Set(id.plays.map((p) => p.camp)).size;
+              head.push(`  饰演 ${camps} 个团 / ${id.plays.length} 个角色：${plays}${id.plays.length > 20 ? ` 等 ${id.plays.length} 个` : ''}`);
             }
-            if (id.candidates?.length) {
+            if (id.path === 'none' && id.candidates?.length) {
+              head.push('  近似候选（按同前缀 / 包含 / 编辑距离，非向量）：');
+              for (const [i, c] of id.candidates.entries()) {
+                head.push(`  ${i + 1}. ${c.display}（${scopeLabel(c.scope)}）${c.memCount} 条`);
+              }
+            }
+            if (id.candidates?.length && id.path !== 'none') {
               head.push(`「${value.name}」有 ${id.candidates.length} 个候选：`);
               for (const [i, c] of id.candidates.entries()) {
                 head.push(`  ${i + 1}. ${c.display}（${scopeLabel(c.scope)}）${c.memCount} 条${c.chosen ? ' ←' : ''}`);
@@ -713,10 +722,11 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
         const resolved = resolver.resolve(name, scope);
         const profile = resolved.entityId !== null ? resolver.profile(resolved.entityId) : null;
         // 歧义时按当前场合的排序取第一个，但把全部候选列出来；不静默只留一个。
+        // none 的 candidates 是近似写法（没有 entityId），不算歧义，仍走原文匹配那条路。
         // 不歧义时走老的 entityView（文本包含 + 人物索引反查两条并集），
         // 老条目只靠 entities 标签也能查到，行为不回归。
         const ambiguous = resolved.path === 'ambiguous'
-          || (resolved.candidates.length > 1 && resolved.entityId === null);
+          || (resolved.path !== 'none' && resolved.candidates.length > 1 && resolved.entityId === null);
         const chosenIds = resolved.entityId !== null
           ? [resolved.entityId]
           : resolved.candidates.map((c) => c.entityId).filter((n): n is number => n !== null);
@@ -737,20 +747,21 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore): void {
           plays: profile ? profile.plays.map((p) => ({ camp: p.campId || '(未知团)', role: p.role })) : [],
           memCount: profile?.memCount ?? 0,
         };
-        if (resolved.path === 'ambiguous' || (resolved.candidates.length > 1 && resolved.entityId !== null)) {
+        if (resolved.path === 'ambiguous' || (resolved.candidates.length > 1 && resolved.entityId !== null)
+          || (resolved.path === 'none' && resolved.candidates.length > 0)) {
           identity.candidates = resolved.candidates.map((c, i) => ({
             display: c.display || String(c.entityId),
             scope: c.scope,
             memCount: counts.get(Number(c.entityId)) ?? 0,
-            chosen: i === 0,
+            chosen: i === 0 && resolved.path !== 'none',
           }));
         }
-        if (resolved.path === 'ambiguous') {
+        if (resolved.path === 'none') {
+          identity.note = `解析不到（${resolved.reason}），下面按原文匹配列记忆；近似候选仅供参考，不自动采纳`;
+        } else if (resolved.path === 'ambiguous') {
           identity.note = `当前场合：${scopeLabel(scope)} → 按 1（${resolved.candidates[0]?.display || '?'}）`;
         } else if (resolved.candidates.length > 1) {
           identity.note = `当前场合：${scopeLabel(scope)} → 按 1（${resolved.candidates[0]?.display || '?'}），其余候选在别的场合`;
-        } else if (resolved.path === 'none') {
-          identity.note = `解析不到（${resolved.reason}），下面按原文匹配列记忆`;
         }
         // 证据链在这里补：observationEvidence 读 memory_link 的 derived_from 边，
         // 库里没有边（老观察 / 缺表）就返回空数组，条目不因此消失。

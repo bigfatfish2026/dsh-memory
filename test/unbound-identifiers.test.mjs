@@ -119,8 +119,14 @@ test('pool: planPoolQueues 认得 CLUSTER_PROMPT_SHELL_TOKENS，规划不再抛 
   assert.equal(counts.files, 0, '空 sessions 目录：0 个文件');
   assert.equal(counts.sweep, 1, '作废清扫每天一条');
   assert.equal(counts.tidy, 1, '实体整理每天一条');
+  assert.equal(counts.pendingNames, 1, '待审名字重算每天一条');
+  assert.equal(counts.metrics, 1, '周指标每周一条');
   const kinds = db.prepare('SELECT kind FROM pending_ops ORDER BY kind').all().map((r) => String(r.kind));
-  assert.deepEqual(kinds, ['entity_tidy', 'revocation_sweep'], '两条 compact 活真进了 pending_ops');
+  assert.deepEqual(
+    kinds,
+    ['entity_tidy', 'person_metrics', 'resolve_pending_names', 'revocation_sweep'],
+    '四条 compact 活真进了 pending_ops',
+  );
 });
 
 test('pool-pass: pooledSleepPass 记 curate_run 账，owner 是本实例的 sleepOwner', async () => {

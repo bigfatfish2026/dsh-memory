@@ -20,6 +20,9 @@ import { normalizeEntity } from './shared/entity-normalize.js';
 /** 解析路径：命中硬键 / 命中软名 / 由饰演角色反查演员 / 歧义 / 没命中。 */
 export type ResolvePath = 'hit_identifier' | 'hit_name' | 'hit_role' | 'ambiguous' | 'none';
 
+/** 近似候选的命中依据（只做字面比对，不上向量，稿 §6 whois 口径）。 */
+export type NearBasis = 'prefix' | 'contains' | 'edit';
+
 /** 解析时可带的提示；没有就按 scope 判。 */
 export interface ResolveHints {
   /** 群内成员 openid（qq:group 的 key）。 */
@@ -78,6 +81,8 @@ export interface PersonIndex {
   playsByEntity: Map<number, PlayRow[]>;
   /** 角色名 → 饰演边（反向查演员用；角色名不进 person_names，见稿 §11）。 */
   playsByRole: Map<string, PlayRow[]>;
+  /** entity_surface 的写法池（未命中时给近似 top3 用；只留指向活实体的行）。 */
+  surfaces: Array<{ surface: string; norm: string; entityId: number; scope: string }>;
 }
 
 /** 一个候选（歧义时列给工具看）。 */
@@ -89,6 +94,8 @@ export interface ResolveCandidate {
   confidence: number;
   /** 这个候选在 memory_entity 里挂了多少条（-1 = 没查）。 */
   memCount: number;
+  /** 未命中时的近似候选：按哪种字面比对进来的（prefix / contains / edit）。 */
+  near?: NearBasis;
 }
 
 /** resolve 的产物。 */
@@ -209,6 +216,7 @@ export class PersonResolver {
       identifiersByKey: new Map(),
       playsByEntity: new Map(),
       playsByRole: new Map(),
+      surfaces: [],
     };
     // 只收活实体（合并墓碑跳过）；实体行不在也收（pending 名，entity_id 为空）
     const nameRows = db.prepare(
@@ -269,6 +277,26 @@ export class PersonResolver {
       };
       push(index.playsByEntity, play.entityId, play);
       if (play.roleNorm) push(index.playsByRole, play.roleNorm, play);
+    }
+    // 写法池：未命中时给近似 top3（沿 person_names.display 与 entity_surface.surface 两路）。
+    // 只留指向活实体的行；老库没有这张表就空着，不影响解析。
+    try {
+      const surfaceRows = db.prepare(
+        `SELECT s.surface, s.norm, s.entity_id, e.status AS entity_status
+           FROM entity_surface s LEFT JOIN entities e ON e.id = s.entity_id
+          WHERE s.entity_id <> 0`,
+      ).all() as Array<Record<string, unknown>>;
+      for (const r of surfaceRows) {
+        if (String(r.entity_status ?? 'active') !== 'active') continue;
+        index.surfaces.push({
+          surface: String(r.surface ?? ''),
+          norm: String(r.norm ?? ''),
+          entityId: Number(r.entity_id),
+          scope: 'global',
+        });
+      }
+    } catch {
+      /* 没有 entity_surface 就只靠 person_names */
     }
     this.#index = index;
     return index;
@@ -341,6 +369,40 @@ export class PersonResolver {
   }
 
   /**
+   * 未命中的近似 top3。候选池 = person_names.display + entity_surface.surface，
+   * 判据只有三种字面关系：同前缀 / 包含 / 编辑距离（阈值 = 较长串长度/3，至少 1）。
+   * 同一实体只留最高分那条；返回空数组就是确实没有相近写法。
+   */
+  #nearCandidates(index: PersonIndex, norm: string, scope: string, k = 3): ResolveCandidate[] {
+    const pool = new Map<number, ResolveCandidate & { score: number }>();
+    const consider = (entityId: number, display: string, at: string, kind: string, confidence: number): void => {
+      const hit = nearBasisOf(norm, display);
+      if (!hit) return;
+      const prev = pool.get(entityId);
+      if (prev && prev.score >= hit.score) return;
+      pool.set(entityId, {
+        ...this.#candidate(entityId, display, at, kind, confidence),
+        near: hit.basis,
+        score: hit.score,
+      });
+    };
+    for (const list of index.namesByNorm.values()) {
+      for (const row of list) {
+        if (row.entityId === null) continue;
+        consider(row.entityId, row.display, row.scope || scope, row.kind, row.confidence);
+      }
+    }
+    for (const s of index.surfaces) {
+      if (!s.surface) continue;
+      consider(s.entityId, s.surface, s.scope, 'surface', 0.5);
+    }
+    return [...pool.entries()]
+      .sort((a, b) => b[1].score - a[1].score || a[0] - b[0])
+      .slice(0, Math.max(0, k))
+      .map(([, c]) => ({ entityId: c.entityId, display: c.display, scope: c.scope, kind: c.kind, confidence: c.confidence, memCount: -1, near: c.near }));
+  }
+
+  /**
    * 解析一个写法。优先级照稿 §4.4：
    * 硬键 → scope 内唯一 → global 唯一 → 全局同一实体 → 同名多实体打分（差 0.2 才采信）。
    */
@@ -354,6 +416,34 @@ export class PersonResolver {
     if (!norm) return { ...base, reason: 'empty' };
     const index = this.loadIndex();
     if (!index) return { ...base, reason: 'no_person_tables' };
+    return this.#resolveWith(index, raw, norm, sc, hints);
+  }
+
+  /** 取一份索引快照给批量调用方（夜间重算待审名字）；null = 三表不在。 */
+  indexSnapshot(): PersonIndex | null {
+    return this.loadIndex();
+  }
+
+  /** 用给定快照解析一条：不查版本、不重载整表，批量重算用。 */
+  resolveWithIndex(index: PersonIndex, name: unknown, scope?: unknown, hints: ResolveHints = {}): ResolveResult {
+    const raw = String(name ?? '').trim();
+    const norm = normalizeEntity(raw).norm;
+    const sc = normalizeScope(scope);
+    const base: ResolveResult = {
+      name: raw, norm, scope: sc, entityId: null, path: 'none', confidence: 0, candidates: [], reason: '',
+    };
+    if (!norm) return { ...base, reason: 'empty' };
+    return this.#resolveWith(index, raw, norm, sc, hints);
+  }
+
+  /**
+   * 给定索引快照解析。夜间待审名字要逐条重算，不能每条都查版本重载整表，
+   * 所以主体逻辑放在这里，公开入口只负责取快照。
+   */
+  #resolveWith(index: PersonIndex, raw: string, norm: string, sc: string, hints: ResolveHints): ResolveResult {
+    const base: ResolveResult = {
+      name: raw, norm, scope: sc, entityId: null, path: 'none', confidence: 0, candidates: [], reason: '',
+    };
 
     const hard = this.#hardKeyHit(index, hints, sc);
     if (hard) {
@@ -407,13 +497,20 @@ export class PersonResolver {
       };
     }
 
-    const rows = index.namesByNorm.get(norm) || [];
+    // 待审行（entity_id IS NULL）不是「同名」，不能挡住解析：夜间重算时待审行还在表里，
+    // 若把它算进 rows，会永远落在 ambiguous 分支、每晚都解不出来。
+    const rows = (index.namesByNorm.get(norm) || []).filter((r) => r.entityId !== null);
     if (!rows.length) {
       // 角色名不当别名（稿 §11），但「输入角色名反出演员」要通（稿 §6 反向）。
       // 只在人名一个都没命中时才走这步，不抢人名的优先级。
       const byRole = this.#roleHit(index, norm, sc, hints);
       if (byRole) return byRole;
-      return { ...base, reason: `no name row for norm=${norm}` };
+      // 一个都没中：给近似 top3（稿 §6 whois 口径）。只做字面比对，不上向量。
+      return {
+        ...base,
+        candidates: this.#nearCandidates(index, norm, sc),
+        reason: `no name row for norm=${norm}`,
+      };
     }
     const ids = uniqueIds(rows);
     if (ids.length === 1) {
@@ -657,6 +754,48 @@ function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   const list = map.get(key);
   if (list) list.push(value);
   else map.set(key, [value]);
+}
+
+/** 编辑距离（按码点；人名都短，O(n*m) 够用）。 */
+function editDistance(a: string, b: string): number {
+  const x = [...a];
+  const y = [...b];
+  if (!x.length) return y.length;
+  if (!y.length) return x.length;
+  let prev = Array.from({ length: y.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= x.length; i += 1) {
+    const cur: number[] = [i];
+    for (let j = 1; j <= y.length; j += 1) {
+      const cost = x[i - 1] === y[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = cur;
+  }
+  return prev[y.length];
+}
+
+/**
+ * 近似判据：同前缀 > 包含 > 编辑距离。
+ * 短串至少 2 字、且长度不超过长串的 1/3 倍（避免「小」「sh」「qq」这类两字串到处蹭）；
+ * 编辑距离阈值按较短串长度/3 取整（2 字允许 1 处不同，长名更严）。
+ * 完全相等不算近似（那会走正常命中路径）。返回分数只用于排序，不对外承诺。
+ */
+export function nearBasisOf(a: string, b: string): { basis: NearBasis; score: number } | null {
+  const x = String(a ?? '').trim();
+  const y = String(b ?? '').trim();
+  if (!x || !y || x === y) return null;
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  if (short.length < 2 || short.length * 3 < long.length) return null;
+  if (long.startsWith(short)) {
+    return { basis: 'prefix', score: 0.6 + 0.2 * (short.length / long.length) };
+  }
+  if (long.includes(short)) {
+    return { basis: 'contains', score: 0.4 + 0.2 * (short.length / long.length) };
+  }
+  const limit = Math.max(1, Math.round([...short].length / 3));
+  const d = editDistance(x, y);
+  if (d <= limit) return { basis: 'edit', score: 0.3 * (1 - d / limit) + 0.1 };
+  return null;
 }
 
 /** 每库一个解析器：缓存跟连接同一生命周期（照 entityGraphOf 的 WeakMap 注册表）。 */

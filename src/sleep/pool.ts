@@ -4,6 +4,9 @@
 import path from 'node:path';
 import { scanSessions, planFiles, bootstrapLegacy, enqueue, markOp, LEASE_MS, claimChannelOps, reapChannelOps, channelStats } from '../ingest-index.js';
 import { runEntityTidyPass, writeEntityTidyReport } from '../entity-tidy.js';
+import { resolvePendingNames, scanPendingNameIssues } from '../person-maintain.js';
+import type { PendingResolveResult } from '../person-maintain.js';
+import { computePersonMetrics, formatPersonMetrics, writePersonMetrics, weekKeyOf } from '../person-metrics.js';
 import { createChannelPool, runListPool } from '../pool.js';
 import { kindsOfPool } from '../kind-handlers.js';
 import { merge as askMergeOps, validateOps, groupOpsOf } from '../agents/merge.js';
@@ -105,6 +108,10 @@ export interface CompactStats {
   archived: unknown[];
   replay: Record<string, unknown>;
   tidy?: TidyStats;
+  /** S5：待审名字重算的账。 */
+  pendingNames?: PendingResolveResult;
+  /** S5：本周指标落盘路径（空串 = 没写）。 */
+  metricsFile?: string;
 }
 
 /** planPoolQueues 的计数。 */
@@ -118,6 +125,9 @@ export interface PlanCounts {
   legacy: number;
   sweep: number;
   tidy?: number;
+  /** S5：本轮入队的待审名字重算 / 周指标（1 条各算 1）。 */
+  pendingNames?: number;
+  metrics?: number;
   funnel?: unknown;
 }
 
@@ -185,6 +195,8 @@ function startCompactPool({ dryRun, db, writeLock = null }: { dryRun: boolean; d
           log: (line: string) => log(cfg, line),
         });
         local = Math.max(1, tidy.stats.autoGroups + tidy.stats.reportPairs);
+        // 扫待审名字（只报不写）：identity 段末尾，清单进报告，不出队列、不自动合。
+        const personPending = scanPendingNameIssues(db, { log: (line: string) => log(cfg, line) });
         // 汇报要求（2026-11-15）：合并了哪些对、跳过哪些候选、撤回命令，都落一份 md。
         // dry-run 轮不写，免得把没发生的合并写进报告。
         let tidyReportFile = '';
@@ -194,6 +206,7 @@ function startCompactPool({ dryRun, db, writeLock = null }: { dryRun: boolean; d
               runId: tidyRunId,
               scan: tidy,
               applied: tidy.applied,
+              personPending,
               log: (line: string) => log(cfg, line),
             });
           } catch (error) {
@@ -214,6 +227,24 @@ function startCompactPool({ dryRun, db, writeLock = null }: { dryRun: boolean; d
           reportFile: tidyReportFile,
         };
         if (!dryRun) markOp(db, op.id, 'done', null, { log: (line: string) => log(cfg, line) });
+      } else if (op.kind === 'resolve_pending_names') {
+        // S5：待审名字每晚重算。命中就改指，仍解析不出的留在待审，下一晚再来。
+        const pending = resolvePendingNames(db, { dryRun, log: (line: string) => log(cfg, line) });
+        stats.pendingNames = pending;
+        local = Math.max(1, pending.scanned);
+        if (!dryRun) markOp(db, op.id, 'done', null, { log: (line: string) => log(cfg, line) });
+      } else if (op.kind === 'person_metrics') {
+        // S5 观测：一周一行，落 memory_person_metrics.log；纯读，写不出去也不挡账。
+        const metrics = computePersonMetrics(db);
+        if (dryRun) {
+          log(cfg, `[person-metrics] dryRun 不落文件：${formatPersonMetrics(metrics)}`);
+        } else {
+          const file = writePersonMetrics(metrics);
+          stats.metricsFile = file;
+          if (!file) log(cfg, `[person-metrics] 指标文件写入失败：${formatPersonMetrics(metrics)}`);
+          markOp(db, op.id, 'done', null, { log: (line: string) => log(cfg, line) });
+        }
+        local = 1;
       } else {
         const out = await replayPendingOps({ dryRun, onlyOps: [op] as unknown as DueOp[] });
         stats.replay[op.kind] = out[op.kind] || null;
@@ -336,11 +367,24 @@ function planPoolQueues(db: DatabaseSync, { dryRun, lastSleepAt }: { dryRun: boo
     dryRun, reviveDead: true, reviveKeys: ['day'], log: (line: string) => log(cfg, line),
   });
   out.sweep = 1;
+  // S5：待审名字每晚无条件重算（不挂「本轮合并数>0」这个条件——待审行天天有新的）。
+  // 顺序在 curate 池（merge/split 入队）之后、entity_tidy 之前：先把能解的解掉，
+  // 同一轮的 tidy 报告扫到的就是重算后的真实残留。
+  enqueue(db, 'resolve_pending_names', `resolve_pending_names:${today}`, { day: today }, {
+    dryRun, reviveDead: true, reviveKeys: ['day'], log: (line: string) => log(cfg, line),
+  });
+  out.pendingNames = 1;
   // 三期：实体整理也是「每轮现算的规则活」，跟作废清扫同一档，一天一条。
   enqueue(db, 'entity_tidy', `entity_tidy:${today}`, { day: today }, {
     dryRun, reviveDead: true, reviveKeys: ['day'], log: (line: string) => log(cfg, line),
   });
   out.tidy = 1;
+  // S5 观测：每周一行指标。ISO 周做 dedupe key，同一周重复规划只入队一次。
+  const week = weekKeyOf(new Date());
+  enqueue(db, 'person_metrics', `person_metrics:${week}`, { week }, {
+    dryRun, log: (line: string) => log(cfg, line),
+  });
+  out.metrics = 1;
   return out;
 }
 
