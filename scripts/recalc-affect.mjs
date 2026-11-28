@@ -34,11 +34,12 @@ const USAGE = `用法：node scripts/recalc-affect.mjs [选项]
   --batch N          每批条数（默认 50，上限 50）
   --model NAME       模型（默认 DSH_REHEARSE_MODEL 或 group/ds）
   --base-url URL     网关（默认 DSH_REHEARSE_BASE_URL 或 http://127.0.0.1:3425/v1）
+  --dump PATH        把逐条判定（含 none）写成 JSON，人工核对用
   --help, -h         打印这段
 `;
 
 function parseArgs(argv) {
-  const out = { dryRun: false, json: false, limit: null, entityId: null, db: null, batch: null, model: null, baseUrl: null };
+  const out = { dryRun: false, json: false, limit: null, entityId: null, db: null, batch: null, model: null, baseUrl: null, dump: null };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--dry-run') out.dryRun = true;
@@ -50,12 +51,14 @@ function parseArgs(argv) {
     else if (a === '--batch') out.batch = Number(argv[++i]);
     else if (a === '--model') out.model = argv[++i];
     else if (a === '--base-url') out.baseUrl = argv[++i];
+    else if (a === '--dump') out.dump = argv[++i];
     else if (a.startsWith('--limit=')) out.limit = Number(a.slice(8));
     else if (a.startsWith('--entity=')) out.entityId = Number(a.slice(9));
     else if (a.startsWith('--db=')) out.db = a.slice(5);
     else if (a.startsWith('--batch=')) out.batch = Number(a.slice(8));
     else if (a.startsWith('--model=')) out.model = a.slice(8);
     else if (a.startsWith('--base-url=')) out.baseUrl = a.slice(11);
+    else if (a.startsWith('--dump=')) out.dump = a.slice(7);
     else throw new Error(`不认识的参数：${a}`);
   }
   return out;
@@ -94,7 +97,8 @@ function printReport(r, backup) {
     console.log(
       `候选池：actor 扫描 ${p.actorsScanned}，有候选 ${p.personsWithCandidates} 人；` +
       `过筛 ${p.matchedPairs} 条（每人上限截断后 ${p.candidatePairs} 条，去重记忆 ${p.distinctMemories} 条）；` +
-      `本地挡掉（原文没提到本人）${p.actorNotInText} 条；送模型 ${p.sentPairs} 条 / ${p.batches} 批`,
+      `本地挡掉（原文没提到本人）${p.actorNotInText} 条；送模型 ${p.sentPairs} 条 / ${p.batches} 批；` +
+      `双判不一致 ${p.conflictPairs} 条，一致率 ${(p.agreementRate * 100).toFixed(2)}%`,
     );
   }
   const section = (title, list) => {
@@ -134,8 +138,13 @@ async function main() {
       llm,
       model,
       batchSize: args.batch || undefined,
+      dumpJudgments: Boolean(args.dump),
       log: (line) => console.log(line),
     });
+    if (args.dump) {
+      fs.writeFileSync(path.resolve(args.dump), `${JSON.stringify(result.judgments, null, 2)}\n`);
+      console.log(`逐条判定已写 ${path.resolve(args.dump)}（${result.judgments.length} 条）`);
+    }
     if (args.json) {
       console.log(JSON.stringify({ dbPath, backup, model, usage: llm.usage, ...result }, null, 2));
     } else {

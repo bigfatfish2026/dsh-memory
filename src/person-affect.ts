@@ -133,6 +133,8 @@ export interface RecalcAffectOptions {
   /** 每批条数，默认 AFFECT_BATCH_CAP（硬上限 50）。 */
   batchSize?: number;
   log?: ((line: string) => void) | null;
+  /** 收集逐条判定明细（--dump 用；含 none，便于人核）。 */
+  dumpJudgments?: boolean;
 }
 
 /** 一个人一行的产出摘要（top 榜与测试用）。 */
@@ -181,14 +183,26 @@ export interface RecalcAffectResult {
     batches: number;
     /** 过筛后被本地「原文没提到本人」挡掉的条数。 */
     actorNotInText: number;
+    /** 双判不一致的 (人, 记忆) 对数与一致率（一致 = 1 - conflicts/sent）。 */
+    conflictPairs: number;
+    agreementRate: number;
   };
   criticized: AffectPersonSummary[];
   praised: AffectPersonSummary[];
   helped: AffectPersonSummary[];
   summaries: AffectPersonSummary[];
+  /** 逐条判定（dumpJudgments=true 时填）：谁、哪条记忆、判什么、引句、原文前 120 字。 */
+  judgments: Array<{ entityId: number; display: string; memoryId: string; event: AffectEvent; quote: string; text: string }>;
 }
 
 const nowIso = (now: number) => new Date(now).toISOString();
+
+/** 本地日期 YYYY-MM-DD：valid_from 用本地日，别用 UTC（北京时间 0–8 点会差一天）。 */
+function localDay(now: number): string {
+  const d = new Date(now);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
 
 /** 把 at 解析成 ms；解析不了当「就是现在」（衰减权重 1），不丢证据。 */
 function timeOf(at: string, fallback: number): number {
@@ -491,12 +505,121 @@ export function scoreEvents(
   const intensity = round(clamp(Math.tanh(abs), 0, 1));
   const signs = new Set(evidence.map((e) => Math.sign(e.weight)));
   const n = evidence.length;
+  // 票面口径：≥3 且方向一致 high、2 条 medium、1 条或两次不一致 low/unknown。
+  // needs_review 只在这一人的样本本来就不足时降级（1 条被推翻 → unknown），
+  // 不能一票否决已经 ≥2 条的一致证据——否则 26 条同向也会被一条分歧打成 unknown。
   let confidence: AffectConfidence;
-  if (reviewCount > 0) confidence = 'unknown';
-  else if (n >= 3 && signs.size === 1) confidence = 'high';
+  if (n >= 3 && signs.size === 1) confidence = 'high';
   else if (n >= 2) confidence = 'medium';
-  else confidence = 'low';
+  else if (n === 1) confidence = reviewCount > 0 ? 'unknown' : 'low';
+  else confidence = 'unknown';
   return { valence, intensity, confidence };
+}
+
+/* ---------- whois 读侧（§7.5 / S9） ---------- */
+
+/** 态度三档的分界：|valence| 小于它算中性（两位小数展示，避免 0.01 也被说成正/负）。 */
+export const AFFECT_LABEL_EPSILON = 0.05;
+
+/** valence → 「偏负面 / 中性 / 正面」三档。 */
+export function attitudeLabelOf(valence: number): '偏负面' | '中性' | '正面' {
+  const v = Number(valence);
+  if (v >= AFFECT_LABEL_EPSILON) return '正面';
+  if (v <= -AFFECT_LABEL_EPSILON) return '偏负面';
+  return '中性';
+}
+
+/** whois「态度」段的读侧数值（不写库）。 */
+export interface WhoisAttitude {
+  /** 偏负面 / 中性 / 正面；没有 affect 行时是「还没有足够记录」。 */
+  label: string;
+  valence: number;
+  intensity: number;
+  confidence: AffectConfidence;
+  /** 计入的证据条数（按 at 重算时只数该时刻之前的）。 */
+  evidenceCount: number;
+  /** 最近一条证据的日期（YYYY-MM-DD）；没有为空串。 */
+  latestAt: string;
+  algoVersion: string;
+  /** 按 at 重算时的 ISO 时刻；读当前行为空串。 */
+  at: string;
+}
+
+/**
+ * 读一个人的态度（whois 用）。不写库。
+ *
+ * - 不传 at：直接读 person_affect 当前 algo_version 那一行（S8 落地口径：whois 只读表）；
+ * - 传 at：拿当前行的 evidence 里「该时刻之前」的事件，按同一套 scoreEvents 重算展示值。
+ *   公式只此一份，别在调用点复制衰减/置信度规则。
+ * - 没有 affect 行、或 at 之前一条事件都没有 → null（调用方写「还没有足够记录」）。
+ */
+export function whoisAttitudeOf(
+  db: DatabaseSync,
+  personId: number,
+  { fishId = null, at = null }: { fishId?: number | null; at?: string | null } = {},
+): WhoisAttitude | null {
+  const id = Number(personId);
+  if (!id) return null;
+  const fish = Number(fishId) || resolveFishEntity(db).entityId;
+  const row = readAffect(db, id, fish);
+  if (!row) return null;
+  const atRaw = String(at ?? '').trim();
+  const atMs = atRaw ? Date.parse(atRaw) : NaN;
+  if (!atRaw || !Number.isFinite(atMs)) {
+    let latestMs = -Infinity;
+    let latest = '';
+    for (const e of row.evidence) {
+      const t = Date.parse(String(e.at ?? ''));
+      if (Number.isFinite(t) && t > latestMs) {
+        latestMs = t;
+        latest = String(e.at);
+      }
+    }
+    return {
+      label: attitudeLabelOf(row.valence),
+      valence: row.valence,
+      intensity: row.intensity,
+      confidence: row.confidence,
+      evidenceCount: row.evidence.length,
+      latestAt: latest.slice(0, 10),
+      algoVersion: row.algoVersion,
+      at: '',
+    };
+  }
+  const before = row.evidence.filter((e) => {
+    const t = Date.parse(String(e.at ?? ''));
+    return Number.isFinite(t) && t <= atMs;
+  });
+  const score = scoreEvents(before, { now: atMs, reviewCount: row.confidence === 'unknown' ? 1 : 0 });
+  if (!score) return null;
+  let latestMs = -Infinity;
+  let latest = '';
+  for (const e of before) {
+    const t = Date.parse(String(e.at ?? ''));
+    if (t > latestMs) {
+      latestMs = t;
+      latest = String(e.at);
+    }
+  }
+  return {
+    label: attitudeLabelOf(score.valence),
+    valence: score.valence,
+    intensity: score.intensity,
+    confidence: score.confidence,
+    evidenceCount: before.length,
+    latestAt: latest.slice(0, 10),
+    algoVersion: row.algoVersion,
+    at: new Date(atMs).toISOString(),
+  };
+}
+
+/** 把 whois 态度段拼成一句（工具渲染与测试共用一处文案）。 */
+export function formatWhoisAttitude(a: WhoisAttitude): string {
+  const head = `${a.label}（valence ${Number(a.valence).toFixed(2)}，证据 ${a.evidenceCount} 条`
+    + `${a.latestAt ? `，最近 ${a.latestAt}` : ''}）`;
+  const hint = a.confidence === 'low' ? '样本不足，仅供参考' : a.confidence === 'unknown' ? '样本不足' : '';
+  const at = a.at ? `（按 ${a.at} 时点重算）` : '';
+  return [head, hint, at].filter(Boolean).join(' ');
 }
 
 /** 事件计数写成 whois 能直接用的一行。 */
@@ -614,7 +737,7 @@ function edgeEvidence(evidence: AffectEvidence[]): string[] {
 export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAffectResult> {
   const {
     db, now = Date.now(), limit, entityId, dryRun = false, llm = null,
-    provider, model, perPersonCap = AFFECT_PER_PERSON_CAP, log = null,
+    provider, model, perPersonCap = AFFECT_PER_PERSON_CAP, log = null, dumpJudgments = false,
   } = opts;
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
   const batchSize = Math.max(1, Math.min(AFFECT_BATCH_CAP, Number(opts.batchSize) || AFFECT_BATCH_CAP));
@@ -653,11 +776,14 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
       sentPairs: 0,
       batches: 0,
       actorNotInText: 0,
+      conflictPairs: 0,
+      agreementRate: 0,
     },
     criticized: [],
     praised: [],
     helped: [],
     summaries: [],
+    judgments: [],
   };
 
   // 每人在自己的上下文里判（prompt 带「这个人」），不跨人复用标签：
@@ -705,13 +831,27 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
         continue;
       }
       if (got.degraded) emit(`[affect] 批降级 person=${actor.entityId} n=${batch.length}：两次请求只有一份成功`);
+      out.pool.conflictPairs += got.conflicts.size;
       for (const [id, labels] of got.conflicts) {
         if (!disputed.has(id)) disputed.set(id, labels);
         out.review.push({ entityId: actor.entityId, display: actor.display, memoryId: id, labels });
+        if (dumpJudgments) {
+          const item = batch.find((b) => b.memoryId === id);
+          out.judgments.push({
+            entityId: actor.entityId, display: actor.display, memoryId: id, event: 'none',
+            quote: `[needs_review] ${labels.join(' vs ')}`, text: String(item?.text ?? '').slice(0, 120),
+          });
+        }
       }
       for (const item of batch) {
         const j = got.judged.get(item.memoryId);
         if (!j) continue;
+        if (dumpJudgments) {
+          out.judgments.push({
+            entityId: actor.entityId, display: actor.display, memoryId: item.memoryId, event: j.event,
+            quote: j.quote, text: item.text.slice(0, 120),
+          });
+        }
         if (j.event === 'none') { out.noneCount += 1; continue; }
         if (!SCORED_EVENTS.includes(j.event)) continue;
         tally.counts[j.event] += 1;
@@ -732,6 +872,9 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
   }
 
   out.pool.distinctMemories = seenMemories.size;
+  out.pool.agreementRate = out.pool.sentPairs
+    ? Number((1 - out.pool.conflictPairs / out.pool.sentPairs).toFixed(4))
+    : 0;
 
   // 算分 + 写库（单事务；dryRun 只算不写）
   const scored = tallies.map((t) => {
@@ -761,7 +904,7 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
         source: 'derived',
         confidence: AFFECT_CONFIDENCE_VALUE[s.score.confidence],
         evidence: edgeEvidence(s.tally.evidence),
-        validFrom: nowIso(now).slice(0, 10),
+        validFrom: localDay(now),
         now,
       });
       out.edgesInserted += r.inserted;
