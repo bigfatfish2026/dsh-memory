@@ -92,6 +92,7 @@ function printReport(r, backup) {
   console.log(`attitude 边：本轮插入 ${r.edgesInserted} / 撤销 ${r.edgesSuperseded}`);
   console.log(`valence 分布：正 ${r.valence.positive} / 中 ${r.valence.neutral} / 负 ${r.valence.negative}`);
   console.log(`低置信=${r.lowConfidence}  needs_review=${r.review.length}  模型失败批=${r.failedBatches}  none=${r.noneCount}`);
+  console.log(`事件去重=${r.dedupedEvents ?? 0}  代词无主体剔除=${r.pronounSkipped ?? 0}`);
   if (r.pool) {
     const p = r.pool;
     console.log(

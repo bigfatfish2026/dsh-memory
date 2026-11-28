@@ -9,7 +9,7 @@ import { assertMayWrite } from '../write-guard.js';
 import { needsSplitText, clampLogLine } from '../text-limit.js';
 import { enqueueSplitItem } from '../split-queue.js';
 import { observationEvidence } from './observation-records.js';
-import { liveRelationsOf, formatRelationForViewer, sliceRelationLines, WHOIS_RELATION_LIMIT } from '../person-relation.js';
+import { whoisRelationsOf, formatRelationForViewer, sliceRelationLines, WHOIS_RELATION_LIMIT } from '../person-relation.js';
 import {
   resolveFishEntity, isFishSelfEntity, whoisAttitudeOf, formatWhoisAttitude, type WhoisAttitude,
 } from '../person-affect.js';
@@ -767,7 +767,7 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore, cfg: Store
               // 其余折成「还有 N 条」；排序仍由 liveRelationsOf 的权重×置信×valid_from 决定。
               const { shown, remaining } = sliceRelationLines(id.relations.map((r) => r.text));
               head.push(
-                `  关系 ${id.relations.length} 条（active；按 kind 权重×置信度×valid_from 降序，`
+                `  关系 ${id.relations.length} 条（active/待核；按 kind 权重×置信度×valid_from 降序，`
                 + `最多显示 ${WHOIS_RELATION_LIMIT} 条）`,
               );
               for (const line of shown) head.push(`  ${line}`);
@@ -839,9 +839,9 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore, cfg: Store
             : [],
           plays: profile ? profile.plays.map((p) => ({ camp: p.campId || '(未知团)', role: p.role })) : [],
           relations: profile && resolved.entityId !== null
-            ? liveRelationsOf(store.db(), Number(resolved.entityId), { limit: 200 })
-              // attitude 单独成段（见下面的 attitude 字段），不再在关系清单里重复一次。
-              .filter((r) => r.kind !== 'attitude')
+            // whoisRelationsOf：活边去掉 attitude（态度单独成段，见下面的 attitude 字段），
+            // pending 行照读，文案由 formatRelationForViewer 补「待核」。
+            ? whoisRelationsOf(store.db(), Number(resolved.entityId), { limit: 200 })
               .map((r) => ({
                 text: formatRelationForViewer(r, Number(resolved.entityId)), source: r.source, kind: r.kind,
               }))

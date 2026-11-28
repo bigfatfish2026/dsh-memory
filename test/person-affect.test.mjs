@@ -91,9 +91,9 @@ function addMemory(db, id, text, { at = NOW, persons = [], fish = true, fishMoun
 
 /**
  * 假 llm：按 memory id 回标签。labelOf(id, call) 可依调用次数给不同答案（测两次不一致）。
- * quote 用「原句: <id>」，便于断言 evidence 带原句。
+ * quote 默认用「原句: <id>」，便于断言 evidence 带原句；quoteOf(id) 可给同 quote（测去重）或只有代词的引句。
  */
-function fakeLlm(labelOf) {
+function fakeLlm(labelOf, quoteOf = null) {
   const usage = { calls: 0, promptTokens: 0, completionTokens: 0 };
   return {
     usage,
@@ -104,7 +104,7 @@ function fakeLlm(labelOf) {
       const results = payload.items.map((it) => ({
         id: it.id,
         event: labelOf(it.id, call),
-        quote: `原句: ${it.id}`,
+        quote: quoteOf ? quoteOf(it.id) : `原句: ${it.id}`,
       }));
       const body = JSON.stringify({ results });
       return {
@@ -304,4 +304,44 @@ test('scoreEvents：空证据返回 null，方向全一致时 valence 取 ±1', 
   const ev = (event, at) => ({ memory_id: 'm', event, quote: '', at, weight: AFFECT_EVENT_WEIGHTS[event] });
   assert.equal(scoreEvents([ev('praise', iso(NOW)), ev('help', iso(NOW))], { now: NOW }).valence, 1);
   assert.equal(scoreEvents([ev('criticize', iso(NOW)), ev('tease', iso(NOW))], { now: NOW }).valence, -1);
+});
+
+test('同一句被两条记忆各记一次：按 (actor, 归一 quote) 去重，只留最早那条、只计一次权', async () => {
+  const db = makeDb();
+  const EARLY = NOW - 2000;
+  const LATE = NOW;
+  // 候选按 at 倒序进来：先 LATE 后 EARLY，去重时换成更早那条
+  addMemory(db, 'm_late', '同轮 11:38 Anri 说「免费了以后笨笨的」，鱼鱼先嘴硬', { at: LATE, persons: [102] });
+  addMemory(db, 'm_early', '2026-11-25 11:38 Anri 说「免费了以后笨笨的」，鱼鱼先顶嘴', { at: EARLY, persons: [102] });
+  const out = await run(db, fakeLlm(
+    labels({ m_late: 'criticize', m_early: 'criticize' }),
+    () => '免费了以后笨笨的',
+  ));
+  assert.equal(out.dedupedEvents, 1, '重复句只报一次');
+  const row = readAffect(db, 102, 99);
+  assert.equal(row.evidence.length, 1, 'evidence 不重复');
+  assert.equal(row.evidence[0].memory_id, 'm_early', '留最早那条');
+  assert.equal(row.evidence[0].at, iso(EARLY));
+  // 只计一次权：单条 -1 的 tanh 是 0.76 左右，两条重复会到 0.96
+  assert.ok(row.intensity < 0.8, `intensity=${row.intensity} 应是单条权重的量级`);
+  db.close();
+});
+
+test('引句只有代词、既没指名 actor 也没提鱼鱼：主体消解不了，剔除并报数', async () => {
+  const db = makeDb();
+  addMemory(db, 'm_pron', '2026-11-23 鱼鱼对《长颈鹿窃案》阿丽莎策略的诊断，Anri 用「你俩在非洲区浪费了多久」点破', { persons: [102] });
+  const out = await run(db, fakeLlm(labels({ m_pron: 'criticize' }), () => '你俩在非洲区浪费了多久'));
+  assert.equal(out.pronounSkipped, 1);
+  assert.equal(out.persons, 0, '剔完没有有效证据就不落行');
+  assert.equal(readAffect(db, 102, 99), null);
+  db.close();
+});
+
+test('引句指名了 actor、但用复数代词指第三方：对象不是鱼鱼，剔除（A20）', async () => {
+  const db = makeDb();
+  addMemory(db, 'm_pron2', '2026-11-23 Anri 用「你俩在非洲区浪费了多久」点破阿丽莎与吉诺', { persons: [102] });
+  const out = await run(db, fakeLlm(labels({ m_pron2: 'criticize' }), () => 'Anri 用「你俩在非洲区浪费了多久」点破'));
+  assert.equal(out.pronounSkipped, 1, '复数指代的对象是阿丽莎/吉诺，不是鱼鱼');
+  assert.equal(readAffect(db, 102, 99), null);
+  db.close();
 });
