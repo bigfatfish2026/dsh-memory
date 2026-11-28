@@ -156,6 +156,8 @@ export interface TidyStmts {
   surfacesOf: StatementSync;
   deleteMount: StatementSync;
   mountOf: StatementSync;
+  /** 读一行挂载的完整字段（撤回比后像用）。 */
+  mountRow: StatementSync;
   entityOf: StatementSync;
   setStatus: StatementSync;
   recalc: StatementSync;
@@ -249,15 +251,20 @@ export interface TidyUndoStmts {
   restoreSurface: StatementSync | null;
   insertMount: StatementSync | null;
   dropMount: StatementSync | null;
+  mountRow: StatementSync | null;
+  /** 更早的未撤合并里有没有把同一个 (dst, memory_id, role) 搬进过 dst（老 evidence 推断用）。 */
+  earlierMount: StatementSync | null;
   restorePerson?: PersonRestoreStmts | null;
 }
 
-/** undo 还原人物三表要用的语句。 */
+/** undo 还原人物三表要用的语句：按 id 读现行值，只改合并动过的列。 */
 export interface PersonRestoreStmts {
-  deleteById: Record<'person_names' | 'person_plays' | 'person_identifiers', StatementSync>;
-  insertName: StatementSync;
-  insertPlay: StatementSync;
-  insertIdentifier: StatementSync;
+  byId: Record<'names' | 'plays' | 'identifiers', StatementSync>;
+  /** 把一行的 entity_id 从 dst 改回 src（CAS：当前必须仍是 dst）。 */
+  setEntity: Record<'names' | 'plays' | 'identifiers', StatementSync>;
+  /** 撞唯一键被并掉的行：把并集/取高后的 source、confidence 改回快照值（CAS 由调用方先比）。 */
+  setMerged: Record<'plays' | 'identifiers', StatementSync>;
+  insert: Record<'names' | 'plays' | 'identifiers', StatementSync>;
 }
 
 /** 自动合的三种依据；其余 bucket 一律只报。 */
@@ -376,6 +383,114 @@ function surfaceMapOf(db: DatabaseSync): Map<number, SurfaceRow[]> {
   return out;
 }
 
+/** 一个实体在人物三表里的「域证据」：名字 scope、饰演团、硬键。合并人物时只认这些。 */
+export interface PersonDomain {
+  /** person_names 里的非 global scope（c:/g: 等）；global 不算同域证据。 */
+  scopes: Set<string>;
+  /** person_plays.camp_id。 */
+  camps: Set<string>;
+  /** person_identifiers 的 namespace|scope|key（同一硬键 = 同一人）。 */
+  keys: Set<string>;
+}
+
+function emptyDomain(): PersonDomain {
+  return { scopes: new Set(), camps: new Set(), keys: new Set() };
+}
+
+function domainOf(domains: Map<number, PersonDomain>, id: number): PersonDomain {
+  let d = domains.get(id);
+  if (!d) { d = emptyDomain(); domains.set(id, d); }
+  return d;
+}
+
+/**
+ * 读全库人物域证据。表不齐返回 null（老库照旧按名字合，不套人物 scope 规矩）。
+ * 只读三张人物表，不碰 surface/mount；scan 一次读全，别每对实体查一遍。
+ */
+function personDomainsOf(db: DatabaseSync): Map<number, PersonDomain> | null {
+  if (!hasPersonTables(db)) return null;
+  const out = new Map<number, PersonDomain>();
+  const rows = (sql: string): Array<Record<string, unknown>> => {
+    try { return db.prepare(sql).all() as Array<Record<string, unknown>>; } catch { return []; }
+  };
+  for (const r of rows('SELECT entity_id, scope FROM person_names WHERE entity_id IS NOT NULL')) {
+    const d = domainOf(out, Number(r.entity_id));
+    const scope = String(r.scope ?? '');
+    if (scope && scope !== 'global') d.scopes.add(scope);
+  }
+  for (const r of rows('SELECT entity_id, camp_id FROM person_plays')) {
+    const d = domainOf(out, Number(r.entity_id));
+    const camp = String(r.camp_id ?? '');
+    if (camp) d.camps.add(camp);
+  }
+  for (const r of rows('SELECT entity_id, namespace, scope, key FROM person_identifiers')) {
+    const d = domainOf(out, Number(r.entity_id));
+    d.keys.add(`${String(r.namespace)}|${String(r.scope)}|${String(r.key)}`);
+  }
+  return out;
+}
+
+/** 单实体版（apply 事务内复核用；按 entity_id 走索引，不整表读）。 */
+function personDomainOfEntity(db: DatabaseSync, id: number): PersonDomain | null {
+  if (!hasPersonTables(db)) return null;
+  const d = emptyDomain();
+  try {
+    for (const r of db.prepare('SELECT scope FROM person_names WHERE entity_id=?').all(id)) {
+      const scope = String((r as { scope?: unknown }).scope ?? '');
+      if (scope && scope !== 'global') d.scopes.add(scope);
+    }
+    for (const r of db.prepare('SELECT camp_id FROM person_plays WHERE entity_id=?').all(id)) {
+      const camp = String((r as { camp_id?: unknown }).camp_id ?? '');
+      if (camp) d.camps.add(camp);
+    }
+    for (const r of db.prepare('SELECT namespace, scope, key FROM person_identifiers WHERE entity_id=?').all(id)) {
+      const row = r as { namespace?: unknown; scope?: unknown; key?: unknown };
+      d.keys.add(`${String(row.namespace)}|${String(row.scope)}|${String(row.key)}`);
+    }
+  } catch {
+    return null;
+  }
+  return d;
+}
+
+/** 两个人物域证据的共同点：同一硬键 > 同 scope > 同团。返回空串 = 没有证据。 */
+function personDomainHit(a: PersonDomain, b: PersonDomain): string {
+  for (const key of a.keys) if (b.keys.has(key)) return 'shared_identifier';
+  for (const scope of a.scopes) if (b.scopes.has(scope)) return `shared_scope:${scope}`;
+  for (const camp of a.camps) if (b.camps.has(camp)) return `shared_camp:${camp}`;
+  return '';
+}
+
+/**
+ * 两个实体能不能自动合的人物证据判断（审计 P0-5）：
+ *   - 非人物实体、或老库没有人物表：不套这条（旧行为）；
+ *   - 双方都是 person：必须共享硬键，或共享非 global 的 scope / 团；否则只报不合。
+ * 事务内复核走同一个函数（evidence 现取）。
+ */
+function personPairProof(x: TidyEntity, y: TidyEntity, domains: Map<number, PersonDomain> | null): { ok: boolean; detail: string } {
+  if (!domains) return { ok: true, detail: '' };
+  if (x.etype !== 'person' || y.etype !== 'person') return { ok: true, detail: '' };
+  const a = domains.get(x.id);
+  const b = domains.get(y.id);
+  if (!a || !b) return { ok: false, detail: '人物三表里没有这两个实体的行，无法证明同一人' };
+  const hit = personDomainHit(a, b);
+  if (hit) return { ok: true, detail: hit };
+  const name = (d: PersonDomain): string => [...d.scopes].sort().join(',') || 'global';
+  return { ok: false, detail: `scope 无交集（${name(a)} vs ${name(b)}）` };
+}
+
+/** apply 事务内复核用：现查两个实体的域证据，再走同一判定。 */
+function personPairProofNow(db: DatabaseSync, x: TidyEntity, y: TidyEntity): { ok: boolean; detail: string } {
+  if (x.etype !== 'person' || y.etype !== 'person') return { ok: true, detail: '' };
+  if (!hasPersonTables(db)) return { ok: true, detail: '' };
+  const a = personDomainOfEntity(db, x.id);
+  const b = personDomainOfEntity(db, y.id);
+  if (!a || !b) return { ok: false, detail: '人物三表里没有这两个实体的行，无法证明同一人' };
+  const hit = personDomainHit(a, b);
+  if (hit) return { ok: true, detail: hit };
+  return { ok: false, detail: '事务内复核：人物 scope 无交集' };
+}
+
 /** 某实体挂了多少条 memory_entity（真数，不信 mem_count 列）。 */
 function mountCount(db: DatabaseSync, entityId: number, cache?: Map<number, number> | null): number {
   if (cache && cache.has(entityId)) return cache.get(entityId)!;
@@ -409,14 +524,30 @@ function entityFoldIndex(entities: TidyEntity[]): { displayFold: Map<number, str
   return { displayFold, byFold };
 }
 
-/** ① 折叠同名：两边都过 cleanName 才连边（AUTO 组要求每条边都过这条更严规则）。 */
-function foldGroupEdges(byFold: Map<string, TidyEntity[]>): TidyEdge[] {
+/**
+ * ① 折叠同名：两边都过 cleanName 才连边（AUTO 组要求每条边都过这条更严规则）。
+ * 人物对还要过 scope 证据（审计 P0-5）：同名不等于同一人，跨 scope 的同名只进只报。
+ */
+function foldGroupEdges(byFold: Map<string, TidyEntity[]>, { domains, mountOf }: {
+  domains: Map<number, PersonDomain> | null;
+  mountOf: (id: number) => number;
+}): { edges: TidyEdge[]; extras: TidyReportEntry[] } {
   const edges: TidyEdge[] = [];
+  const extras: TidyReportEntry[] = [];
   for (const list of byFold.values()) {
     if (list.length < 2) continue;
-    for (let i = 1; i < list.length; i += 1) edges.push({ a: list[0].id, b: list[i].id, basis: 'fold_same' });
+    for (let i = 1; i < list.length; i += 1) {
+      const proof = personPairProof(list[0], list[i], domains);
+      if (!proof.ok) {
+        extras.push(reportEntryOf(list[0], list[i], {
+          basis: 'person_scope', score: 0.75, detail: `折叠同名，但${proof.detail}，只报不合`,
+        }, mountOf));
+        continue;
+      }
+      edges.push({ a: list[0].id, b: list[i].id, basis: 'fold_same' });
+    }
   }
-  return edges;
+  return { edges, extras };
 }
 
 /** 排序后的实体对键：交叉边去重、组成员校验都用它。 */
@@ -441,12 +572,13 @@ function reportEntryOf(a: TidyEntity, b: TidyEntity, { basis, score, detail }: R
  * ③ 写法层交叉：双向成立（A 的写法行是 B 的名字，B 的写法行也是 A 的名字）才算自动合边。
  * 单向的只进候选清单——顺着单链 X→Y→Z 传下去会把一整片不相干的实体串成一组合掉。
  */
-function crossEdgesOf({ byId, surfaces, displayFold, byFoldEntity, mountOf }: {
+function crossEdgesOf({ byId, surfaces, displayFold, byFoldEntity, mountOf, domains }: {
   byId: Map<number, TidyEntity>;
   surfaces: Map<number, SurfaceRow[]>;
   displayFold: Map<number, string>;
   byFoldEntity: Map<string, TidyEntity[]>;
   mountOf: (id: number) => number;
+  domains: Map<number, PersonDomain> | null;
 }): { edges: TidyEdge[]; pairs: Set<string>; oneWay: TidyReportEntry[] } {
   // 路径/折叠类写法（flag='path'/'basename_collapsed'）与以 / . _ ~ 开头的基名不进交叉证据：
   // 它们的折叠名会撞上完全不相干的实体（.github → GitHub、_archive → archive、archive/ → archive）。
@@ -501,6 +633,14 @@ function crossEdgesOf({ byId, surfaces, displayFold, byFoldEntity, mountOf }: {
           }
           continue;
         }
+        const owner = byId.get(entityId)!;
+        const proof = personPairProof(other, owner, domains);
+        if (!proof.ok) {
+          oneWay.push(reportEntryOf(other, owner, {
+            basis: 'person_scope', score: 0.75, detail: `写法双向交叉，但${proof.detail}，只报不合`,
+          }, mountOf));
+          continue;
+        }
         pairs.add(key);
         edges.push({ a: other.id, b: entityId, basis: 'surface_cross' });
       }
@@ -514,13 +654,14 @@ function crossEdgesOf({ byId, surfaces, displayFold, byFoldEntity, mountOf }: {
  * 组内每条边都要过更严规则：每个成员要么和 dst 折叠同名，要么和 dst 双向交叉成立；
  * 靠链式传递混进来的成员踢出去，只报不合。
  */
-function buildAutoGroups({ comps, edges, surfaces, displayFold, crossPairs, mountOf }: {
+function buildAutoGroups({ comps, edges, surfaces, displayFold, crossPairs, mountOf, domains }: {
   comps: Iterable<TidyEntity[]>;
   edges: TidyEdge[];
   surfaces: Map<number, SurfaceRow[]>;
   displayFold: Map<number, string>;
   crossPairs: Set<string>;
   mountOf: (id: number) => number;
+  domains: Map<number, PersonDomain> | null;
 }): { auto: TidyAutoGroup[]; autoOf: Map<number, number>; extras: TidyReportEntry[] } {
   const auto: TidyAutoGroup[] = [];
   const autoOf = new Map<number, number>(); // entity id → 组下标（报告里跳过同组的对）
@@ -530,9 +671,12 @@ function buildAutoGroups({ comps, edges, surfaces, displayFold, crossPairs, moun
     const dst = pickDest(list.map((e) => ({ ...e, memCount: mountOf(e.id) })));
     if (!dst) continue;
     const dstFold = displayFold.get(dst.id) || '';
+    // 组内成员要么和 dst 折叠同名、要么和 dst 双向交叉；人物对还要再过一次 scope 证据，
+    // 防「A 与 B 同 scope、B 与 C 同 scope，但 A/C 没交集」的链条把跨 scope 的人串进来。
+    const personOk = (e: TidyEntity): boolean => personPairProof(e, dst, domains).ok;
     const kept = list.filter((e) => e.id === dst.id
-      || (dstFold && displayFold.get(e.id) === dstFold)
-      || crossPairs.has(pairKeyOf(e.id, dst.id)));
+      || ((dstFold && displayFold.get(e.id) === dstFold) || crossPairs.has(pairKeyOf(e.id, dst.id)))
+        && personOk(e));
     for (const e of list) {
       if (kept.includes(e)) continue;
       extras.push(reportEntryOf(e, dst, {
@@ -679,10 +823,14 @@ export function scanEntityTidy(db: DatabaseSync, { log = null }: { log?: ((line:
   const union = makeUnion();
   for (const e of entities) union.add(e.id);
   const edges: TidyEdge[] = []; // {a, b, basis}
+  // 人物实体的 scope/硬键证据：null = 老库没有人物三表，不套这条规矩
+  const domains = personDomainsOf(db);
 
   // ① 折叠同名
   const { displayFold, byFold } = entityFoldIndex(entities);
-  for (const edge of foldGroupEdges(byFold)) {
+  const folded = foldGroupEdges(byFold, { domains, mountOf });
+  const personExtras: TidyReportEntry[] = [...folded.extras];
+  for (const edge of folded.edges) {
     edges.push(edge);
     union.union(edge.a, edge.b);
   }
@@ -693,7 +841,7 @@ export function scanEntityTidy(db: DatabaseSync, { log = null }: { log?: ((line:
   // 照 norm 合会把不同版本并成一个。版本类只进「只报」。
 
   // ③ 写法层交叉（双向成立才算边）
-  const cross = crossEdgesOf({ byId, surfaces, displayFold, byFoldEntity: byFold, mountOf });
+  const cross = crossEdgesOf({ byId, surfaces, displayFold, byFoldEntity: byFold, mountOf, domains });
   for (const edge of cross.edges) {
     if (union.find(edge.a) === union.find(edge.b)) continue;
     edges.push(edge);
@@ -708,12 +856,12 @@ export function scanEntityTidy(db: DatabaseSync, { log = null }: { log?: ((line:
     comps.get(root)!.push(e);
   }
   const { auto, autoOf, extras } = buildAutoGroups({
-    comps: comps.values(), edges, surfaces, displayFold, crossPairs: cross.pairs, mountOf,
+    comps: comps.values(), edges, surfaces, displayFold, crossPairs: cross.pairs, mountOf, domains,
   });
 
   // 只报候选 + 单向交叉 / 组内被踢掉的成员，一并进候选清单（不自动合）
   const { report, reported } = reportCandidatesOf({ entities, autoOf, mountOf });
-  for (const extra of [...cross.oneWay, ...extras]) {
+  for (const extra of [...personExtras, ...cross.oneWay, ...extras]) {
     const key = extra.key.replace(/^report:/, '');
     if (reported.has(key)) continue;
     reported.add(key);
@@ -826,10 +974,12 @@ function prepareApplyStatements(db: DatabaseSync): { stmts: TidyStmts | null; er
   try {
     // 空串按 active 读出（口径同 entity-worker 的 COALESCE）：这一列是「搬走再插回」的搬运源，
     // 原样搬会把老库的空串搬成新行；存量已于 2026-11-20 清洗，老 evidence 另在 undo 写回处兜底。
+    // origin 只在新库有：撤回要按原值写回，不能一律改成 manual（审计 P0-1）。
     stmts.selectMounts = db.prepare(`SELECT memory_id, role, ts,
         COALESCE(NULLIF(status, ''), 'active') AS status,
-        attrs, version, prev_memory_id
+        attrs, version, prev_memory_id${hasOrigin ? ", COALESCE(origin, '') AS origin" : ''}
       FROM memory_entity WHERE entity_id=?`);
+    stmts.mountRow = db.prepare('SELECT * FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
   } catch (error) {
     return { stmts: null, error: `memory_entity 读不了（${String((error as { message?: unknown } | null | undefined)?.message || error)}）` };
   }
@@ -893,12 +1043,16 @@ function mergeStepOf(stmts: TidyStmts, { src, dst, created }: { src: number; dst
   let moved = 0;
   for (const surface of surfaces) moved += Number(stmts.moveSurfaces.run(dst, surface, src).changes) || 0;
   if (moved !== surfaces.length) throw new Error(`surface 实搬 ${moved} 行 ≠ 快照 ${surfaces.length} 行`);
-  // 2) 迁挂载；撞上 dst 已挂同一条记忆时 INSERT OR IGNORE 跳过，随后按快照键删 src 那行
+  // 2) 迁挂载；撞上 dst 已挂同一条记忆时 INSERT OR IGNORE 跳过，随后按快照键删 src 那行。
+  // 每条快照额外记 dst_had / inserted：撤回只撤「本步插入的那几行」，dst 原有挂载不许动（审计 P0-1）。
   let inserted = 0;
   for (const m of mounts) {
+    const existed = stmts.mountRow.get(dst, m.memory_id, m.role);
     const r = stmts.hasOrigin
       ? stmts.insertMount.run(m.memory_id, dst, m.role, m.ts, m.status, m.attrs, m.version, m.prev_memory_id, 'manual')
       : stmts.insertMount.run(m.memory_id, dst, m.role, m.ts, m.status, m.attrs, m.version, m.prev_memory_id);
+    m.dst_had = existed ? 1 : 0;
+    m.inserted = Number(r.changes) || 0;
     inserted += Number(r.changes) || 0;
   }
   let removed = 0;
@@ -939,9 +1093,26 @@ function applyOneStep({ db, stmts, group, src, dst, dstExists, srcEntity, create
       const dstNow = stmts.entityOf.get(dst);
       const srcNow = stmts.entityOf.get(src);
       if (!dstNow || !srcNow || String(dstNow.status) !== 'active' || String(srcNow.status) !== 'active') {
-        const stale = new Error('stale_plan') as Error & { tidyAbort?: TidyStepResult };
+        const stale = new Error('stale_plan') as Error & { tidyAbort?: TidyStepResult; tidyLog?: string };
         stale.tidyAbort = { status: 'stale' };
+        stale.tidyLog = `[entity-tidy] stale_plan src=${src} dst=${dst} reason=status_changed_in_txn`;
         throw stale;
+      }
+      // 人物 scope 证据在事务里再核一遍：扫完到落地之间可能又来了跨 scope 的名字行（审计 P0-5）。
+      // 只核「纯名字规则」的自动组；带判定依据（manual/模型 note）的显式计划按原依据执行
+      // （S3 回填的 33 对就是模型判定过的，不受自动规则加严影响）。
+      const explicit = Boolean(String(group.note || '').trim())
+        || (group.basis || []).some((b) => !AUTO_BUCKETS.includes(b));
+      const srcTidy = (group.entities || []).find((e) => e.id === src);
+      const dstTidy = (group.entities || []).find((e) => e.id === dst);
+      if (!explicit && srcTidy && dstTidy) {
+        const proof = personPairProofNow(db, srcTidy, dstTidy);
+        if (!proof.ok) {
+          const stale = new Error('stale_plan') as Error & { tidyAbort?: TidyStepResult; tidyLog?: string };
+          stale.tidyAbort = { status: 'stale' };
+          stale.tidyLog = `[entity-tidy] stale_plan src=${src} dst=${dst} reason=person_scope（${proof.detail}）`;
+          throw stale;
+        }
       }
       const merged = mergeStepOf(stmts, { src, dst, created });
       // 撤销凭据：surface 原文 + 搬过来的挂载行，undo 照着搬回去
@@ -951,6 +1122,9 @@ function applyOneStep({ db, stmts, group, src, dst, dstExists, srcEntity, create
         dst,
         reason,
         JSON.stringify({
+          // version 2：mounts 多了 dst_had / inserted / origin，撤回按差量走（审计 P0-1/P0-2）。
+          // 老行没有 version，撤回时按快照与后像逐列比对，信息不足就拒撤。
+          version: 2,
           surfaces: merged.surfaces,
           mounts: merged.mounts,
           names: [srcEntity.display, dstExists.display],
@@ -980,7 +1154,8 @@ function applyOneStep({ db, stmts, group, src, dst, dstExists, srcEntity, create
     return out;
   } catch (error) {
     if ((error as { tidyAbort?: TidyStepResult } | null | undefined)?.tidyAbort) {
-      emit(`[entity-tidy] stale_plan src=${src} dst=${dst} reason=status_changed_in_txn`);
+      emit((error as { tidyLog?: string }).tidyLog
+        || `[entity-tidy] stale_plan src=${src} dst=${dst} reason=status_changed_in_txn`);
       return (error as { tidyAbort: TidyStepResult }).tidyAbort;
     }
     emit(`[entity-tidy] merge 失败 src=${src} dst=${dst}：${String((error as { message?: unknown } | null | undefined)?.message || error)}`);
@@ -1095,16 +1270,27 @@ function recalcChain(db: DatabaseSync, ids: unknown[]): number[] {
  * @returns {{ok:boolean, reason?:string, mergeId?:number, src?:number, dst?:number,
  *   restored?:number, skipped?:number, surfaces?:number, mounts?:number, blockingMergeId?:number}}
  */
+/** 挂载行的 status 归一（老快照可能是空串）。 */
+function mountStatusOf(v: unknown): string {
+  return String(v ?? '') || 'active';
+}
+
+/** 一行挂载的列是否仍等于合并前快照（origin 单独判：它不参与「内容相同」的判断）。 */
+function mountSnapshotEqual(row: Record<string, unknown>, snap: Record<string, SQLInputValue | unknown>): boolean {
+  return mountStatusOf(row.status) === String(snap.status || 'active')
+    && String(row.ts ?? '') === String(snap.ts ?? '')
+    && String(row.attrs ?? '') === String(snap.attrs ?? '')
+    && Number(row.version ?? 0) === Number(snap.version ?? 0)
+    && String(row.prev_memory_id ?? '') === String(snap.prev_memory_id ?? '');
+}
+
 /**
- * 把一条 evidence 里的 surface / 挂载行搬回 src（必须在事务里调）。
- * 只搬「现在确实挂在 dst 上」的行，搬不动的算 skipped——回执照实报，不拿 evidence 条数充数。
- * @returns {{surfaceRestored:number, surfaceSkipped:number, mountRestored:number, mountSkipped:number}}
+ * 把 evidence 里的 surface 行搬回 src（必须在事务里调）。
+ * 只搬「现在确实挂在 dst 上」的行，搬不动的算 skipped——回执照实报。
  */
-function restoreEvidenceOf(stmts: TidyUndoStmts, { src, dst, surfaces, mounts }: { src: number; dst: number; surfaces: string[]; mounts: Array<Record<string, SQLInputValue>> }): {
+function restoreSurfacesOf(stmts: TidyUndoStmts, { src, dst, surfaces }: { src: number; dst: number; surfaces: string[] }): {
   surfaceRestored: number;
   surfaceSkipped: number;
-  mountRestored: number;
-  mountSkipped: number;
 } {
   let surfaceRestored = 0;
   let surfaceSkipped = 0;
@@ -1112,55 +1298,202 @@ function restoreEvidenceOf(stmts: TidyUndoStmts, { src, dst, surfaces, mounts }:
     const n = Number(stmts.restoreSurface!.run(src, surface, dst).changes) || 0;
     if (n) surfaceRestored += n; else surfaceSkipped += 1;
   }
-  let mountRestored = 0;
-  let mountSkipped = 0;
-  for (const m of mounts) {
-    // evidence 里的 status 是老快照，可能是空串：写回时按 active 落，别把空串搬回来
-    const mountStatus = String(m.status || 'active');
-    const ins = stmts.hasOrigin
-      ? stmts.insertMount!.run(m.memory_id, src, m.role, m.ts, mountStatus, m.attrs, m.version, m.prev_memory_id, 'manual')
-      : stmts.insertMount!.run(m.memory_id, src, m.role, m.ts, mountStatus, m.attrs, m.version, m.prev_memory_id);
-    // dst 那边只有「src 已经立住」时才删，否则先把 dst 的行删了就把挂载弄丢了
-    const dropped = Number(stmts.dropMount!.run(dst, m.memory_id, m.role).changes) || 0;
-    if (Number(ins.changes) || dropped) mountRestored += 1; else mountSkipped += 1;
-  }
-  return { surfaceRestored, surfaceSkipped, mountRestored, mountSkipped };
+  return { surfaceRestored, surfaceSkipped };
 }
 
 /**
- * 撤销人物三表：按 evidence.person 里的 id 删掉现行行，再把合并前快照原样插回。
- * 只动快照里出现过的 id，运行期新加的行不碰。
+ * 把一条 evidence 里的挂载行按差量搬回 src（必须在事务里调）。
+ *
+ * 合并只做了两件事：把 src 的行搬到 dst（dst 没同键时真的插一行），删掉 src 那行。
+ * 撤回也只做这两件事的反向，别碰 dst 原有挂载、别复活合后被删的行（审计 P0-1）：
+ *   - dst 上现在还挂着这行：dst 原有 → 只把 src 行插回；本步插入 → 确认没人改过后删掉它、把 src 行插回；
+ *   - dst 上已经没了：说明合后被人工删掉，报 mount_conflict 整笔回滚，不静默复活；
+ *   - src 上已经有同键行：内容与快照一致算已恢复（skipped），不一致报冲突，不覆盖。
+ * 老 evidence 没有 dst_had：用「dst 行与快照逐列相同且 origin=manual」推断本步插入。
+ */
+function restoreMountsOf(stmts: TidyUndoStmts, { mergeId, src, dst, mounts }: { mergeId: number; src: number; dst: number; mounts: Array<Record<string, SQLInputValue | unknown>> }): {
+  mountRestored: number;
+  mountSkipped: number;
+} {
+  let mountRestored = 0;
+  let mountSkipped = 0;
+  const insertSrc = (m: Record<string, SQLInputValue | unknown>): void => {
+    const status = mountStatusOf(m.status);
+    // 新 evidence 记了原 origin，写回原值；老 evidence 没记，写空串（旧实现写死 manual，会把人工来源抹掉）。
+    // 精简格式的 evidence（别的脚本只记键）缺 ts/attrs/version/prev 时按列默认值补，别让撤回卡在 NOT NULL。
+    const origin = String(m.origin ?? '');
+    const ts = String(m.ts ?? '');
+    const attrs = String(m.attrs ?? '{}');
+    const version = Number(m.version ?? 0);
+    const prev = String(m.prev_memory_id ?? '');
+    if (stmts.hasOrigin) {
+      stmts.insertMount!.run(m.memory_id as SQLInputValue, src, m.role as SQLInputValue, ts,
+        status, attrs, version, prev, origin);
+    } else {
+      stmts.insertMount!.run(m.memory_id as SQLInputValue, src, m.role as SQLInputValue, ts,
+        status, attrs, version, prev);
+    }
+  };
+  for (const m of mounts) {
+    const key = `${String(m.memory_id)}/${String(m.role)}`;
+    const curDst = stmts.mountRow!.get(dst, m.memory_id as SQLInputValue, m.role as SQLInputValue) as Record<string, unknown> | undefined;
+    const curSrc = stmts.mountRow!.get(src, m.memory_id as SQLInputValue, m.role as SQLInputValue) as Record<string, unknown> | undefined;
+    // 本步是否在 dst 插入了这一行：
+    //   新 evidence 直接看 dst_had / inserted；
+    //   老 evidence 先查账本——更早的未撤合并已经把同一个键搬进 dst 的，说明本步撞键跳过、dst 原有；
+    //   查不到再按「dst 行与快照逐列相同且 origin=manual」推断是本步插入（旧实现写死 manual）。
+    const insertedByStep = typeof m.dst_had === 'number'
+      ? (Number(m.dst_had) === 0 && Number(m.inserted ?? 0) === 1)
+      : !stmts.earlierMount!.get(mergeId, dst, m.memory_id as SQLInputValue, m.role as SQLInputValue)
+        && Boolean(curDst) && mountSnapshotEqual(curDst!, m)
+        && (!stmts.hasOrigin || String(curDst!.origin ?? '') === 'manual');
+    // src 已经有同键行：内容与快照一致就算已经恢复（合后被人工挪回 src 也走这里，记 skipped）；
+    // 内容不同则是人工另建的一行，报冲突不覆盖。
+    if (curSrc && mountSnapshotEqual(curSrc, m)) {
+      mountSkipped += 1;
+      if (insertedByStep && curDst) {
+        if (!mountSnapshotEqual(curDst, m)) {
+          throw new Error(`mount_conflict: dst=${dst} 上 ${key} 合后被改过，撤回不覆盖`);
+        }
+        stmts.dropMount!.run(dst, m.memory_id as SQLInputValue, m.role as SQLInputValue);
+      }
+      continue;
+    }
+    if (curSrc) {
+      throw new Error(`mount_conflict: src=${src} 上 ${key} 已有不同内容，撤回不覆盖`);
+    }
+    if (!curDst) {
+      throw new Error(`mount_conflict: dst=${dst} 上 ${key} 合后已不存在，撤回不复活`);
+    }
+    if (insertedByStep && !mountSnapshotEqual(curDst, m)) {
+      throw new Error(`mount_conflict: dst=${dst} 上 ${key} 合后被改过，撤回不覆盖`);
+    }
+    insertSrc(m);
+    mountRestored += 1;
+    if (insertedByStep) {
+      const dropped = Number(stmts.dropMount!.run(dst, m.memory_id as SQLInputValue, m.role as SQLInputValue).changes) || 0;
+      if (!dropped) throw new Error(`mount_conflict: dst=${dst} 上 ${key} 没能删掉`);
+    }
+  }
+  return { mountRestored, mountSkipped };
+}
+
+/**
+ * 还原一张有唯一键的人物表（identifiers / plays）。
+ *
+ * 合并只动过两种行：src 行的 entity_id；撞唯一键时保留下来的 dst 行 source/confidence。
+ * 所以撤回只改这些列：当前值仍等于合并后值才改回，人工改过就报 person_conflict 整笔回滚。
+ * 被并掉的 src 行按原 id 插回；合后被人工删掉的行（src/dst 都一样）不复活。
  * @returns 还原的行数
  */
-function restorePersonEvidence(stmts: PersonRestoreStmts | null, person: PersonTableSnapshot | null): number {
+function restoreUniquePersonTable(stmts: PersonRestoreStmts, {
+  label, rows, src, dst, keyOf,
+}: {
+  label: 'identifiers' | 'plays';
+  rows: Array<Record<string, SQLInputValue>>;
+  src: number;
+  dst: number;
+  keyOf: (row: Record<string, SQLInputValue>) => string;
+}): number {
+  let restored = 0;
+  const byId = stmts.byId[label];
+  const setEntity = stmts.setEntity[label];
+  const setMerged = stmts.setMerged[label];
+  const insert = stmts.insert[label];
+  const dstBefore = new Map<string, Record<string, SQLInputValue>>();
+  const srcBefore = new Map<string, Record<string, SQLInputValue>>();
+  for (const row of rows) {
+    if (Number(row.entity_id) === dst) dstBefore.set(keyOf(row), row);
+    else if (Number(row.entity_id) === src) srcBefore.set(keyOf(row), row);
+  }
+  // 1) 撞唯一键的 dst 行：合并把 source 并成并集、confidence 取高；改回前先确认还是合后值
+  for (const [key, before] of dstBefore) {
+    const dropped = srcBefore.get(key);
+    if (!dropped) continue;
+    const cur = byId.get(Number(before.id)) as Record<string, unknown> | undefined;
+    if (cur) {
+      const afterSource = [String(before.source ?? ''), String(dropped.source ?? '')]
+        .filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join('+');
+      const afterConfidence = Math.max(Number(before.confidence), Number(dropped.confidence));
+      const curSource = String(cur.source ?? '');
+      const curConfidence = Number(cur.confidence);
+      const atAfter = curSource === afterSource && curConfidence === afterConfidence;
+      const atBefore = curSource === String(before.source ?? '') && curConfidence === Number(before.confidence);
+      if (atAfter) {
+        restored += Number(setMerged.run(before.source as SQLInputValue, before.confidence as SQLInputValue, Number(before.id)).changes) || 0;
+      } else if (!atBefore) {
+        throw new Error(`person_conflict: ${label} id=${before.id} 的 source/confidence 合后被改过，撤回不覆盖`);
+      }
+    }
+    // 2) 被并掉的 src 行按原 id 插回（合后已被人重建同 id 就冲突，不用 REPLACE 硬盖）
+    if (byId.get(Number(dropped.id))) {
+      throw new Error(`person_conflict: ${label} id=${dropped.id} 合后已被占用，不能插回`);
+    }
+    insertRow(label, insert, dropped);
+    restored += 1;
+  }
+  // 3) 普通 src 行：只把 entity_id 改回 src
+  for (const [key, row] of srcBefore) {
+    if (dstBefore.has(key)) continue;
+    const cur = byId.get(Number(row.id)) as Record<string, unknown> | undefined;
+    if (!cur) continue; // 合后被人工删：不复活
+    if (Number(cur.entity_id) !== dst) {
+      throw new Error(`person_conflict: ${label} id=${row.id} 合后被改指 ${String(cur.entity_id)}，撤回不覆盖`);
+    }
+    restored += Number(setEntity.run(src, Number(row.id), dst).changes) || 0;
+  }
+  return restored;
+}
+
+/** 按原 id 插回一行（普通 INSERT；调用方先确认 id 没被占）。 */
+function insertRow(label: 'names' | 'plays' | 'identifiers', insert: StatementSync, row: Record<string, SQLInputValue>): void {
+  if (label === 'names') {
+    insert.run(Number(row.id), row.entity_id as SQLInputValue, row.scope as SQLInputValue, row.norm as SQLInputValue,
+      row.display as SQLInputValue, row.kind as SQLInputValue, row.evidence as SQLInputValue,
+      row.confidence as SQLInputValue, row.first_seen as SQLInputValue, row.last_seen as SQLInputValue);
+  } else if (label === 'plays') {
+    insert.run(Number(row.id), row.entity_id as SQLInputValue, row.camp_id as SQLInputValue, row.role_norm as SQLInputValue,
+      row.role_disp as SQLInputValue, row.source as SQLInputValue, row.confidence as SQLInputValue);
+  } else {
+    insert.run(Number(row.id), row.entity_id as SQLInputValue, row.namespace as SQLInputValue, row.scope as SQLInputValue,
+      row.key as SQLInputValue, row.source as SQLInputValue, row.confidence as SQLInputValue,
+      row.valid_from as SQLInputValue, row.valid_to as SQLInputValue);
+  }
+}
+
+/**
+ * 撤销人物三表：只还原合并实际动过的行与列，不 DELETE + INSERT OR REPLACE 整行覆盖（审计 P0-2）。
+ *   - names 没有唯一键：合并只把 src 行的 entity_id 改成 dst；dst 自己的行一个字节都不碰
+ *     （合后人工改过的 confidence 等留在原处）；合后被删的行不复活。
+ *   - identifiers / plays 走 restoreUniquePersonTable（撞键行只还原 source/confidence）。
+ * @returns 还原的行数
+ */
+function restorePersonEvidence(stmts: PersonRestoreStmts | null, person: PersonTableSnapshot | null, { src, dst }: { src: number; dst: number }): number {
   if (!stmts || !person) return 0;
   let restored = 0;
-  for (const row of person.names) {
-    stmts.deleteById.person_names.run(Number(row.id));
-    stmts.insertName.run(
-      Number(row.id), row.entity_id as SQLInputValue, row.scope as SQLInputValue, row.norm as SQLInputValue,
-      row.display as SQLInputValue, row.kind as SQLInputValue, row.evidence as SQLInputValue,
-      row.confidence as SQLInputValue, row.first_seen as SQLInputValue, row.last_seen as SQLInputValue,
-    );
-    restored += 1;
+  for (const row of person.names || []) {
+    if (Number(row.entity_id) !== src) continue; // dst 自己的行：合并没动过
+    const cur = stmts.byId.names.get(Number(row.id)) as Record<string, unknown> | undefined;
+    if (!cur) continue; // 合后被人工删：不复活
+    if (Number(cur.entity_id) !== dst) {
+      throw new Error(`person_conflict: names id=${row.id} 合后被改指 ${String(cur.entity_id)}，撤回不覆盖`);
+    }
+    restored += Number(stmts.setEntity.names.run(src, Number(row.id), dst).changes) || 0;
   }
-  for (const row of person.plays) {
-    stmts.deleteById.person_plays.run(Number(row.id));
-    stmts.insertPlay.run(
-      Number(row.id), row.entity_id as SQLInputValue, row.camp_id as SQLInputValue, row.role_norm as SQLInputValue,
-      row.role_disp as SQLInputValue, row.source as SQLInputValue, row.confidence as SQLInputValue,
-    );
-    restored += 1;
-  }
-  for (const row of person.identifiers) {
-    stmts.deleteById.person_identifiers.run(Number(row.id));
-    stmts.insertIdentifier.run(
-      Number(row.id), row.entity_id as SQLInputValue, row.namespace as SQLInputValue, row.scope as SQLInputValue,
-      row.key as SQLInputValue, row.source as SQLInputValue, row.confidence as SQLInputValue,
-      row.valid_from as SQLInputValue, row.valid_to as SQLInputValue,
-    );
-    restored += 1;
-  }
+  restored += restoreUniquePersonTable(stmts, {
+    label: 'identifiers',
+    rows: person.identifiers || [],
+    src,
+    dst,
+    keyOf: (row) => `${String(row.namespace)}|${String(row.scope)}|${String(row.key)}`,
+  });
+  restored += restoreUniquePersonTable(stmts, {
+    label: 'plays',
+    rows: person.plays || [],
+    src,
+    dst,
+    keyOf: (row) => `${String(row.camp_id)}|${String(row.role_norm)}`,
+  });
   return restored;
 }
 
@@ -1168,19 +1501,30 @@ function restorePersonEvidence(stmts: PersonRestoreStmts | null, person: PersonT
 function preparePersonRestore(db: DatabaseSync): PersonRestoreStmts | null {
   if (!hasPersonTables(db)) return null;
   return {
-    deleteById: {
-      person_names: db.prepare('DELETE FROM person_names WHERE id=?'),
-      person_plays: db.prepare('DELETE FROM person_plays WHERE id=?'),
-      person_identifiers: db.prepare('DELETE FROM person_identifiers WHERE id=?'),
+    byId: {
+      names: db.prepare('SELECT * FROM person_names WHERE id=?'),
+      plays: db.prepare('SELECT * FROM person_plays WHERE id=?'),
+      identifiers: db.prepare('SELECT * FROM person_identifiers WHERE id=?'),
     },
-    insertName: db.prepare(`INSERT OR REPLACE INTO person_names
-      (id, entity_id, scope, norm, display, kind, evidence, confidence, first_seen, last_seen)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-    insertPlay: db.prepare(`INSERT OR REPLACE INTO person_plays
-      (id, entity_id, camp_id, role_norm, role_disp, source, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)`),
-    insertIdentifier: db.prepare(`INSERT OR REPLACE INTO person_identifiers
-      (id, entity_id, namespace, scope, key, source, confidence, valid_from, valid_to)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+    setEntity: {
+      names: db.prepare('UPDATE person_names SET entity_id=? WHERE id=? AND entity_id=?'),
+      plays: db.prepare('UPDATE person_plays SET entity_id=? WHERE id=? AND entity_id=?'),
+      identifiers: db.prepare('UPDATE person_identifiers SET entity_id=? WHERE id=? AND entity_id=?'),
+    },
+    setMerged: {
+      plays: db.prepare('UPDATE person_plays SET source=?, confidence=? WHERE id=?'),
+      identifiers: db.prepare('UPDATE person_identifiers SET source=?, confidence=? WHERE id=?'),
+    },
+    insert: {
+      names: db.prepare(`INSERT INTO person_names
+        (id, entity_id, scope, norm, display, kind, evidence, confidence, first_seen, last_seen)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+      plays: db.prepare(`INSERT INTO person_plays
+        (id, entity_id, camp_id, role_norm, role_disp, source, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+      identifiers: db.prepare(`INSERT INTO person_identifiers
+        (id, entity_id, namespace, scope, key, source, confidence, valid_from, valid_to)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+    },
   };
 }
 
@@ -1189,7 +1533,8 @@ export function undoEntityMerge(db: DatabaseSync, { mergeId = 0, log = null, now
   const hasOrigin = memoryEntityColumns(db).has('origin');
   const undoAt = new Date(now).toISOString();
   const stmts: TidyUndoStmts = {
-    hasOrigin, hasPerson: hasPersonTables(db), restoreSurface: null, insertMount: null, dropMount: null, restorePerson: null,
+    hasOrigin, hasPerson: hasPersonTables(db), restoreSurface: null, insertMount: null, dropMount: null,
+    mountRow: null, earlierMount: null, restorePerson: null,
   };
   let row: Record<string, unknown> = null as unknown as Record<string, unknown>;
   // 事务里要提前收手的分支：抛一个带结果的哨兵，由 withTransaction 回滚，再在外层原样返回。
@@ -1220,24 +1565,54 @@ export function undoEntityMerge(db: DatabaseSync, { mergeId = 0, log = null, now
           `[entity-tidy] undo 拒绝 merge=${row.id}：链上还有更新的 merge=${blockingMergeId}，先撤它`,
         );
       }
-      let evidence: { surfaces?: unknown; mounts?: unknown; person?: unknown } = {};
-      try { evidence = JSON.parse(row.evidence as string || '{}'); } catch { evidence = {}; }
-      const surfaces = Array.isArray(evidence.surfaces) ? evidence.surfaces.map(String) : [];
-      const mounts = Array.isArray(evidence.mounts) ? evidence.mounts : [];
+      // evidence 是唯一凭据：结构读不出来就不许「成功撤回 0 行」（审计 P0-2）。
+      let evidence: { version?: unknown; surfaces?: unknown; mounts?: unknown; person?: unknown } | null = null;
+      try { evidence = JSON.parse(row.evidence as string || '{}'); } catch { evidence = null; }
+      const personShape = evidence?.person;
+      const personOk = personShape === undefined || personShape === null
+        || (typeof personShape === 'object'
+          && ['names', 'plays', 'identifiers'].every((t) => {
+            const v = (personShape as Record<string, unknown>)[t];
+            return v === undefined || (Array.isArray(v) && v.every((x) => x && typeof x === 'object' && Number((x as { id?: unknown }).id) > 0));
+          }));
+      if (!evidence || typeof evidence !== 'object' || !Array.isArray(evidence.surfaces)
+        || !Array.isArray(evidence.mounts) || !personOk) {
+        abort(
+          { ok: false, reason: 'evidence_invalid', mergeId: Number(row.id), restored: 0, skipped: 0 },
+          `[entity-tidy] undo 拒绝 merge=${row.id}：evidence 结构不完整，无法证明差量`,
+        );
+      }
+      const ev = evidence as { surfaces: unknown[]; mounts: unknown[]; person?: unknown };
+      const surfaces = ev.surfaces.map(String);
+      const mounts = (ev.mounts as Array<Record<string, SQLInputValue | unknown>>)
+        .filter((m) => m && typeof m === 'object' && String(m.memory_id ?? '') && String(m.role ?? ''));
+      if (mounts.length !== ev.mounts.length) {
+        abort(
+          { ok: false, reason: 'evidence_invalid', mergeId: Number(row.id), restored: 0, skipped: 0 },
+          `[entity-tidy] undo 拒绝 merge=${row.id}：evidence.mounts 有坏行`,
+        );
+      }
       // 搬回一律带 entity_id 约束：只把「现在还挂在 dst 上」的行搬回 src
       stmts.restoreSurface = db.prepare('UPDATE entity_surface SET entity_id=? WHERE surface=? AND entity_id=?');
       stmts.insertMount = hasOrigin
-        ? db.prepare(`INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id, origin)
+        ? db.prepare(`INSERT INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id, origin)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        : db.prepare(`INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id)
+        : db.prepare(`INSERT INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
       stmts.dropMount = db.prepare('DELETE FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
+      stmts.mountRow = db.prepare('SELECT * FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
+      stmts.earlierMount = db.prepare(`SELECT 1 AS ok FROM entity_merge e, json_each(e.evidence, '$.mounts') j
+        WHERE e.id < ? AND e.undone_at = '' AND e.dst_entity = ?
+          AND j.value ->> '$.memory_id' = ? AND j.value ->> '$.role' = ?
+        LIMIT 1`);
       stmts.restorePerson = preparePersonRestore(db);
-      const person = evidence.person && typeof evidence.person === 'object'
-        ? evidence.person as PersonTableSnapshot
+      const person = ev.person && typeof ev.person === 'object'
+        ? ev.person as PersonTableSnapshot
         : null;
-      const personRestored = restorePersonEvidence(stmts.restorePerson, person);
-      const counts = restoreEvidenceOf(stmts, { src, dst, surfaces, mounts });
+      const personRestored = restorePersonEvidence(stmts.restorePerson, person, { src, dst });
+      const surfaceCounts = restoreSurfacesOf(stmts, { src, dst, surfaces });
+      const mountCounts = restoreMountsOf(stmts, { mergeId: Number(row.id), src, dst, mounts });
+      const counts = { ...surfaceCounts, ...mountCounts };
       db.prepare("UPDATE entities SET status='active', last_seen=? WHERE id=?").run(undoAt, src);
       // 链上所有碰过的实体一起重算：只算 src/dst 两个数，中间实体的 mem_count 会虚高
       recalcChain(db, [src, dst]);

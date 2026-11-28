@@ -538,7 +538,9 @@ test('人物三表：undo 按 evidence 快照把三表原样搬回，src 恢复�
   applyEntityTidy(db, { plan: personPlan(), runId: 'p2' });
   const undo = undoEntityMerge(db);
   assert.equal(undo.ok, true);
-  assert.equal(undo.restored, 10, 'surface 1 + mount 1 + 人物快照 8（3 names + 3 plays + 2 identifiers）');
+  // 口径：只数「合并实际动过的行」（审计 P0-2）。dst 自己的名字行 501 合并没动过，
+  // 不再 DELETE + INSERT OR REPLACE 重写，所以这里从快照行数 8 变成实际还原 7。
+  assert.equal(undo.restored, 9, 'surface 1 + mount 1 + 实际还原人物行 7（2 names + 3 plays + 2 identifiers）');
   const names = db.prepare('SELECT id,entity_id,norm FROM person_names ORDER BY id').all()
     .map((r) => `${r.id}|${r.entity_id}|${r.norm}`);
   assert.deepEqual(names, ['501|1|majsoul watch', '502|2|majsoul_watch', '503|2|鱼鱼']);
