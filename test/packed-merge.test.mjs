@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildMergePrompt, groupOpsOf } from '../lib/agents/merge.js';
+import { buildMergePrompt, groupOpsOf, merge } from '../lib/agents/merge.js';
 
 const A = { id: 'm_a', type: 'world', text: '树莓派温度 45 度', ts: '2026-11-01', entities: ['树莓派'] };
 const B = { id: 'm_b', type: 'world', text: '树莓派温度 46 度', ts: '2026-11-03', entities: ['树莓派'] };
@@ -49,3 +49,52 @@ test('groupOpsOf：全组没给 op 时返回空桶表，调用方按组降级', 
   assert.equal(byGroup.size, 0);
   assert.equal(cross.length, 0);
 });
+
+// 2026-11-24 t-mwufb72h-sktx：上面两条只测 buildMergePrompt 单函数，
+// 抓不住 merge() → askOps → buildMergePrompt 这一跳漏传 groups。这条走 merge() 公开入口，
+// 从假 llm 的请求体里看真实发出去的 user 文本。
+const ITEMS = [A, B, C, D].map(({ id, type, text, ts, entities }) => ({ id, type, text, ts, entities }));
+
+/** 假 llm：记下每次 stream 的 options，回一段同样的工具调用。 */
+function fakeLlm(ops) {
+  const calls = [];
+  const args = JSON.stringify({ ops });
+  return {
+    calls,
+    stream(options) {
+      calls.push(options);
+      return (async function* streamChunks() {
+        yield { type: 'tool-call-delta', index: 0, id: 'call_1', name: 'submit_ops', argumentsDelta: args };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  };
+}
+
+const userTextOf = (options) => {
+  const content = options?.messages?.[0]?.content;
+  const part = Array.isArray(content) ? content.find((c) => c?.type === 'text') : content;
+  return String(part?.text ?? part ?? '');
+};
+
+test('merge() 入口：groups 真的进了发出的 prompt（组边界 + 不许跨组）', async () => {
+  const llm = fakeLlm([]);
+  await merge({ items: ITEMS, groups: [[ITEMS[0], ITEMS[1]], [ITEMS[2], ITEMS[3]]], clusterId: 'p1', llm, textLint: false });
+  assert.equal(llm.calls.length, 1);
+  const prompt = userTextOf(llm.calls[0]);
+  assert.match(prompt, /"group":1/);
+  assert.match(prompt, /"group":2/);
+  assert.match(prompt, /不许跨组合并/);
+  assert.ok(prompt.includes('m_a') && prompt.includes('m_d'));
+});
+
+test('merge() 入口：不带 groups 时 prompt 里没有组字段与合批提示', async () => {
+  const llm = fakeLlm([]);
+  await merge({ items: ITEMS.slice(0, 2), clusterId: 'p2', llm, textLint: false });
+  assert.equal(llm.calls.length, 1);
+  const prompt = userTextOf(llm.calls[0]);
+  assert.ok(!prompt.includes('"group"'), '单批不许出现 group 字段');
+  assert.ok(!prompt.includes('不许跨组合并'));
+  assert.ok(prompt.includes('m_a') && prompt.includes('m_b'));
+});
+

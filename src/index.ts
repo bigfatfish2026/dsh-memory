@@ -28,6 +28,7 @@ import { entityGraphOf } from './entity-graph.js';
 import { assertMayWrite } from './write-guard.js';
 import { llmOf } from './llm-service.js';
 import { DEFAULT_ITEM_REVIEW_NEIGHBORS } from './item-review-cache.js';
+import { DEFAULT_MEMORY_CANDIDATE_CAP, DEFAULT_VECTOR_TOP_N } from './sleep/env.js';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { MemoryStore } from './store/memory-store.js';
 import type { StoreConfig } from './store/types.js';
@@ -254,8 +255,8 @@ export const Config: Schema<MemoryConfig> = Schema.object({
     .default(['example', '示例项目', 'demo', 'service', 'database', 'memory', 'git', 'node', 'docker', 'sqlite']),
 
   // ── 模型与推送（整理和睡觉共用）──
-  provider: Schema.string().default('deepseek-official'),
-  model: Schema.string().default('deepseek-flash'),
+  provider: Schema.string().default('magpie'),
+  model: Schema.string().default('group/ds'),
   notifyScript: Schema.string().default(paths.notifyScript()),
 
   // ── 压缩前整理 ──
@@ -367,7 +368,7 @@ export const Config: Schema<MemoryConfig> = Schema.object({
   conflictCheckEnabled: Schema.boolean().default(true),
   /**
    * 冲突预判（2026-11-20）：入口冲突检查先问本地 decision 桥
-   * （tools/gemini-decision-bridge，默认 127.0.0.1:3427/systemone），
+   * （magpie 网关，默认 127.0.0.1:3425/v1/systemone），
    * 高置信判 new 的直接放行，省掉一次生成模型调用（实测 81.1% 判 new，单次 p50 9.7s）。
    * 默认 false —— 关着时 runConflictCheck 不发请求、日志文本与加这层之前逐字节一致；
    * 桥失败/超时/429/答案缺 qid 一律整批退回原 askConflict，主流程无感知。
@@ -381,8 +382,8 @@ export const Config: Schema<MemoryConfig> = Schema.object({
       minConfidence: Schema.number().min(0).max(1).default(0.9),
       /** 单批超时（毫秒）：超时整批降级。 */
       timeoutMs: Schema.number().step(100).min(200).default(2500),
-      /** decision 桥地址（只认 http://host:port，路径固定 /systemone）。 */
-      baseUrl: Schema.string().default('http://127.0.0.1:3427'),
+      /** decision 地址（只认 http://host:port，路径固定 /v1/systemone，走 magpie 网关）。 */
+      baseUrl: Schema.string().default('http://127.0.0.1:3425'),
       /** 桥透传给上游的模型名。 */
       model: Schema.string().default('gemini-decision-1'),
     })
@@ -391,7 +392,7 @@ export const Config: Schema<MemoryConfig> = Schema.object({
       batchSize: 8,
       minConfidence: 0.9,
       timeoutMs: 2500,
-      baseUrl: 'http://127.0.0.1:3427',
+      baseUrl: 'http://127.0.0.1:3425',
       model: 'gemini-decision-1',
     }),
   // 2026-11-14：conflictCheckMaxCalls（一次最多检查 20 条）删了，全部检查。
@@ -564,6 +565,18 @@ export const Config: Schema<MemoryConfig> = Schema.object({
    * 不许再各自写死 2。0 = 只送变化项（不省钱的档）。
    */
   sleepItemReviewNeighbors: Schema.number().step(1).min(0).default(DEFAULT_ITEM_REVIEW_NEIGHBORS),
+  /**
+   * 睡觉链「现有记忆」候选条数上限（2026-11-24，t-mwufb7x4-wj11）：只决定一次 askModel 的 prompt
+   * 最多带多少条现有记忆，不是 token 预算。默认 120——11-22 那一轮 188 次候选构造全被实体命中
+   * 硬塞到 300，单条正文实测 122.6 字，300 条约 3.7 万 token，占首轮输入 85%+。读坏退 300。
+   */
+  sleepCandidateCap: Schema.number().step(1).min(1).default(DEFAULT_MEMORY_CANDIDATE_CAP),
+  /**
+   * 向量路进池资格上限（2026-11-24，backlog-bl-mwuf10gc-a948 推荐档）：cos>0 的非实体命中者
+   * 只放余弦降序前 N 条进候选池，默认 200。实体直接命中者不受 N 约束、余弦分照算；
+   * 读坏（NaN / 负数 / 非数字）退 0 = 不限（恢复 cos>0 全收）。0 也是显式「不限」。
+   */
+  sleepVectorTopN: Schema.number().step(1).min(0).default(DEFAULT_VECTOR_TOP_N),
   /**
    * 全链并发的「手工上限覆盖」：0 = 不覆盖，走 organizeIngestConcurrency + 负载自适应。
    * 2026-11-14 收敛：它以前只被 merge 段当独立并发数用（还额外写死硬顶 8），现在只许往下压，
