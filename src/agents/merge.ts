@@ -555,7 +555,7 @@ export function reasoningTokenCountOf(chunk: MergeStreamChunk): number | null {
  * @returns {Promise<{ok:boolean, ops?:Array, source?:string, kind?:string, trace:object}>}
  */
 async function askOps({
-  llm, provider, model, items, candidates, clusterId,
+  llm, provider, model, items, candidates, groups = null, clusterId,
   maxTokens = 0, log, feedback = '',
 }: {
   llm?: LlmServiceLike | null;
@@ -570,7 +570,8 @@ async function askOps({
   feedback?: string;
 }): Promise<AskOpsResult> {
   if (!llm || typeof llm.stream !== 'function') throw new Error('merge: llm 不可用');
-  const prompt = buildMergePrompt({ items, candidates, clusterId, feedback });
+  // groups 必须往下传：合批包的组边界与「不许跨组」提示全靠 buildMergePrompt 看见它才拼（2026-11-24 t-mwufb72h-sktx）
+  const prompt = buildMergePrompt({ items, candidates, groups, clusterId, feedback });
   const stream = (llm.stream as (options: Record<string, unknown>) => AsyncIterable<MergeStreamChunk>)({
     provider,
     model,

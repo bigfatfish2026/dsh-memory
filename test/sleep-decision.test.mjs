@@ -74,7 +74,8 @@ test('批成功：questions 是对象 map，answers 乱序也按 qid 取', async
     assert.deepEqual([...result.decided].sort((a, b) => a - b), [0, 2, 4, 6]);
     assert.equal(result.degraded, 4);
     assert.equal(asks.length, 1, '一批只发一次请求');
-    assert.equal(asks[0].url, '/systemone');
+    // 2026-11-25 t-mwvek2ds：地址换成 magpie 网关，路径跟着加 /v1。
+    assert.equal(asks[0].url, '/v1/systemone');
     assert.equal(asks[0].body.model, 'gemini-decision-1');
     assert.equal(typeof asks[0].body.state, 'string');
     assert.ok(!Array.isArray(asks[0].body.questions), 'questions 必须是对象 map，数组会 400');

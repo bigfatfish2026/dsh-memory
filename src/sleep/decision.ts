@@ -4,7 +4,7 @@
  * 入口冲突检查（model-calls.ts 的 runConflictCheck）现在逐条问生成模型：今天实测 359 次，
  * 其中 81.1% 判 new，这些条白白花掉一次几十秒的生成调用。这里把「这条新记忆跟这些同实体
  * 旧条都不冲突、可以直接作为新条入库」交给本地 decision 桥
- * （见 profile 里的 baseUrl，默认 127.0.0.1:3427）批量判：
+ * （见 profile 里的 baseUrl，默认 magpie 网关 127.0.0.1:3425）批量判：
  * 一批一次请求，高置信判 new 的直接放行，其余退回原来的 askConflict。
  *
  * 桥的硬约束（都实测过）：
@@ -19,8 +19,10 @@
  * 失败口径只有一条：整批降级。非 200 / 超时 / 网络错 / JSON 坏 / 缺 qid / 概率非法，
  * 都返回空 decided，调用方把这批全部退回 askConflict，主流程与没加这层一样。
  */
-const DECIDE_PATH = '/systemone';
-const DEFAULT_BASE_URL = 'http://127.0.0.1:3427';
+// 2026-11-25 t-mwvek2ds：地址从 3427 那个独立桥换成 magpie 网关（127.0.0.1:3425），
+// 网关在 /v1/systemone 上认 gemini-decision-1。顺序本来就是 decision 优先，没动。
+const DECIDE_PATH = '/v1/systemone';
+const DEFAULT_BASE_URL = 'http://127.0.0.1:3425';
 const DEFAULT_MODEL = 'gemini-decision-1';
 const DEFAULT_TIMEOUT_MS = 2500;
 const DEFAULT_MIN_CONFIDENCE = 0.9;
