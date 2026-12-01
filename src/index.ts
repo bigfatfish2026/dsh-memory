@@ -58,6 +58,12 @@ export interface MemoryConfig {
     lintReviewTimeoutMs?: number;
     /** 段级信号是否硬拒（默认 false = 只记）；阶段二才开。 */
     splitSignalsStrict?: boolean;
+    /** 不可拆出口（F1）：off 旧回队 / dry 只记日志 / on 真落地。 */
+    unsplittableExit?: 'off' | 'dry' | 'on';
+    /** LLM 流空闲超时（毫秒），0 = 不判；F2。 */
+    llmIdleTimeoutMs?: number;
+    /** LLM 单次调用总时长兜底（毫秒），0 = 不判；F2。 */
+    llmCallTimeoutMs?: number;
     [key: string]: unknown;
   };
   /** 冲突预判（decision 桥）配置；schema 在下方，默认关。 */

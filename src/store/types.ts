@@ -254,6 +254,9 @@ export interface StoreConfig {
     textLint?: boolean;
     writeGate?: boolean;
     writeGateThreshold?: number;
+    unsplittableExit?: 'off' | 'dry' | 'on';
+    llmIdleTimeoutMs?: number;
+    llmCallTimeoutMs?: number;
   };
   /** whois 态度段开关（S9）：默认开，关掉回到一期输出。 */
   whoisAttitude?: boolean;

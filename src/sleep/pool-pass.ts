@@ -309,6 +309,9 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
           // 领空后等生产者收工再补扫；没活就停，最多 3 轮
           awaitProducers: () => producersDone,
           verdictCache: splitVerdictCache,
+          unsplittableExit: cfg.pipeline?.unsplittableExit === 'on'
+            ? 'on'
+            : (cfg.pipeline?.unsplittableExit === 'dry' ? 'dry' : 'off'),
         } as unknown as Parameters<typeof consumeSplitOpsWithRecheck>[0]);
         curateStats.split = {
           scanned: sv.scanned, inserted: sv.inserted, deduped: sv.deduped, archived: sv.archived,

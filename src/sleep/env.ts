@@ -148,6 +148,11 @@ export interface SleepCfg {
     writeGate?: boolean;
     /** 段级信号是否硬拒（默认 false = 只记）；阶段二才开。 */
     splitSignalsStrict?: boolean;
+    /** 不可拆出口（F1）：off / dry / on。 */
+    unsplittableExit?: 'off' | 'dry' | 'on';
+    /** LLM 流空闲超时与总时长兜底（F2），毫秒。 */
+    llmIdleTimeoutMs?: number;
+    llmCallTimeoutMs?: number;
     [key: string]: unknown;
   };
   [key: string]: unknown;
