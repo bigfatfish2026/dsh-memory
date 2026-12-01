@@ -120,3 +120,26 @@ test('同通道按 kind 领活：merge 池不许领走 split_item（2026-11-15 s
   assert.deepEqual(splitClaimed.map((op) => op.kind), ['split_item', 'split_item']);
   db.close();
 });
+
+/**
+ * 2026-12-01 t-mx445iwq-lonb（F5）：counts 必须按 kind 过滤。
+ * curate 通道里 merge_batch 与 split_item 同行不同 kind；老口径只看 channel 列，
+ * 会把 split 也算成 merge 池的剩余，池一直以为还有活。
+ */
+test('通道计数按 kind 过滤：curate 的 merge 与 split 各报各的', () => {
+  const db = freshDb();
+  for (let i = 0; i < 3; i += 1) {
+    enqueue(db, 'merge_batch', `merge-${i}`, { batch: `merge-${i}`, ids: [], items: [] });
+  }
+  for (let i = 0; i < 5; i += 1) {
+    enqueue(db, 'split_item', `split-${i}`, { source_id: '', text: `第 ${i} 条` });
+  }
+  const channels = db.prepare("SELECT kind, channel FROM pending_ops GROUP BY kind ORDER BY kind").all();
+  assert.deepEqual(channels.map((r) => `${r.kind}:${r.channel}`), ['merge_batch:curate', 'split_item:curate'],
+    '两种 kind 都写着 channel=curate，这正是老口径会串味的前提');
+
+  assert.equal(channelStats(db, 'curate', { kinds: ['merge_batch'] }).pending, 3, 'merge 池只该看到 3');
+  assert.equal(channelStats(db, 'curate', { kinds: ['split_item'] }).pending, 5, 'split 单独报 5');
+  assert.equal(channelStats(db, 'curate').pending, 8, '不传 kinds 时仍按通道全量');
+  db.close();
+});

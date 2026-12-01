@@ -197,6 +197,14 @@ export interface SplitStats {
   precheckDead: number;
   /** 自动观察被挡在普通拆分外的条数（入口已挡，这里兜旧队列里已经入队的）。 */
   autoObservationSkipped: number;
+  /** 不可拆出口：无原条，原文已落库（tag=unsplit）。 */
+  unsplitLanded: number;
+  /** 不可拆出口：有原条 active，保留原条不写库。 */
+  unsplitKept: number;
+  /** 不可拆出口：原文已存在（判重/重入），没有新增。 */
+  unsplitDup: number;
+  /** 不可拆出口：正文 lint 拒，原文留在 payload 判 dead。 */
+  unsplitLintDead: number;
 }
 
 /**
@@ -219,6 +227,10 @@ export interface SplitStatsBreakdown {
   unavoidable: number;
   inflateDead: number;
   precheckDead: number;
+  unsplitLanded: number;
+  unsplitKept: number;
+  unsplitDup: number;
+  unsplitLintDead: number;
 }
 
 /**
@@ -512,6 +524,10 @@ export function splitBreakdownOf(stats: SplitStats): SplitStatsBreakdown {
     unavoidable: Number(stats.unavoidable) || 0,
     inflateDead: Number(stats.inflateDead) || 0,
     precheckDead: Number(stats.precheckDead) || 0,
+    unsplitLanded: Number(stats.unsplitLanded) || 0,
+    unsplitKept: Number(stats.unsplitKept) || 0,
+    unsplitDup: Number(stats.unsplitDup) || 0,
+    unsplitLintDead: Number(stats.unsplitLintDead) || 0,
   };
 }
 
@@ -548,6 +564,7 @@ export function splitClassificationSum(b: SplitStatsBreakdown): number {
   return [
     b.succeeded, b.dedupedOnly, b.skipped, b.pendingAfter,
     b.versionMismatch, b.coverageBlocked, b.inflateDead, b.precheckDead,
+    b.unsplitLanded, b.unsplitKept, b.unsplitDup, b.unsplitLintDead,
   ].reduce((sum, n) => sum + (Number(n) || 0), 0);
 }
 
@@ -576,6 +593,10 @@ function mergeSplitStats(into: SplitStats, from: SplitStats): SplitStats {
   into.precheckSkipped += from.precheckSkipped;
   into.precheckDead += from.precheckDead;
   into.autoObservationSkipped += from.autoObservationSkipped;
+  into.unsplitLanded += from.unsplitLanded;
+  into.unsplitKept += from.unsplitKept;
+  into.unsplitDup += from.unsplitDup;
+  into.unsplitLintDead += from.unsplitLintDead;
   into.concurrency = Math.max(into.concurrency, from.concurrency);
   return into;
 }
@@ -733,6 +754,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
     charsBefore: 0, charsAfter: 0, concurrency: 0, versionMismatch: 0, coverageBlocked: 0,
     succeeded: 0, dedupedOnly: 0, pendingAfter: 0, inflateDead: 0,
     cacheHits: 0, precheckSkipped: 0, precheckDead: 0, autoObservationSkipped: 0,
+    unsplitLanded: 0, unsplitKept: 0, unsplitDup: 0, unsplitLintDead: 0,
   };
   if (!db || !store) return stats;
   // memory_link 表在不在：一轮判一次（每条都判会刷屏）。缺表只提醒一次，边跳过、拆分照常落库。
