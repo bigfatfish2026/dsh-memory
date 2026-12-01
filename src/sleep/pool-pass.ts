@@ -177,12 +177,16 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
 
     // ② 有活才备份
     let backup = '';
+    // 计数口径跟各池领活一致（2026-12-01 F5）：curate 通道里 merge_batch 与 split_item 是两条
+    // 独立的线，remaining 只数自己的 kind，别把对方算成「还有活」导致池空转。
     const left = {
       ingest: channelStats(db, 'ingest'),
-      curate: channelStats(db, 'curate'),
+      curate: channelStats(db, 'curate', { kinds: kindsOfPool('merge') }),
+      split: channelStats(db, 'curate', { kinds: ['split_item'] }),
       compact: channelStats(db, 'compact'),
     };
-    const hasWork = (left.ingest.pending || 0) + (left.curate.pending || 0) + (left.compact.pending || 0) > 0;
+    const hasWork = (left.ingest.pending || 0) + (left.curate.pending || 0)
+      + (left.split.pending || 0) + (left.compact.pending || 0) > 0;
     if (!dryRun && hasWork) backup = await snapshot(cfg, store);
 
     // ③ 起池：ingest / curate(merge) / split / compact 四路并发，写库共用一把闸
@@ -238,7 +242,7 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
       log: poolLog,
       claim: (n: number, exclude: number[]) => claimChannelOps(db, 'curate', n, { leaseMs: LEASE_MS, kinds: kindsOfPool('merge'), exclude }) as unknown as PoolRowLike[],
       reap: () => reapChannelOps(db, { leaseMs: LEASE_MS, channel: 'curate' }),
-      remaining: () => channelStats(db, 'curate').pending,
+      remaining: () => channelStats(db, 'curate', { kinds: kindsOfPool('merge') }).pending,
       prepare: prepareMergeBatchOp,
       commit: async (op: PoolRowLike, box: unknown) => {
         const out: MergeCommitResult = await commitMergeBatchOp(op as unknown as DueOp, box as MergeBox);
@@ -420,6 +424,14 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
           `预检跳过 ${splitSv.precheckSkipped || 0} 自动观察跳过 ${splitSv.autoObservationSkipped || 0}`,
       );
     }
+    // split 的剩余量单独报一行（2026-12-01 F5）：[pool:curate] 剩 只数 merge_batch，
+    // split_item 有多少、本轮不可拆出口怎么落的，看这一行。
+    log(
+      cfg,
+      `[pool:curate-split] 剩 pending ${left.split.pending || 0} ` +
+        `其中不可拆出口本轮 landed ${splitSv?.unsplitLanded || 0} ` +
+        `keep ${splitSv?.unsplitKept || 0} dup ${splitSv?.unsplitDup || 0}`,
+    );
     const revokeArchived = compactStats.revoked || 0;
     total.archived.push(...(compactStats.archived || []));
 

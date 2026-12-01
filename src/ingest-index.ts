@@ -145,9 +145,9 @@ export function reapChannelOps(db: DatabaseSync, { now = Date.now(), leaseMs = L
   return ingestQueueOf(db).reap(channel, { now, leaseMs });
 }
 
-/** 某通道各状态条数（池汇总、队列可观测用）。 */
-export function channelStats(db: DatabaseSync, channel: string): ChannelStats {
-  return ingestQueueOf(db).stats(channel);
+/** 某通道各状态条数（池汇总、队列可观测用）；kinds 覆盖时只数这几种活。 */
+export function channelStats(db: DatabaseSync, channel: string, { kinds = null }: { kinds?: string[] | null } = {}): ChannelStats {
+  return ingestQueueOf(db).stats(channel, { kinds });
 }
 
 /** bootstrap（§6.3，首次运行）：不重挖历史。 */

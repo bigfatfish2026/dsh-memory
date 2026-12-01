@@ -249,13 +249,17 @@ export function pendingOpsOps(db: DatabaseSync, { channel, kinds = [], leaseMs =
       if (!ks.length) return out as unknown as LedgerCounts;
       ready();
       try {
+        // 与 select（上面 199-200）同一口径：kind 是池的领活边界，channel 只隔离通道。
+        // 老写法 `channel = ? OR (channel = '' AND kind IN …)` 会把同通道的其它 kind 一起数进来
+        // （curate 通道的 split_item 被算进 merge 池剩余），池因此空转。
         const rows = db.prepare(
           `SELECT state, count(*) AS n FROM (
              SELECT CASE WHEN status = 'running' THEN 'running' ELSE status END AS state
                FROM pending_ops
-              WHERE (channel = ? OR (channel = '' AND kind IN (${ks.map(() => '?').join(',')})))
+              WHERE kind IN (${ks.map(() => '?').join(',')})
+                AND (channel = ? OR channel = '')
            ) GROUP BY state`,
-        ).all(String(channel || ''), ...ks);
+        ).all(...ks, String(channel || ''));
         for (const r of rows) {
           out[String(r.state)] = Number(r.n) || 0;
           out.total += Number(r.n) || 0;
@@ -382,10 +386,12 @@ export class IngestQueue {
     }
   }
 
-  /** 某通道各状态条数（池汇总、队列可观测用）。 */
-  stats(channel: string): ChannelStats {
+  /** 某通道各状态条数（池汇总、队列可观测用）。kinds 覆盖时只数这几种活。 */
+  stats(channel: string, { kinds: only = null }: { kinds?: string[] | null } = {}): ChannelStats {
     const db = this.#db;
-    const kinds = (KINDS_OF_CHANNEL as Record<string, string[]>)[channel] || [];
+    const kinds = Array.isArray(only) && only.length
+      ? only
+      : ((KINDS_OF_CHANNEL as Record<string, string[]>)[channel] || []);
     if (!db || !kinds.length) return { total: 0 } as ChannelStats;
     this.ensureChannelColumn();
     let out: ChannelStats;
