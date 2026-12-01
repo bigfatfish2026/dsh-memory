@@ -29,6 +29,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { dueOps, markOp, MAX_ATTEMPTS, type DueOp } from './ingest-index.js';
 import { sha1Hex } from './fingerprint.js';
 import { hasLegalCutPoint, recordSplitFailure, split } from './agents/split.js';
+import { partSourceOf, savedPartId, splitTypeOf } from './split-identity.js';
+import { exitUnsplittable } from './split-exit.js';
 import { lintReviewMeta } from './lint-review.js';
 import { deleteSupersedesLink, hasMemoryLinkTable, isAutoObservation, writeSupersedesLink } from './memory-link.js';
 import {
@@ -70,6 +72,11 @@ export interface SplitTask {
   text: string;
   source: MemoryRecord | null;
   payload: Row;
+  /**
+   * 预检/判定缓存判出的「不可拆」活：不问模型，直接把 op 交给 ③ 串行出口
+   * （KEEP 原条 / 原样落库 / 判重 / lint 拒 / 闸未决）。开关关闭时不产生这类 task。
+   */
+  exit?: { why: 'precheck' | 'cache' };
 }
 
 /** prepare 的产物：拆分答案、错误、耗时。 */
@@ -141,6 +148,11 @@ export interface SplitConsumeOpts {
    * 不传就不启用（其它调用点/测试行为不变）；pool-pass 传真实的 stateStore 包装。
    */
   verdictCache?: SplitVerdictCache | null;
+  /**
+   * 不可拆出口（2026-12-01 F1）：'off' 走旧回队；'dry' 只打出口日志、仍回队不写库；
+   * 'on' 真出口。默认 'off'，由主会话观察 dry 日志后再切 on。
+   */
+  unsplittableExit?: 'off' | 'dry' | 'on';
 }
 
 /**
@@ -233,58 +245,10 @@ export interface SplitStatsBreakdown {
   unsplitLintDead: number;
 }
 
-/**
- * 一条拆活的类型：payload.type → store.typeOf(source) → 'world'。
- * 2026-11-22 从问模型那段的内联表达式收出来：缓存命中回队时也要用同一份判定。
- */
-function splitTypeOf(store: SplitStore, payload: Row | null, source: MemoryRecord | null): string {
-  return String(payload?.type || '')
-    || (source && typeof store.typeOf === 'function' ? String(store.typeOf(source)) : '')
-    || 'world';
-}
-
 /** 从 store 里取原条：优先 payload.text，库里没有就用 payload 文本（merge 产出的 add 候选没有 id）。 */
 function sourceOf(store: SplitStore, sourceId: string): MemoryRecord | null {
   const metas = typeof store.metas === 'function' ? store.metas() : [];
   return metas.find((m) => String(m.id) === sourceId) || null;
-}
-
-/**
- * 子段的来源标记（2026-11-20）。
- *
- * 有记忆 id：照旧写 `sleep:split:<sourceId>`，历史格式不变。
- * 没有记忆 id（merge 产出的 add 候选）：写 `sleep:split:queue:<dedupeKey>`。
- * 队列键形状是 `split:<sha1 前16>`（src/split-queue.ts 的 splitQueueKey），不是 memories.id；
- * 以前直接拿它当 id 拼，子段 source 成了 `sleep:split:split:<hex>`，按 `sleep:split:<id>` 回查父条
- * 必然 MISSING。存量数据不动，只保证新数据能区分「记忆 id」与「队列键」。
- */
-function partSourceOf(memoryId: string, dedupeKey: string): string {
-  const id = String(memoryId || '').trim();
-  if (id) return `sleep:split:${id}`;
-  return `sleep:split:queue:${String(dedupeKey || '').trim()}`;
-}
-
-/**
- * 重试幂等（2026-11-15 存储高-3）：子段一旦落库，重试时靠来源标记 + 正文认出它，直接复用 id。
- * 拆分写库的来源由 partSourceOf() 给：有原条是 `sleep:split:<sourceId>`，
- * 队列键来源是 `sleep:split:queue:<dedupeKey>`；正文 store.save 会 trim，比较前也 trim。
- * 2026-11-22：中间态（pending_split）也要认——它同样是「已落库、还没收尾」的段，
- * 只认 active 会让重试把同一段再写一遍。认不出来就返回空串，走正常入库（宁可多问一次写入闸，也不吞段）。
- */
-function savedPartId(store: SplitStore, sourceTag: string, text: unknown): string {
-  const want = String(text || '').trim();
-  if (!sourceTag || !want) return '';
-  let metas = [];
-  try {
-    metas = typeof store.metas === 'function' ? store.metas() : [];
-  } catch {
-    return '';
-  }
-  const hit = metas.find((m) => m
-    && m.source === sourceTag
-    && String(m.text || '').trim() === want
-    && ['active', PENDING_SPLIT_STATUS].includes(String(m.status || 'active').toLowerCase()));
-  return hit ? String(hit.id) : '';
 }
 
 /**
@@ -747,6 +711,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
     writeLock = null,
     verdictCache = null,
     verdictCacheQuiet = false,
+    unsplittableExit = 'off',
   } = opts;
   const stats: SplitStats = {
     scanned: 0, tried: 0, unavailable: 0, unavoidable: 0, archived: 0,
@@ -903,6 +868,15 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
       if (!hasLegalCutPoint(text)) {
         stats.unavoidable += 1;
         stats.precheckSkipped += 1;
+        if (unsplittableExit === 'on') {
+          // 真出口在 ③ 串行落地（writeLock 内）；这里不打模型，也不急着回队。
+          tasks.push({ op, sourceId, text, source, payload, exit: { why: 'precheck' } });
+          continue;
+        }
+        if (unsplittableExit === 'dry') {
+          // dry：只证明「这一条会走出口」，队列行为仍是老回队，不写 memories。
+          log?.(`[split] 不可拆出口 item=${sourceId} action=dry len=${text.length} why=precheck dry=1`);
+        }
         failedThisRound.push(op.id);
         const after = recordSplitFailure(db, {
           sourceId,
@@ -930,6 +904,13 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
       if (cached) {
         stats.unavoidable += 1;
         stats.cacheHits += 1;
+        if (unsplittableExit === 'on') {
+          tasks.push({ op, sourceId, text, source, payload, exit: { why: 'cache' } });
+          continue;
+        }
+        if (unsplittableExit === 'dry') {
+          log?.(`[split] 不可拆出口 item=${sourceId} action=dry len=${text.length} why=cache dry=1`);
+        }
         failedThisRound.push(op.id);
         const after = recordSplitFailure(db, {
           sourceId,
@@ -956,6 +937,8 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
       tasks,
       conc,
       async (task) => {
+        // 不可拆出口不调模型：tried 只数真问过模型的条数。
+        if (task.exit) return { ms: 0 };
         stats.tried += 1;
         const startedAt = Date.now();
         let answer = null;
@@ -987,6 +970,34 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
       // ③ 串行收口：写库、标 done/dead、落 pending_ops
       async (task, got) => {
         const { op, sourceId, source, payload } = task;
+
+        // ① 不可拆出口：状态迁移与落库都在 split-exit 里，这里只把它落进本轮账。
+        if (task.exit) {
+          const out = await exitUnsplittable({
+            db,
+            store,
+            opId: op.id,
+            sourceId,
+            dedupeKey: String(op.dedupeKey || ''),
+            text: task.text,
+            source,
+            payload,
+            why: task.exit.why,
+            now: nowOf(),
+            log,
+          });
+          if (out.action === 'landed') stats.unsplitLanded += 1;
+          else if (out.action === 'keep') stats.unsplitKept += 1;
+          else if (out.action === 'duplicate') stats.unsplitDup += 1;
+          else if (out.action === 'lint_reject') stats.unsplitLintDead += 1;
+          else {
+            stats.failed += 1;
+            stats.pendingAfter += 1;
+            failedThisRound.push(op.id);
+          }
+          return;
+        }
+
         const ms = Math.max(0, Number(got?.ms) || 0);
 
         if (got?.error) {
@@ -1302,6 +1313,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
       `[split] 并发 ${peakConc || Math.min(conc, stats.scanned)} 路 条 ${stats.scanned} ` +
         `落库 ${b.succeeded} 全判重 ${b.dedupedOnly} 跳过 ${b.skipped} 回队 ${b.pendingAfter}（含不可拆 ${b.unavoidable}） ` +
         `版本不符 ${b.versionMismatch} 覆盖未过 ${b.coverageBlocked} 判死 ${b.inflateDead} 预检落死 ${b.precheckDead} ` +
+        `不可拆出口 landed ${b.unsplitLanded} keep ${b.unsplitKept} 判重 ${b.unsplitDup} lint死 ${b.unsplitLintDead} ` +
         `失败 ${stats.failed} 分类合计 ${sum} 缓存命中 ${stats.cacheHits} ` +
         `预检跳过 ${stats.precheckSkipped} 自动观察跳过 ${stats.autoObservationSkipped}`,
     );

@@ -373,11 +373,17 @@ function planPoolQueues(db: DatabaseSync, { dryRun, lastSleepAt }: { dryRun: boo
       .map((m) => String(m.id)),
   );
   let autoObservationSkipped = 0;
+  let unsplitSkipped = 0;
   for (const m of all) {
     const text = String(m.text || '');
     if (text.length <= threshold) continue;
     if (autoObservationIds.has(String(m.id))) {
       autoObservationSkipped += 1;
+      continue;
+    }
+    // 已经判过「不可拆」并原样落库的条目（tag=unsplit）：别再每轮重新入队问一次。
+    if ((m.tags || []).map(String).includes('unsplit')) {
+      unsplitSkipped += 1;
       continue;
     }
     enqueue(db, 'split_item', String(m.id), {
@@ -393,6 +399,9 @@ function planPoolQueues(db: DatabaseSync, { dryRun, lastSleepAt }: { dryRun: boo
   }
   if (autoObservationSkipped) {
     log(cfg, `[pool] split 入队跳过自动观察 ${autoObservationSkipped} 条（走观察复核链路，不进普通拆分）`);
+  }
+  if (unsplitSkipped) {
+    log(cfg, `[pool] split 入队跳过已判不可拆 ${unsplitSkipped} 条（tag=unsplit，已原样落库）`);
   }
 
   // ④ compact：作废清扫每天一条（dedupe_key 带日期，幂等）；organizeCache 轮转在池收尾做。
