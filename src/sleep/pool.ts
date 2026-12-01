@@ -514,6 +514,9 @@ async function prepareMergeBatchOp(op: DueOp): Promise<MergeBox> {
       lintReviewTimeoutMs: cfg.pipeline?.lintReviewTimeoutMs,
       // F3：上一轮 all_ops_invalid 的具体原因当 feedback 带进 prompt，别原样重问。
       feedback: feedbackFromAllOpsInvalid(op.lastError),
+      // F2：空闲 300s / 总长 1800s 兜底（配置可覆盖，0 = 不判）。
+      llmIdleTimeoutMs: cfg.pipeline?.llmIdleTimeoutMs,
+      llmCallTimeoutMs: cfg.pipeline?.llmCallTimeoutMs,
       onFail: (summary: string, kind: string) => { box.summary = summary; box.kind = kind; },
     });
   } catch (error) {
@@ -604,7 +607,8 @@ async function commitMergeBatchOp(op: DueOp, box: MergeBox | null | undefined): 
   if (!answer) {
     const reasonKind = box?.kind === 'empty'
       ? 'empty_response'
-      : box?.kind === 'reasoning_exhausted' ? 'reasoning_exhausted' : 'parse_fail';
+      : box?.kind === 'reasoning_exhausted' ? 'reasoning_exhausted'
+        : box?.kind === 'timeout' ? 'llm_timeout' : 'parse_fail';
     const bumped = markOp(store.db(), op.id, 'pending', `${reasonKind} ${String(box?.summary || '').slice(0, 300)}`, { log: (line: string) => log(cfg, line) });
     // 失败批照旧回 pending（attempts+1），下一轮重排段按 next_try_at<=now 领到；到 MAX_ATTEMPTS 就 dead。
     // 日志把「多少条、下轮还捞不捞」写清，别只留一句 parse_fail（2026-11-24 t-mwuaarcz-ere0）

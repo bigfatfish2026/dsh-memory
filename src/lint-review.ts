@@ -23,6 +23,7 @@
  */
 
 import { lintRejectReason, type LintViolation } from './text-lint.js';
+import { withStreamTimeout } from './llm-timeout.js';
 
 /** 复核看到的一条可疑条目：text-lint 的 rejected entry，外加来源与复核标记。 */
 export interface ReviewItem {
@@ -244,19 +245,6 @@ export function parseReviewAnswer(raw: unknown): ReviewDecision[] | null {
   return decisions.length ? decisions : null;
 }
 
-/** 单次「等下一块数据」的空闲超时；不是整条流的总时长上限。 */
-function raceIdle(promise: Promise<IteratorResult<unknown>>, ms: number, label: string): Promise<IteratorResult<unknown>> {
-  let timer: NodeJS.Timeout | null = null;
-  const idle = new Promise((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`${label} 空闲超时：${ms}ms 没有收到任何数据`)),
-      Number(ms),
-    );
-    if (typeof timer.unref === 'function') timer.unref();
-  });
-  return Promise.race([promise, idle]).finally(() => { if (timer) clearTimeout(timer); }) as Promise<IteratorResult<unknown>>;
-}
-
 /**
  * 流式收集文本增量。
  *
@@ -273,32 +261,18 @@ function raceIdle(promise: Promise<IteratorResult<unknown>>, ms: number, label: 
  * @returns {Promise<string>} 收集到的文本
  */
 export async function collectStreamWithIdle(stream: unknown, { idleMs = 0, label = '复核' }: { idleMs?: number; label?: string } = {}): Promise<string> {
-  const idle = Math.max(0, Number(idleMs) || 0);
-  const it = typeof (stream as AsyncIterable<unknown> | null | undefined)?.[Symbol.asyncIterator] === 'function'
-    ? (stream as AsyncIterable<unknown>)[Symbol.asyncIterator]()
-    : null;
-  if (!it) throw new Error(`${label} 调用拿不到流`);
   let text = '';
-  try {
-    for (;;) {
-      const step = it.next();
-      const got = idle > 0 ? await raceIdle(step, idle, label) : await step;
-      if (got?.done) break;
-      const chunk = got?.value as StreamChunk | undefined;
-      if (chunk?.type === 'text-delta') text += String(chunk.text ?? '');
-      else if (chunk?.type === 'reasoning-delta') {
-        // 思考也在出数据：算活性，但不算正文
-      } else if (chunk?.type === 'tool-call' || chunk?.type === 'tool-call-delta') {
-        // 工具调用同样是「有数据在流」，不重置就只能靠正文增量判活，误杀
-      } else if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') {
-        throw new Error(`复核调用失败：${JSON.stringify(chunk.reason.failure || {})}`);
-      }
+  // 空闲计时与超时关流都在 llm-timeout（F2）里，这里只管解析 chunk；
+  // idleMs<=0 时老行为是「永不判超时」，包装层同样按 0 = 不判。
+  for await (const chunk of withStreamTimeout<StreamChunk>(stream, { idleMs, label })) {
+    if (chunk?.type === 'text-delta') text += String(chunk.text ?? '');
+    else if (chunk?.type === 'reasoning-delta') {
+      // 思考也在出数据：算活性，但不算正文
+    } else if (chunk?.type === 'tool-call' || chunk?.type === 'tool-call-delta') {
+      // 工具调用同样是「有数据在流」，不重置就只能靠正文增量判活，误杀
+    } else if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') {
+      throw new Error(`复核调用失败：${JSON.stringify(chunk.reason.failure || {})}`);
     }
-  } finally {
-    // 超时/抛错后主动关流，别把上游连接晾着。
-    // 不能 await：流卡在不返回的 await 里时，async generator 的 return() 会跟着一起卡死，
-    // 超时就变成「等上游回话」，活性判定也就没意义了。
-    try { void it.return?.(); } catch { /* 关不掉不影响结果 */ }
   }
   return text;
 }

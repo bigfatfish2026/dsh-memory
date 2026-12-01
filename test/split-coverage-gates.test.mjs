@@ -189,15 +189,17 @@ test('③ 拆分期间原条被改（正文内部多一个空格）：停，不�
 
   assert.equal(stats.archived, 0);
   assert.equal(stats.versionMismatch, 1);
-  assert.equal(store.archives.length, 0, '版本变了就不许调 archive');
-  const op = db.prepare("SELECT status, last_error FROM pending_ops WHERE kind='split_item'").get();
-  assert.equal(op.status, 'dead');
-  assert.equal(op.last_error, 'text_version_mismatch');
+  assert.equal(stats.pendingAfter, 1, 'F3：拆中改正文回 pending，不判 dead');
+  assert.equal(store.archives.length, 0, '原条不许 archive');
+  const op = db.prepare("SELECT status, attempts, last_error FROM pending_ops WHERE kind='split_item'").get();
+  assert.equal(op.status, 'pending');
+  assert.equal(Number(op.attempts), 1, '回队算一次尝试');
+  assert.equal(op.last_error, 'text_changed_during_split');
   assert.match(logs.join('\n'), /text_changed_during_split db_len=\d+ split_len=\d+ db_sha1=[0-9a-f]{40} split_sha1=[0-9a-f]{40}/);
   db.close();
 });
 
-test('③ 入口版本不一致：payload.text 与库里正文对不上，直接 dead，不叫模型', async () => {
+test('③ 入口版本不一致且库里正文已缩短：done source_shrunk，不叫模型', async () => {
   const { db } = tmpDb();
   const dbText = `${S1}${S2}`;
   const oldText = `${S1}${S2}旧版多出来的一段`;
@@ -209,11 +211,12 @@ test('③ 入口版本不一致：payload.text 与库里正文对不上，直接
   const stats = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200, log: (line) => logs.push(line) });
 
   assert.equal(llm.calls.length, 0, '版本对不上就不拆，不花模型调用');
-  assert.equal(stats.versionMismatch, 1);
+  assert.equal(stats.versionMismatch, 0, 'F3：入口版本不符且已缩短，不算 versionMismatch');
+  assert.equal(stats.skipped, 1);
   assert.equal(stats.archived, 0);
   const op = db.prepare("SELECT status, last_error FROM pending_ops WHERE kind='split_item'").get();
-  assert.equal(op.status, 'dead');
-  assert.equal(op.last_error, 'text_version_mismatch');
+  assert.equal(op.status, 'done');
+  assert.equal(op.last_error, 'source_shrunk');
   assert.match(logs.join('\n'), /op=1 text_version_mismatch payload_len=\d+ db_len=\d+ payload_sha1=[0-9a-f]{40} db_sha1=[0-9a-f]{40}/);
   db.close();
 });

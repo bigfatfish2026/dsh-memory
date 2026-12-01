@@ -246,3 +246,39 @@ test('all_ops_invalid：原因写 last_error，下一轮 prompt 带 feedback，5
   assert.match(String(row.last_error), /^all_ops_invalid: /, '判死也保留原因');
   assert.equal(env.llm.calls.length, 5, '每轮一次，不原地重问');
 });
+
+/**
+ * 2026-12-01 t-mx445iwq-lonb（F2）：流挂住 → 空闲超时收工。
+ * op 回 pending（attempts=1）、last_error 以 llm_timeout 开头；不原地重问。
+ */
+test('merge 流挂住：空闲超时 → 回 pending attempts=1，last_error=llm_timeout', async () => {
+  const env = makeEnv([brokenChunks]);
+  env.cfg.pipeline.llmIdleTimeoutMs = 40;
+  env.cfg.pipeline.llmCallTimeoutMs = 5000;
+  // 先吐一块再永远挂住：只有空闲超时能抓住，总长还没到。
+  env.llm.stream = () => {
+    env.llm.calls.push(1);
+    return {
+      [Symbol.asyncIterator]() {
+        let first = true;
+        return {
+          async next() {
+            if (first) { first = false; return { done: false, value: { type: 'text-delta', text: '不是 JSON' } }; }
+            return new Promise(() => {});
+          },
+          async return() { return { done: true, value: undefined }; },
+        };
+      },
+    };
+  };
+  const started = Date.now();
+  await env.sleep.sleepPass({});
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, `空闲超时应尽快收工，实测 ${elapsed}ms`);
+  assert.equal(env.llm.calls.length, 1, '超时不原地重问');
+  const [row] = mergeRows(env.db);
+  assert.equal(row.status, 'pending');
+  assert.equal(Number(row.attempts), 1, '走原 attempts 账');
+  assert.match(String(row.last_error), /^llm_timeout /, 'last_error 以 llm_timeout 开头');
+  assert.match(sleepLog(env.cfg), /\[curate\] FAIL .*kind=llm_timeout/, '池日志认 llm_timeout');
+});

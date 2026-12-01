@@ -218,3 +218,33 @@ test('版本不符但仍超长：按库里新正文拆，payload.text 已刷新�
   assert.equal(Number(rows[0].attempts), 0, '版本刷新不是模型失败，attempts 不涨');
   assert.equal(JSON.parse(rows[0].payload_json).text, newText, 'payload.text 已刷成新正文');
 });
+
+test('split 超时：流挂住 → last_error=llm_timeout，走原 attempts 账', async () => {
+  const { dbPath, db } = tmpDb();
+  const llm = {
+    stream() {
+      return {
+        [Symbol.asyncIterator]() {
+          let first = true;
+          return {
+            async next() {
+              if (first) { first = false; return { done: false, value: { type: 'text-delta', text: '不是 JSON' } }; }
+              return new Promise(() => {});
+            },
+            async return() { return { done: true, value: undefined }; },
+          };
+        },
+      };
+    },
+  };
+  const started = Date.now();
+  const result = await split({ sourceId: 'm_timeout', text: SRC, db, llm, llmIdleTimeoutMs: 40, llmCallTimeoutMs: 5000 });
+  assert.equal(result, undefined);
+  assert.ok(Date.now() - started < 1500, '空闲超时后收工');
+  const rows = rowsOf(dbPath);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'pending');
+  assert.equal(Number(rows[0].attempts), 1, '超时走原 attempts 账');
+  assert.match(String(rows[0].last_error), /^llm_timeout/, 'last_error 记 llm_timeout');
+  db.close();
+});

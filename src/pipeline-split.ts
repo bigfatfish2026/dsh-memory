@@ -153,6 +153,9 @@ export interface SplitConsumeOpts {
    * 'on' 真出口。默认 'off'，由主会话观察 dry 日志后再切 on。
    */
   unsplittableExit?: 'off' | 'dry' | 'on';
+  /** F2：LLM 流空闲超时 / 总时长兜底（毫秒），透传给 split()。 */
+  llmIdleTimeoutMs?: number;
+  llmCallTimeoutMs?: number;
 }
 
 /**
@@ -712,6 +715,8 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
     verdictCache = null,
     verdictCacheQuiet = false,
     unsplittableExit = 'off',
+    llmIdleTimeoutMs = 0,
+    llmCallTimeoutMs = 0,
   } = opts;
   const stats: SplitStats = {
     scanned: 0, tried: 0, unavailable: 0, unavoidable: 0, archived: 0,
@@ -973,6 +978,9 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
             lintReviewTimeoutMs,
             signalsStrict,
             log,
+            // 0 = 不传，split() 里退回默认 300s / 1800s。
+            ...(Number(llmIdleTimeoutMs) > 0 ? { llmIdleTimeoutMs: Number(llmIdleTimeoutMs) } : {}),
+            ...(Number(llmCallTimeoutMs) > 0 ? { llmCallTimeoutMs: Number(llmCallTimeoutMs) } : {}),
           });
         } catch (err) {
           error = err;

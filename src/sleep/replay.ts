@@ -176,6 +176,8 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
             // lint 两级复核：默认开；false 走旧逻辑
             lintReview: cfg.pipeline?.lintReview !== false,
             lintReviewTimeoutMs: cfg.pipeline?.lintReviewTimeoutMs,
+            llmIdleTimeoutMs: cfg.pipeline?.llmIdleTimeoutMs,
+            llmCallTimeoutMs: cfg.pipeline?.llmCallTimeoutMs,
             onFail: (line: string) => { summary = line; },
           });
         } catch (error) {

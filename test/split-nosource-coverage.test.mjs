@@ -237,7 +237,8 @@ test('② 补扫扫不到新活就停；maxPasses 硬顶，不死等', async () 
 
 test('③ 分类计数与构造数据一致，且能和 pending_ops 的 done/dead/pending 对上', async () => {
   const { db } = tmpDb();
-  // 六条活：落库 2（有原条 1 + 无原条 1）、全判重 1、跳过 1、版本不符 1、覆盖未过 1
+  // 六条活：落库 2（有原条 1 + 无原条 1）、全判重 1、跳过 2（没正文 1 + 正文已缩短 1）、覆盖未过 1
+  // 2026-12-01 F3：入口版本不符但库里正文已 ≤maxChars → done source_shrunk（算跳过，不算版本不符）
   // 正文都带数字坐标，免得被 text-lint 的 too_short 打回（那是另一条链的测试）
   const OK = '早上八点小林抄机房温湿度，读数 23 度、41%。下午两点复核数字没变，风扇 1200 转。';
   const VER_DB = '库里这版正文讲的是别的事，读数 18 度。第二句用来凑两段，转速 900 转。';
@@ -281,23 +282,23 @@ test('③ 分类计数与构造数据一致，且能和 pending_ops 的 done/dea
   assert.equal(stats.scanned, 6);
   assert.equal(stats.succeeded, 2, `落库的：m_ok 归档 + 无原条那条，实测 ${stats.succeeded}\n${logs.join('\n')}`);
   assert.equal(stats.dedupedOnly, 1, '全判重且库里有承接');
-  assert.equal(stats.skipped, 1, `没 id 没正文，实测 ${stats.skipped}\n${logs.join('\n')}`);
-  assert.equal(stats.versionMismatch, 1);
+  assert.equal(stats.skipped, 2, `没正文 + 正文已缩短（source_shrunk），实测 ${stats.skipped}\n${logs.join('\n')}`);
+  assert.equal(stats.versionMismatch, 0, '入口版本不符改走 source_shrunk，不再进 versionMismatch');
   assert.equal(stats.coverageBlocked, 1);
   assert.equal(stats.pendingAfter, 0);
   assert.equal(stats.unavoidable, 0);
   assert.equal(stats.inflateDead, 0);
-  assert.equal(stats.failed, 2, '失败只数真失败：版本不符 + 覆盖未过');
+  assert.equal(stats.failed, 1, '失败只数真失败：覆盖未过');
 
-  // 库口径：done = 落库 + 全判重 + 跳过；dead = 版本不符 + 覆盖未过
-  assert.equal(byState.done, 4);
-  assert.equal(byState.dead, 2);
+  // 库口径：done = 落库 + 全判重 + 跳过；dead = 覆盖未过
+  assert.equal(byState.done, 5);
+  assert.equal(byState.dead, 1);
   assert.equal(byState.pending, undefined);
 
   const sum = stats.succeeded + stats.dedupedOnly + stats.skipped + stats.pendingAfter
     + stats.versionMismatch + stats.coverageBlocked + stats.unavoidable + stats.inflateDead;
   assert.equal(sum, stats.scanned, '每条 op 恰好一类，相加等于 scanned');
   const logLine = logs.find((line) => line.includes('[split] 并发')) || '';
-  assert.match(logLine, /条 6 落库 2 全判重 1 跳过 1 回队 0（含不可拆 0） 版本不符 1 覆盖未过 1 判死 0 预检落死 0 失败 2 分类合计 6/);
+  assert.match(logLine, /条 6 落库 2 全判重 1 跳过 2 回队 0（含不可拆 0） 版本不符 0 覆盖未过 1 判死 0 预检落死 0 不可拆出口 landed 0 keep 0 判重 0 lint死 0 失败 1 分类合计 6/);
   assert.doesNotMatch(logs.join('\n'), /分类合计 \d+ 与条 \d+ 不符/);
 });

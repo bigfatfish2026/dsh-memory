@@ -220,6 +220,9 @@ async function organizePassAgent({ dryRun = false } = {}) {
           // lint 两级复核：默认开；false 走旧逻辑
           lintReview: cfg.pipeline?.lintReview !== false,
           lintReviewTimeoutMs: cfg.pipeline?.lintReviewTimeoutMs,
+          // F2：流空闲 300s / 总长 1800s 兜底（配置可覆盖）。
+          llmIdleTimeoutMs: cfg.pipeline?.llmIdleTimeoutMs,
+          llmCallTimeoutMs: cfg.pipeline?.llmCallTimeoutMs,
           // 失败摘要（finish/usage/两通道前 160 字）带回来写进 pending_ops.last_error
           onFail: (summary: string, kind: string) => { box.summary = summary; box.kind = kind; },
         });
@@ -263,7 +266,8 @@ async function organizePassAgent({ dryRun = false } = {}) {
       // 三种失败分开记因：空响应 / 思考吃光预算 / 解析失败，账本里一眼分得清（t-fix-quality）
       const reasonKind = got?.kind === 'empty'
         ? 'empty_response'
-        : got?.kind === 'reasoning_exhausted' ? 'reasoning_exhausted' : 'parse_fail';
+        : got?.kind === 'reasoning_exhausted' ? 'reasoning_exhausted'
+          : got?.kind === 'timeout' ? 'llm_timeout' : 'parse_fail';
       if (reasonKind === 'empty_response') out.empty += 1;
       else if (reasonKind === 'reasoning_exhausted') out.reasoningExhausted += 1;
       else out.parseFail += 1;

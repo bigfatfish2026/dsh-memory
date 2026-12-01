@@ -312,6 +312,8 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
           unsplittableExit: cfg.pipeline?.unsplittableExit === 'on'
             ? 'on'
             : (cfg.pipeline?.unsplittableExit === 'dry' ? 'dry' : 'off'),
+          llmIdleTimeoutMs: cfg.pipeline?.llmIdleTimeoutMs,
+          llmCallTimeoutMs: cfg.pipeline?.llmCallTimeoutMs,
         } as unknown as Parameters<typeof consumeSplitOpsWithRecheck>[0]);
         curateStats.split = {
           scanned: sv.scanned, inserted: sv.inserted, deduped: sv.deduped, archived: sv.archived,
