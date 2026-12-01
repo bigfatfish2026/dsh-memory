@@ -178,6 +178,9 @@ export async function assertWriteAllowed(
     model: cfg.model,
     // 2026-11-14：不再传 maxTokens（dedupeMaxTokens 配置口子已删）
     threshold: Number(cfg.pipeline?.writeGateThreshold ?? 0.9),
+    // F2：dedupe 的流超时（配置可覆盖，未配则 dedupe() 内部用 300s / 1800s）。
+    llmIdleTimeoutMs: cfg.pipeline?.llmIdleTimeoutMs,
+    llmCallTimeoutMs: cfg.pipeline?.llmCallTimeoutMs,
     vector: opts.vector instanceof Float32Array ? opts.vector : (opts.vector ? Float32Array.from(opts.vector) : undefined),
     excludeIds: Array.isArray(opts.excludeIds) ? opts.excludeIds.map(String) : [],
     embed: async (text: string) => (await state.embedTexts([text]))[0],

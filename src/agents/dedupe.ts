@@ -20,6 +20,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { findCandidates, judge } from '../write-gate.js';
 import type { CandidateHints, GateStore, GateVerdict, KnnFn } from '../write-gate.js';
 import { maxTokensOption } from '../llm-params.js';
+import { withStreamTimeout, DEFAULT_LLM_IDLE_TIMEOUT_MS, DEFAULT_LLM_CALL_TIMEOUT_MS } from '../llm-timeout.js';
 import { SELF_CONTAINED_RULES } from '../lint-prompt.js';
 import { parseJsonLoose } from '../shared/json.js';
 
@@ -89,6 +90,9 @@ export interface DedupeOptions {
   excludeIds?: string[];
   maxTokens?: number;
   diagnostics?: DedupeDiagnosticsLike;
+  /** F2：流空闲超时与总时长兜底（毫秒）；不传用默认 300s / 1800s，0 = 不判。 */
+  llmIdleTimeoutMs?: number;
+  llmCallTimeoutMs?: number;
 }
 
 /** 流式 chunk 的最小面（工具通道 + 正文通道）。 */
@@ -220,7 +224,10 @@ function buildUserPrompt(candidate: DedupeCandidate | null | undefined, recall: 
  * 一次模型调用，双通道取裁决。
  * @returns {Promise<{raw:object, source:'tool'|'text'}|null>} 两条通道都坏就是 null
  */
-async function askVerdict({ llm, provider, model, candidate, recall, log, diagnostics, maxTokens = 0 }: {
+async function askVerdict({
+  llm, provider, model, candidate, recall, log, diagnostics, maxTokens = 0,
+  llmIdleTimeoutMs = DEFAULT_LLM_IDLE_TIMEOUT_MS, llmCallTimeoutMs = DEFAULT_LLM_CALL_TIMEOUT_MS,
+}: {
   llm: DedupeLlmLike | null | undefined;
   provider?: string;
   model?: string;
@@ -229,6 +236,8 @@ async function askVerdict({ llm, provider, model, candidate, recall, log, diagno
   log?: ((line: string) => void) | null;
   diagnostics?: DedupeDiagnosticsLike;
   maxTokens?: number;
+  llmIdleTimeoutMs?: number;
+  llmCallTimeoutMs?: number;
 }): Promise<{ raw: { verdict: string; matchedId: string | null; reason: string }; source: 'tool' | 'text' } | null> {
   if (!llm || typeof llm.stream !== 'function') throw new Error('dedupe: llm 不可用');
   const prompt = buildUserPrompt(candidate, recall);
@@ -249,7 +258,9 @@ async function askVerdict({ llm, provider, model, candidate, recall, log, diagno
   let text = '';
   let complete: string | null = null;
   const partials = new Map<number, ToolPartial>();
-  for await (const chunk of stream) {
+  for await (const chunk of withStreamTimeout<DedupeStreamChunk>(stream, {
+    idleMs: llmIdleTimeoutMs, totalMs: llmCallTimeoutMs, label: 'dedupe',
+  })) {
     if (chunk?.type === 'text-delta') {
       text += chunk.text ?? '';
     } else if (chunk?.type === 'tool-call-delta') {
@@ -321,6 +332,8 @@ export async function dedupe(opts: DedupeOptions = {}): Promise<DedupeResult | u
   const {
     target, candidate, llm, provider, model, log,
     threshold = 0.98, k = 10, vector, embed, knn, excludeIds, maxTokens = 0,
+    llmIdleTimeoutMs = DEFAULT_LLM_IDLE_TIMEOUT_MS,
+    llmCallTimeoutMs = DEFAULT_LLM_CALL_TIMEOUT_MS,
   } = opts;
   // 未决时把「哪个通道、模型原文前 120 字符」带回去：调用方写日志 / 落 pending payload 都用这一份。
   const diagnostics: DedupeDiagnosticsLike & { attempts: DedupeAttemptNote[] } = opts.diagnostics && typeof opts.diagnostics === 'object' ? opts.diagnostics as DedupeDiagnosticsLike & { attempts: DedupeAttemptNote[] } : {} as DedupeDiagnosticsLike & { attempts: DedupeAttemptNote[] };
@@ -356,6 +369,8 @@ export async function dedupe(opts: DedupeOptions = {}): Promise<DedupeResult | u
               log,
               diagnostics,
               maxTokens,
+              llmIdleTimeoutMs,
+              llmCallTimeoutMs,
             });
             if (!answer) {
               const error = new Error('双通道都没拿到裁决') as Error & { code?: string };
@@ -381,7 +396,10 @@ export async function dedupe(opts: DedupeOptions = {}): Promise<DedupeResult | u
   }
 
   const last = diagnostics.attempts[diagnostics.attempts.length - 1] || {};
-  diagnostics.lastError = (lastError as { message?: string } | null | undefined)?.message || '';
+  // F2：超时在 last_error 里可 grep（llm_timeout:…），写库闸据此回队、attempts 照原账走。
+  const lastMessage = (lastError as { message?: string } | null | undefined)?.message || '';
+  const timedOut = String((lastError as { code?: unknown } | null)?.code || '') === 'LLM_TIMEOUT';
+  diagnostics.lastError = timedOut ? `llm_timeout: ${lastMessage}` : lastMessage;
   log?.(
     `dedupe: 连续 2 次没拿到裁决，交上层落 pending（source=${last.source || '-'}` +
       ` raw=${JSON.stringify(last.rawHead || '')} err=${(lastError as { message?: string } | null | undefined)?.message || '未知'}）`,

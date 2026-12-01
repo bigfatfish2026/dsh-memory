@@ -16,6 +16,7 @@ import { sha1Hex } from '../fingerprint.js';
 import { parseJsonLoose } from '../shared/json.js';
 import { normalizeText } from '../write-gate.js';
 import { maxTokensOption } from '../llm-params.js';
+import { withStreamTimeout, DEFAULT_LLM_IDLE_TIMEOUT_MS, DEFAULT_LLM_CALL_TIMEOUT_MS } from '../llm-timeout.js';
 import { lintMemoryText } from '../text-lint.js';
 import { SELF_CONTAINED_RULES, MERGE_RULES } from '../lint-prompt.js';
 import { recordLintRejects } from '../lint-reject.js';
@@ -103,7 +104,7 @@ interface MergeTraceLike {
 /** askOps 的结构化结果（ok=false 时带原因，不再用 null 糊掉）。 */
 export type AskOpsResult =
   | { ok: true; ops: MergeOp[]; source: 'tool' | 'text'; trace: MergeTrace }
-  | { ok: false; kind: 'empty' | 'reasoning_exhausted' | 'parse_fail' | 'call_fail'; trace: MergeTrace };
+  | { ok: false; kind: 'empty' | 'reasoning_exhausted' | 'parse_fail' | 'call_fail' | 'timeout'; trace: MergeTrace };
 
 /** 一批里的一条记忆。 */
 export interface MergeItem {
@@ -140,6 +141,9 @@ export interface MergeOptions {
   lintReviewTimeoutMs?: number;
   /** F3：上一轮 all_ops_invalid 的具体原因，拼在 prompt 末尾当 feedback。 */
   feedback?: string;
+  /** F2：流空闲超时与总时长兜底（毫秒）；不传用默认 300s / 1800s，0 = 不判。 */
+  llmIdleTimeoutMs?: number;
+  llmCallTimeoutMs?: number;
 }
 
 /** merge() 的产物。 */
@@ -587,6 +591,8 @@ export function reasoningTokenCountOf(chunk: MergeStreamChunk): number | null {
 async function askOps({
   llm, provider, model, items, candidates, groups = null, clusterId,
   maxTokens = 0, log, feedback = '',
+  llmIdleTimeoutMs = DEFAULT_LLM_IDLE_TIMEOUT_MS,
+  llmCallTimeoutMs = DEFAULT_LLM_CALL_TIMEOUT_MS,
 }: {
   llm?: LlmServiceLike | null;
   provider?: string;
@@ -598,6 +604,8 @@ async function askOps({
   maxTokens?: number;
   log?: (line: string) => void;
   feedback?: string;
+  llmIdleTimeoutMs?: number;
+  llmCallTimeoutMs?: number;
 }): Promise<AskOpsResult> {
   if (!llm || typeof llm.stream !== 'function') throw new Error('merge: llm 不可用');
   // groups 必须往下传：合批包的组边界与「不许跨组」提示全靠 buildMergePrompt 看见它才拼（2026-11-24 t-mwufb72h-sktx）
@@ -627,7 +635,9 @@ async function askOps({
   // text/partials 这时已经收全，不能丢：记下错误继续走下面的两通道解析，解不出来才原样抛回上层。
   let streamError: (Error & { trace?: MergeTrace }) | null = null;
   try {
-    for await (const chunk of stream) {
+    for await (const chunk of withStreamTimeout<MergeStreamChunk>(stream, {
+      idleMs: llmIdleTimeoutMs, totalMs: llmCallTimeoutMs, label: 'merge',
+    })) {
       if (chunk?.type === 'reasoning-delta') {
         reasoningChars += String(chunk.text ?? '').length;
       } else if (chunk?.type === 'text-delta') {
@@ -739,6 +749,8 @@ export async function merge(opts: MergeOptions = {}): Promise<MergeResult | unde
     lintReview = true,
     lintReviewTimeoutMs = 0,
     feedback: initialFeedback = '',
+    llmIdleTimeoutMs = DEFAULT_LLM_IDLE_TIMEOUT_MS,
+    llmCallTimeoutMs = DEFAULT_LLM_CALL_TIMEOUT_MS,
   } = opts;
   if (!Array.isArray(items) || items.length === 0) throw new Error('merge: items 为空');
 
@@ -767,11 +779,15 @@ export async function merge(opts: MergeOptions = {}): Promise<MergeResult | unde
     try {
       got = await askOps({
         llm, provider, model, items, candidates, groups, clusterId, maxTokens, log, feedback,
+        llmIdleTimeoutMs, llmCallTimeoutMs,
       });
     } catch (error) {
+      // F2：超时单独记 kind='timeout'；跟 call_fail 一样不原地重问（服务/流的问题，
+      // 立刻重打只会再等一个超时），交上层回 pending、attempts+1，到 5 次 dead。
+      const timedOut = String((error as { code?: unknown } | null)?.code || '') === 'LLM_TIMEOUT';
       got = {
         ok: false,
-        kind: 'call_fail',
+        kind: timedOut ? 'timeout' : 'call_fail',
         // askOps 在流错误时把已收到的原文挂在 error.trace 上，这里别再造一个空 trace 丢掉
         trace: (error as { trace?: MergeTrace } | null)?.trace
           ?? { finishReason: 'error', completionTokens: null, toolRaw: '', textRaw: '', errors: [`call:${(error as Error)?.message || error}`] } as MergeTrace,
@@ -845,7 +861,7 @@ export async function merge(opts: MergeOptions = {}): Promise<MergeResult | unde
     // 重试仍是同一份 prompt。重试成就算「重试后成功」（retries.<kind>=1），两轮都拿不到才交上层
     // 落 pending_ops（attempts+1），下一轮照原样再问。调用失败（call_fail）不原地重试：
     // 那是服务/宿主抖动，立刻重打只会再多失败一次。
-    if (got.kind !== 'call_fail' && retriedKinds.size === 0) {
+    if (got.kind !== 'call_fail' && got.kind !== 'timeout' && retriedKinds.size === 0) {
       retriedKinds.add(got.kind);
       log?.(`[merge] retry reason=${got.kind} batch=${batch} n=${items.length} attempt=${calls} 同批同输入重问 1 次 raw200=${rawHeadOf(got.trace)}`);
       continue;

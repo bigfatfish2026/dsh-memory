@@ -24,6 +24,7 @@ import { normalizeText } from '../write-gate.js';
 import { parseJsonLoose } from '../shared/json.js';
 import { enqueue, markOp } from '../ingest-index.js';
 import { maxTokensOption } from '../llm-params.js';
+import { withStreamTimeout, DEFAULT_LLM_IDLE_TIMEOUT_MS, DEFAULT_LLM_CALL_TIMEOUT_MS } from '../llm-timeout.js';
 import { lintItems } from '../text-lint.js';
 import { SELF_CONTAINED_RULES, SPLIT_RULES } from '../lint-prompt.js';
 import { recordLintRejects } from '../lint-reject.js';
@@ -131,6 +132,8 @@ interface AskPartsArgs {
   feedback: string;
   log?: ((line: string) => void) | null;
   maxTokens?: number;
+  llmIdleTimeoutMs?: number;
+  llmCallTimeoutMs?: number;
 }
 
 /** 一次 lint 复核重切之间共享的账。 */
@@ -216,6 +219,9 @@ export interface SplitOptions {
   lintReviewTimeoutMs?: number;
   /** 阶段二开关（pipeline.splitSignalsStrict，默认 false）：打开才把段级信号当硬拒。 */
   signalsStrict?: boolean;
+  /** F2：流空闲超时与总时长兜底（毫秒）；不传用默认 300s / 1800s，0 = 不判。 */
+  llmIdleTimeoutMs?: number;
+  llmCallTimeoutMs?: number;
 }
 
 /** split() 的产物：通过校验的段与字数账。 */
@@ -776,7 +782,10 @@ export function buildSplitPrompt({ sourceId = '', type = '', ts = '', text = '',
  * 一次模型调用，双通道取切分方案。
  * @returns {Promise<{cuts:Array, offsets:Array, unavoidable:boolean, reason:string, source:'tool'|'text'}|null>}
  */
-async function askParts({ llm, provider, model, sourceId, type, ts, text, feedback, log, maxTokens = 0 }: AskPartsArgs): Promise<(SplitCuts & { source: 'tool' | 'text' }) | null> {
+async function askParts({
+  llm, provider, model, sourceId, type, ts, text, feedback, log, maxTokens = 0,
+  llmIdleTimeoutMs = DEFAULT_LLM_IDLE_TIMEOUT_MS, llmCallTimeoutMs = DEFAULT_LLM_CALL_TIMEOUT_MS,
+}: AskPartsArgs): Promise<(SplitCuts & { source: 'tool' | 'text' }) | null> {
   if (!llm || typeof llm.stream !== 'function') throw new Error('split: llm 不可用');
   const prompt = buildSplitPrompt({ sourceId, type, ts, text, feedback });
   const stream = (llm.stream as (options: Record<string, unknown>) => AsyncIterable<SplitStreamChunk>)({
@@ -796,7 +805,9 @@ async function askParts({ llm, provider, model, sourceId, type, ts, text, feedba
   let body = '';
   let complete = null;
   const partials = new Map();
-  for await (const chunk of stream) {
+  for await (const chunk of withStreamTimeout<SplitStreamChunk>(stream, {
+    idleMs: llmIdleTimeoutMs, totalMs: llmCallTimeoutMs, label: 'split',
+  })) {
     if (chunk?.type === 'text-delta') {
       body += chunk.text ?? '';
     } else if (chunk?.type === 'tool-call-delta') {
@@ -1090,6 +1101,8 @@ export async function split(opts: SplitOptions = {}): Promise<SplitResult | unde
     lintReviewTimeoutMs = 0,
     // 段级信号是否硬拒（pipeline.splitSignalsStrict）；默认 false = 只记
     signalsStrict = false,
+    llmIdleTimeoutMs = DEFAULT_LLM_IDLE_TIMEOUT_MS,
+    llmCallTimeoutMs = DEFAULT_LLM_CALL_TIMEOUT_MS,
   } = opts;
   const source = String(text ?? '').trim();
   if (!source) throw new Error('split: text 为空');
@@ -1128,9 +1141,13 @@ export async function split(opts: SplitOptions = {}): Promise<SplitResult | unde
   for (let round = 1; ; round += 1) {
     let answer = null;
     try {
-      answer = await askParts({ llm, provider, model, sourceId, type, ts, text: source, feedback, log, maxTokens });
+      answer = await askParts({
+        llm, provider, model, sourceId, type, ts, text: source, feedback, log, maxTokens,
+        llmIdleTimeoutMs, llmCallTimeoutMs,
+      });
     } catch (error) {
-      lastReason = 'call_fail';
+      // F2：超时单独记，last_error 一看就是 llm_timeout；attempts 仍走原账。
+      lastReason = String((error as { code?: unknown } | null)?.code || '') === 'LLM_TIMEOUT' ? 'llm_timeout' : 'call_fail';
       lastHint = String((error && (error as Error).message) || error).slice(0, 120);
       log?.(`[split] 第 ${round} 轮调用失败：${lastHint}`);
       answer = null;
@@ -1207,7 +1224,8 @@ export async function split(opts: SplitOptions = {}): Promise<SplitResult | unde
         continue;
       }
     } else {
-      lastReason = lastReason === 'call_fail' ? 'call_fail' : 'parse_fail';
+      // 调用失败/超时不要被「没解析出 JSON」覆盖：last_error 要能分清原因。
+      lastReason = lastReason === 'call_fail' || lastReason === 'llm_timeout' ? lastReason : 'parse_fail';
       feedback = '上一条不是可解析的 JSON，只输出 {"cuts":["原文里的定位串"]}，不许输出正文';
       log?.(`[split] item=${sourceId} 第 ${round} 轮双通道都没出 JSON，重试`);
     }
