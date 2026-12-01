@@ -507,11 +507,13 @@ function recallQueries(transcript: string): string[] {
  * @param {object} cfg 插件配置
  * @param {object|null} [session] 触发整理的会话，窗口从它的 tokenMeter 投影里取
  */
-async function pickExisting(store: ConsolidateStore, transcript: string, ctx: ConsolidateCtx, cfg: ConsolidateCfg, session: unknown = null): Promise<{ texts: string[]; source: string }> {
+export async function pickExisting(store: ConsolidateStore, transcript: string, ctx: ConsolidateCtx, cfg: ConsolidateCfg, session: unknown = null): Promise<{ texts: string[]; source: string }> {
   const { window, budget } = promptBudgetOf(ctx, cfg, { reserveRatio: 0.3, session });
   const shell = estimateTextTokens(transcript) + CONSOLIDATE_PROMPT_SHELL_TOKENS;
   const tokenBudget = window ? Math.max(0, budget - shell) : Infinity;
-  const listTexts = typeof store.listTexts === 'function' ? store.listTexts : () => [];
+  // 必须包成箭头再调：store.listTexts 依赖 this.#state，摘出来直接当函数调用会丢 this，
+  // 读私有字段当场 TypeError（2026-11-30 的 #state 崩）。空实现也要是函数。
+  const listTexts = typeof store.listTexts === 'function' ? () => store.listTexts() : () => [];
   const pack = (texts: Array<string | { text?: unknown }> | null | undefined): string[] => {
     const clean = (texts || []).map((t) => String(typeof t === 'string' ? t : t?.text || '').trim()).filter(Boolean);
     return packByTokens(clean, { budget: tokenBudget, textOf: (t) => t, overhead: 8 }).picked;
