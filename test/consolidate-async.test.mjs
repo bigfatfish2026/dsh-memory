@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { setupConsolidate } from '../lib/consolidate.js';
+import { setupConsolidate, pickExisting } from '../lib/consolidate.js';
 
 /**
  * 2026-11-13：压缩前整理改异步（方案 A）。
@@ -227,4 +227,47 @@ test('整理自己发起的模型调用不会再触发一轮整理（purpose 挡
   const logText = readLog(cfg);
   assert.equal((logText.match(/整理输入/g) || []).length, 1, '只该有一轮真整理');
   assert.doesNotMatch(logText, /整理跳过/, '整理自己的调用应被 purpose 挡在 shouldRun，不该走到 inFlight');
+});
+
+/**
+ * 2026-12-01 t-mx445iwq-lonb（F4）：listTexts 必须用箭头包着调。
+ *
+ * store 的方法读私有字段（真实 MemoryStore 的 #state），摘出来直接当函数调用会丢 this，
+ * 抛 TypeError 后整段整理跟着崩。三种路径都要退到 recent 且不崩：
+ * 没有 recall、recall 返回空、recall 抛错。
+ */
+class PrivateStateStore {
+  #state;
+
+  constructor(texts) {
+    this.#state = texts;
+  }
+
+  listTexts() {
+    return this.#state.filter(Boolean);
+  }
+}
+
+test('listTexts 带 #state：没有 recall 时退 recent，不丢 this', async () => {
+  const store = new PrivateStateStore(['第一条', '第二条']);
+  const got = await pickExisting(store, '随便一段对话', null, {});
+  assert.deepEqual(got.texts, ['第二条', '第一条'], 'recent 是倒序');
+  assert.match(got.source, /^recent 2 条/);
+});
+
+test('listTexts 带 #state：recall 返回空也退 recent，不崩', async () => {
+  const store = new PrivateStateStore(['甲', '乙']);
+  store.recall = async () => [];
+  const got = await pickExisting(store, '随便一段对话', null, {});
+  assert.deepEqual(got.texts, ['乙', '甲']);
+  assert.match(got.source, /^recent 2 条/);
+});
+
+test('listTexts 带 #state：recall 抛错退 recent 并在 source 里留原因', async () => {
+  const store = new PrivateStateStore(['丙']);
+  store.recall = async () => { throw new Error('向量库炸了'); };
+  // 关键词非空才会真走到 recall（召回查询为空的路径根本不调它）
+  const got = await pickExisting(store, 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu', null, {});
+  assert.deepEqual(got.texts, ['丙']);
+  assert.match(got.source, /recent（召回失败：向量库炸了）/);
 });
