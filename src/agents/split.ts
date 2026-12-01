@@ -838,6 +838,18 @@ async function askParts({ llm, provider, model, sourceId, type, ts, text, feedba
   return null;
 }
 
+/** 读同一条 split_item 的旧 payload（回队时合并用）；表不在/JSON 坏一律当空对象。 */
+function priorSplitPayload(db: DatabaseSync, sourceId: unknown): Row {
+  try {
+    const row = db.prepare("SELECT payload_json FROM pending_ops WHERE kind = 'split_item' AND dedupe_key = ?")
+      .get(String(sourceId)) as { payload_json?: string } | undefined;
+    const parsed = row?.payload_json ? JSON.parse(row.payload_json) : null;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Row : {};
+  } catch {
+    return {};
+  }
+}
+
 /**
  * 一条超长记忆的拆分失败：落 pending_ops(kind='split_item')，按 1/5/15 分钟退避，
  * attempts 到 MAX_ATTEMPTS 转 dead。原文一个字都不动。
@@ -854,10 +866,20 @@ export function recordSplitFailure(db: DatabaseSync | null, { sourceId, text = '
     return null;
   }
   try {
+    // 回队是「更新失败账」，不是「重新入队」：入队时的 scope/tags/entities/op/batch/ids 都还在
+    // 原 payload 里，整份重写会把它们丢掉，source_id 还会被改写成队列键（split:<sha1>），
+    // 消费端 partSourceOf 于是拼出 sleep:split:split:<sha1>（2026-12-01 F0）。
+    const old = priorSplitPayload(db, sourceId);
+    // 队列键不是 memories.id：老 payload 明确记着 source_id='' 就保持空。老行没有这个字段时，
+    // 只有 shape 像 split:<16 hex> 的键才按队列键处理，记忆 id 原样保留。
+    const payloadSourceId = old.source_id !== undefined
+      ? String(old.source_id)
+      : (/^split:[0-9a-f]{16}$/.test(String(sourceId)) ? '' : String(sourceId));
     const row = enqueue(db, 'split_item', String(sourceId), {
-      source_id: String(sourceId),
+      ...old,
+      source_id: payloadSourceId,
       text: String(text ?? ''),
-      type: String(type ?? ''),
+      type: String(type || old.type || ''),
       length: String(text ?? '').length,
       reason: String(reason).slice(0, 160),
       attempt: Number(attempt) || 0,

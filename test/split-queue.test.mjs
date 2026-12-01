@@ -18,6 +18,9 @@ import { createStore, registerStoreTools } from '../lib/store.js';
 import { setupSleep } from '../lib/sleep.js';
 import { setupConsolidate } from '../lib/consolidate.js';
 import { needsSplitText, previewClampText, MEMORY_TEXT_MAX } from '../lib/text-limit.js';
+import { recordSplitFailure } from '../lib/agents/split.js';
+import { enqueue } from '../lib/ingest-index.js';
+import { FIX_SQL } from '../scripts/fix-split-payload-source-id.mjs';
 
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
@@ -248,4 +251,74 @@ test('memory_save 工具：超长不再退回，入队拆分且原文一字不�
   assert.equal(payload.batch, 'memory_save');
   assert.deepEqual(payload.tags, ['infra']);
   assert.equal(count(dbPath, 'SELECT count(*) AS n FROM memories'), 1);
+});
+
+/**
+ * 2026-12-01 t-mx445iwq-lonb（F0）：recordSplitFailure 回队时合并原 payload。
+ *
+ * 旧版整份重写：scope/tags/entities/op/batch 全丢，source_id 被改写成队列键
+ * split:<sha1>，消费端于是拼出 sleep:split:split:…。现在只覆盖失败相关字段。
+ */
+test('recordSplitFailure 回队保留 scope/tags/op/batch，队列键不写回 source_id', () => {
+  const { store } = makeStore();
+  const db = store.db();
+  const key = 'split:0123456789abcdef';
+  const old = {
+    source_id: '',
+    text: '旧正文',
+    tags: ['infra', 'unsplit'],
+    entities: ['树莓派'],
+    op: 'add',
+    batch: 'sleep:merge',
+    scope: 'session:abc',
+    type: 'world',
+    length: 3,
+    reason: 'over_max',
+  };
+  enqueue(db, 'split_item', key, old, { now: 1 });
+  const row = recordSplitFailure(db, {
+    sourceId: key,
+    text: '新正文',
+    type: '',
+    reason: 'precheck_unavoidable: 正文中没有合法切点',
+    attempt: 0,
+    countAttempt: false,
+    now: 2,
+  });
+  assert.equal(row?.status, 'pending');
+  const got = JSON.parse(db.prepare("SELECT payload_json FROM pending_ops WHERE kind='split_item' AND dedupe_key=?").get(key).payload_json);
+  assert.equal(got.source_id, '', '队列键不许冒充 memories.id');
+  assert.deepEqual(got.tags, ['infra', 'unsplit']);
+  assert.deepEqual(got.entities, ['树莓派']);
+  assert.equal(got.op, 'add');
+  assert.equal(got.batch, 'sleep:merge');
+  assert.equal(got.scope, 'session:abc');
+  assert.equal(got.text, '新正文', '失败相关字段照常刷新');
+  assert.equal(got.reason, 'precheck_unavoidable: 正文中没有合法切点');
+  db.close();
+});
+
+test('recordSplitFailure 回队：有记忆 id 的来源仍保留原 source_id', () => {
+  const { store } = makeStore();
+  const db = store.db();
+  enqueue(db, 'split_item', 'mem-42', { source_id: 'mem-42', text: '旧', tags: ['t'] }, { now: 1 });
+  recordSplitFailure(db, { sourceId: 'mem-42', text: '旧', type: 'world', reason: 'split_fail', now: 2 });
+  const got = JSON.parse(db.prepare("SELECT payload_json FROM pending_ops WHERE dedupe_key='mem-42'").get().payload_json);
+  assert.equal(got.source_id, 'mem-42');
+  assert.deepEqual(got.tags, ['t']);
+  db.close();
+});
+
+test('存量迁移：只把 source_id 恰等于 dedupe_key 的 split 行改回空串', () => {
+  const { store } = makeStore();
+  const db = store.db();
+  enqueue(db, 'split_item', 'split:aaaaaaaaaaaaaaaa', { source_id: 'split:aaaaaaaaaaaaaaaa', text: '甲' }, { now: 1 });
+  enqueue(db, 'split_item', 'split:bbbbbbbbbbbbbbbb', { source_id: 'mem-9', text: '乙' }, { now: 1 });
+  enqueue(db, 'split_item', 'mem-10', { source_id: 'mem-10', text: '丙' }, { now: 1 });
+  db.prepare(FIX_SQL).run();
+  const payloadOf = (key) => JSON.parse(db.prepare('SELECT payload_json FROM pending_ops WHERE dedupe_key=?').get(key).payload_json);
+  assert.equal(payloadOf('split:aaaaaaaaaaaaaaaa').source_id, '');
+  assert.equal(payloadOf('split:bbbbbbbbbbbbbbbb').source_id, 'mem-9', '不是队列键冒充的不动');
+  assert.equal(payloadOf('mem-10').source_id, 'mem-10', '记忆 id 不动');
+  db.close();
 });
