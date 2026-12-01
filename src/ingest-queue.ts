@@ -217,6 +217,7 @@ export function pendingOpsOps(db: DatabaseSync, { channel, kinds = [], leaseMs =
         payloadJson: row.payload_json as string,
         attempts,
         nextTryAt: Number(row.next_try_at) || 0,
+        lastError: String(row.last_error || ''),
       };
     },
     setDone: (id, { now, message }) => db.prepare(
@@ -765,6 +766,7 @@ export class IngestQueue {
         payloadJson: row.payload_json as string,
         attempts: Number(row.attempts) || 0,
         nextTryAt: Number(row.next_try_at) || 0,
+        lastError: String(row.last_error || ''),
       });
     }
     return out;

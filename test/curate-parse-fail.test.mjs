@@ -83,8 +83,9 @@ function makeEnv(handlers) {
   const calls = [];
   const llm = {
     calls,
-    stream() {
-      calls.push(1);
+    stream(options) {
+      // 记 options：F3 用例要看第二轮 prompt 有没有带 feedback；旧用例只数 length。
+      calls.push(options || 1);
       const handler = handlers[Math.min(calls.length - 1, handlers.length - 1)];
       return (async function* gen() { yield* handler(); })();
     },
@@ -204,4 +205,44 @@ test('失败批下一轮会被重新领出来（可重排，不是静默丢弃�
   assert.equal(Number(second[0].attempts), 2, '第二轮确实被捞起来重试过（attempts 递增）');
   const log = sleepLog(env.cfg);
   assert.match(log, /\[curate\] FAIL .* attempts=2 status=pending 下轮会被重排段领到/, '第二轮的日志照样写清下轮可捞');
+});
+
+/**
+ * 2026-12-01 t-mx445iwq-lonb（F3）：all_ops_invalid 带因重试。
+ * 被校验挡下的原因写进 last_error（计数），下一轮当 feedback 进 prompt；阈值不变，5 次 dead。
+ */
+test('all_ops_invalid：原因写 last_error，下一轮 prompt 带 feedback，5 次判死', async () => {
+  const BAD_OP = {
+    op: 'merge',
+    ids: ['m_a', 'm_b'],
+    text: '树莓派温度 45 度，风扇正常。',
+    evidence: [{ id: 'm_a', quote: '原文里根本没有这句话' }],
+    needsSplit: false,
+    reason: '证据是编的',
+  };
+  const env = makeEnv([() => toolChunks(JSON.stringify({ ops: [BAD_OP] }))]);
+  await env.sleep.sleepPass({});
+
+  let [row] = mergeRows(env.db);
+  assert.equal(row.status, 'pending', '被拒先回 pending');
+  assert.equal(Number(row.attempts), 1);
+  assert.match(String(row.last_error), /^all_ops_invalid: /, 'last_error 带 all_ops_invalid 前缀');
+  assert.match(String(row.last_error), /×\d+/, '带原因计数');
+  assert.equal(env.llm.calls.length, 1);
+
+  // 第二轮：prepare 读 last_error，把原因当 feedback 拼进 prompt
+  await env.sleep.sleepPass({});
+  [row] = mergeRows(env.db);
+  assert.equal(Number(row.attempts), 2);
+  const prompt2 = String(env.llm.calls[1].messages[0].content[0].text || '');
+  assert.match(prompt2, /上一轮提案全部被校验挡下：/, '下一轮 prompt 带上被拒原因');
+  assert.match(prompt2, /事实必须逐字出自 evidence\.quote/, '附上正确写法提示');
+
+  // 阈值不变：第 5 次 dead
+  for (let round = 3; round <= 5; round += 1) await env.sleep.sleepPass({});
+  [row] = mergeRows(env.db);
+  assert.equal(Number(row.attempts), 5);
+  assert.equal(row.status, 'dead');
+  assert.match(String(row.last_error), /^all_ops_invalid: /, '判死也保留原因');
+  assert.equal(env.llm.calls.length, 5, '每轮一次，不原地重问');
 });

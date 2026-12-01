@@ -12,7 +12,7 @@ import { recalcCoPlayer } from '../person-co-player.js';
 import type { CoPlayerRecalcResult } from '../person-co-player.js';
 import { createChannelPool, runListPool } from '../pool.js';
 import { kindsOfPool } from '../kind-handlers.js';
-import { merge as askMergeOps, validateOps, groupOpsOf } from '../agents/merge.js';
+import { merge as askMergeOps, validateOps, groupOpsOf, invalidReasonsBrief, feedbackFromAllOpsInvalid } from '../agents/merge.js';
 import { llmOf } from '../llm-service.js';
 import { isAutoObservation } from '../memory-link.js';
 import { dayKey } from './slots.js';
@@ -512,6 +512,8 @@ async function prepareMergeBatchOp(op: DueOp): Promise<MergeBox> {
       textLint: cfg.pipeline?.textLint !== false,
       lintReview: cfg.pipeline?.lintReview !== false,
       lintReviewTimeoutMs: cfg.pipeline?.lintReviewTimeoutMs,
+      // F3：上一轮 all_ops_invalid 的具体原因当 feedback 带进 prompt，别原样重问。
+      feedback: feedbackFromAllOpsInvalid(op.lastError),
       onFail: (summary: string, kind: string) => { box.summary = summary; box.kind = kind; },
     });
   } catch (error) {
@@ -635,7 +637,11 @@ async function commitMergeBatchOp(op: DueOp, box: MergeBox | null | undefined): 
     log: (line: string) => log(cfg, line),
   });
   if (!checked.valid.length) {
-    markOp(store.db(), op.id, 'pending', 'all_ops_invalid', { log: (line: string) => log(cfg, line) });
+    // F3：失败原因写进 last_error（计数），下一轮 prepare 拿它当 feedback 重问。
+    // attempts 仍按原账走：每次 all_ops_invalid +1，第 5 次 dead（不自动清零）。
+    const brief = invalidReasonsBrief(checked.invalid);
+    markOp(store.db(), op.id, 'pending', `all_ops_invalid: ${brief}`, { log: (line: string) => log(cfg, line) });
+    log(cfg, `[curate] all_ops_invalid batch=${batchLabel.slice(0, 12)} n=${checked.invalid.length} reasons=${brief}`);
     return { failed: 'all_ops_invalid' };
   }
   const applied = await applyAgentOps(checked.valid, { cluster: box.cluster as MemoryView[], dryRun: false, fp: batchLabel });
