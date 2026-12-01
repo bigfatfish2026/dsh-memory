@@ -135,3 +135,86 @@ test('消费端连续失败：attempts 递增、始终 pending，到第 5 次才
   db.close();
   assert.equal(logs.some((line) => line.includes('FAIL 拆不出合格分段')), true, '失败要逐条打日志');
 });
+
+/**
+ * 2026-12-01 t-mx445iwq-lonb（F3）：版本不符不再一律 dead。
+ * 库里正文被合并 update 改短到 ≤maxChars → done source_shrunk；仍超长 → 按库里新正文重拆。
+ */
+function versionStore(rows) {
+  const metas = rows.map((r) => ({ tags: [], entities: [], status: 'active', type: 'world', ...r }));
+  let seq = 0;
+  return {
+    metas: () => metas,
+    typeOf: () => 'world',
+    async save(text, tags, source, extra) {
+      seq += 1;
+      const rec = { id: `new_${seq}`, text, tags, source, status: 'pending_split', splitGroup: extra?.__splitGroup, entities: [] };
+      metas.push(rec);
+      return rec;
+    },
+    async archive(id) {
+      const m = metas.find((x) => x.id === id);
+      if (m) m.status = 'archived';
+    },
+    async activateSplitGroup(ids) {
+      for (const id of ids) {
+        const m = metas.find((x) => x.id === id);
+        if (m) m.status = 'active';
+      }
+      return ids.length;
+    },
+    async archiveSplitGroup(ids) {
+      for (const id of ids) {
+        const m = metas.find((x) => x.id === id);
+        if (m) m.status = 'archived';
+      }
+      return ids.length;
+    },
+  };
+}
+
+test('版本不符但库里正文已 ≤maxChars：done source_shrunk，dead 数为 0', async () => {
+  const { dbPath, db } = tmpDb();
+  const dbText = '合并后被改短的正文。';
+  const store = versionStore([{ id: 'm_short', text: dbText }]);
+  enqueue(db, 'split_item', 'm_short', { source_id: 'm_short', text: SRC, type: 'world' }, { now: 1 });
+  const llm = fakeLlm([brokenChunks]);
+  const logs = [];
+  const stats = await consumeSplitOps({
+    db, store, llm, maxChars: 200, now: Date.now() + 1000, log: (line) => logs.push(line),
+  });
+  db.close();
+  assert.equal(llm.calls.length, 0, '正文已经够短，不用再问模型');
+  assert.equal(stats.skipped, 1);
+  assert.equal(stats.versionMismatch, 0, '入口版本不符不再算 versionMismatch');
+  const rows = rowsOf(dbPath);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'done');
+  assert.equal(rows[0].last_error, 'source_shrunk');
+  assert.equal(Number(rows[0].attempts), 0);
+  assert.match(logs.join('\n'), /source_shrunk db_len=\d+/);
+  assert.equal(rows.some((r) => r.status === 'dead'), false, '不该再有 dead');
+});
+
+test('版本不符但仍超长：按库里新正文拆，payload.text 已刷新，attempts 不涨', async () => {
+  const { dbPath, db } = tmpDb();
+  const oldText = `${'A'.repeat(120)}。${'B'.repeat(120)}`;
+  const newText = `${'C'.repeat(120)}。${'D'.repeat(120)}`;
+  const store = versionStore([{ id: 'm_refresh', text: newText }]);
+  enqueue(db, 'split_item', 'm_refresh', { source_id: 'm_refresh', text: oldText, type: 'world' }, { now: 1 });
+  const llm = fakeLlm([() => cutsChunks(['D'.repeat(8)])]);
+  const logs = [];
+  const stats = await consumeSplitOps({
+    db, store, llm, maxChars: 200, now: Date.now() + 1000, log: (line) => logs.push(line),
+  });
+  db.close();
+  assert.equal(llm.calls.length, 1, '按新正文问一次模型');
+  assert.match(String(llm.calls[0].messages[0].content[0].text), /C{120}。D{120}/, '送审的是库里新正文');
+  assert.equal(stats.succeeded, 1);
+  assert.match(logs.join('\n'), /text_refreshed db_len=\d+/);
+  const rows = rowsOf(dbPath);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'done');
+  assert.equal(Number(rows[0].attempts), 0, '版本刷新不是模型失败，attempts 不涨');
+  assert.equal(JSON.parse(rows[0].payload_json).text, newText, 'payload.text 已刷成新正文');
+});

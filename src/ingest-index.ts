@@ -51,6 +51,8 @@ export interface DueOp {
   payloadJson: string;
   attempts: number;
   nextTryAt?: number;
+  /** 上一轮失败原因（all_ops_invalid 重问当 feedback 用）。 */
+  lastError?: string;
 }
 
 /** planFiles 里待处理的文件条目；lastEventTs 是文件最后一条事件的时间。 */

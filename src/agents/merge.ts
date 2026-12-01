@@ -138,6 +138,8 @@ export interface MergeOptions {
   textLint?: boolean;
   lintReview?: boolean;
   lintReviewTimeoutMs?: number;
+  /** F3：上一轮 all_ops_invalid 的具体原因，拼在 prompt 末尾当 feedback。 */
+  feedback?: string;
 }
 
 /** merge() 的产物。 */
@@ -221,6 +223,34 @@ export interface InvalidMergeOp {
 export interface ValidateOpsResult {
   valid: ValidMergeOp[];
   invalid: InvalidMergeOp[];
+}
+
+/**
+ * 把 validateOps 的 invalid 原因汇总成 `fact_not_in_evidence×3,evidence_quote_not_substring×1`。
+ * 计数降序、同数按原因字典序，便于 last_error 对比与日志 grep。
+ */
+export function invalidReasonsBrief(invalid: unknown): string {
+  const counts = new Map<string, number>();
+  for (const entry of Array.isArray(invalid) ? invalid as Array<{ reason?: unknown }> : []) {
+    const reason = String(entry?.reason || 'unknown').trim() || 'unknown';
+    counts.set(reason, (counts.get(reason) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+    .map(([reason, n]) => `${reason}×${n}`)
+    .join(',');
+}
+
+/**
+ * 上一轮 `all_ops_invalid: …` 转成本轮 feedback（F3）。不是这类失败返回空串。
+ * 原因计数原样带进 prompt，让模型知道上次具体错在哪。
+ */
+export function feedbackFromAllOpsInvalid(lastError: unknown): string {
+  const text = String(lastError || '').trim();
+  if (!text.startsWith('all_ops_invalid')) return '';
+  const brief = text.replace(/^all_ops_invalid:?\s*/, '').trim();
+  return `上一轮提案全部被校验挡下：${brief || '原因未记录'}。`
+    + '事实必须逐字出自 evidence.quote，evidence.id 只能用本批 id。';
 }
 
 export const MERGE_SYSTEM = `你是长期记忆的合并整理员。输入一批已有记忆条目和它们的近似候选。你只做三件事：把同一事实的重复表述合并、把过时事实改成新版本、把已失效的条目归档。
@@ -708,6 +738,7 @@ export async function merge(opts: MergeOptions = {}): Promise<MergeResult | unde
     // lint 两级复核；false = 完全走旧逻辑，不花复核调用
     lintReview = true,
     lintReviewTimeoutMs = 0,
+    feedback: initialFeedback = '',
   } = opts;
   if (!Array.isArray(items) || items.length === 0) throw new Error('merge: items 为空');
 
@@ -717,7 +748,8 @@ export async function merge(opts: MergeOptions = {}): Promise<MergeResult | unde
   const retriedKinds = new Set<string>();
   let calls = 0;
   const lastRef: { last: (AskOpsResult & { ok: false }) | null } = { last: null };
-  let feedback = '';
+  // F3：上一轮被校验挡下的原因带进本轮 prompt；没有再被拒就一直是它。
+  let feedback = String(initialFeedback || '');
   // 复核 agent 的判据（跟其它 agent 同一条路由；不传 maxTokens）
   const lintCfg = {
     provider,

@@ -37,6 +37,8 @@ export interface LedgerItem {
   payloadJson: string;
   attempts: number;
   nextTryAt?: number;
+  /** 适配器带回来的上一轮失败原因（pending_ops 有 last_error 列）。 */
+  lastError?: string;
   [key: string]: unknown;
 }
 

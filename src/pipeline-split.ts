@@ -26,7 +26,7 @@
  *     本轮失败过的 id 不再在同一轮里被重新领到（next_try_at=now 会让它们立刻又到期）。
  */
 import type { DatabaseSync } from 'node:sqlite';
-import { dueOps, markOp, MAX_ATTEMPTS, type DueOp } from './ingest-index.js';
+import { dueOps, enqueue, markOp, MAX_ATTEMPTS, type DueOp } from './ingest-index.js';
 import { sha1Hex } from './fingerprint.js';
 import { hasLegalCutPoint, recordSplitFailure, split } from './agents/split.js';
 import { partSourceOf, savedPartId, splitTypeOf } from './split-identity.js';
@@ -765,7 +765,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
     // ① 前置检查（读库 + 终态标记，都是同步快活，串行做）：决定这条要不要问模型
     const tasks: SplitTask[] = [];
     for (const op of ops) {
-      const payload = op.payload || {} as Row;
+      let payload = op.payload || {} as Row;
       // 两种来源分开：payload.source_id 是记忆 id；op.dedupeKey 在缺 source_id 时只是队列键
       // （split:<sha1 前16>）。sourceId 仍两者取一，保证「有键就继续处理」的旧行为不变；
       // 落库时的 source 由 partSourceOf() 区分，别让队列键冒充记忆 id。
@@ -782,23 +782,35 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
 
       const source = sourceOf(store, sourceId);
       // 合并 agent 的 add 候选没有对应原条：payload 里自带正文，拆完直接入库，不用归档谁。
-      const text = String(payload.text || source?.text || '');
+      let text = String(payload.text || source?.text || '');
 
       // 版本闸（入口）：payload.text 与库里 memories.text 逐字比对——
-      // 只 trim 两端，正文内部的空格/缩进算内容。对不上就不拆，避免用旧正文拆新条目丢新内容。
+      // 只 trim 两端，正文内部的空格/缩进算内容。对不上就是「payload 拿的是旧版本」，
+      // 按库里最新正文继续（F3，2026-12-01）：
+      //   - 最新正文已经 ≤ maxChars（被合并 update 改短）→ done source_shrunk，不用再拆；
+      //   - 仍超长 → 把 payload.text 刷成新正文再拆，不判死、不涨 attempts。
       if (source) {
         const payloadText = String(payload.text ?? '');
         const dbText = String(source.text ?? '');
         if (payloadText.trim() && payloadText.trim() !== dbText.trim()) {
+          const dbLen = dbText.trim().length;
           log?.(
             `[split] item=${sourceId} op=${op.id} text_version_mismatch payload_len=${payloadText.length} db_len=${dbText.length} ` +
               `payload_sha1=${sha1Hex(payloadText)} db_sha1=${sha1Hex(dbText)}`,
           );
-          markOp(db, op.id, 'dead', 'text_version_mismatch', { now: nowOf(), dryRun, log });
-          // 版本不符自己一类（以前顺手算进 skipped，汇总时又被当成「成功」）
-          stats.versionMismatch += 1;
-          stats.failed += 1;
-          continue;
+          if (dbLen <= maxChars) {
+            markOp(db, op.id, 'done', 'source_shrunk', { now: nowOf(), dryRun, log });
+            stats.skipped += 1;
+            log?.(`[split] item=${sourceId} source_shrunk db_len=${dbLen} payload_len=${payloadText.length} op 已标 done`);
+            continue;
+          }
+          const refreshed = { ...payload, text: dbText, length: dbText.length };
+          enqueue(db, 'split_item', dedupeKey, refreshed, { now: nowOf(), log });
+          // release：只把 running 放回 pending，attempts 不动（版本刷新不是模型失败）。
+          markOp(db, op.id, 'pending', 'text_refreshed', { now: nowOf(), dryRun, increment: false, log });
+          payload = refreshed;
+          text = dbText;
+          log?.(`[split] item=${sourceId} text_refreshed db_len=${dbLen} payload_len=${payloadText.length} 按库里新正文继续拆`);
         }
       }
 
@@ -1158,7 +1170,9 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
         }
 
         if (source) {
-          // 版本闸（拆中）：拆分期间原条被改（含正文内部空格/缩进变化）→ 不归档，交人工。
+          // 版本闸（拆中）：拆分期间原条被改（含正文内部空格/缩进变化）→ 已落的 pending_split
+          // 半成品归档，op 回 pending（attempts+1，F3）。不判 dead：正文还是那条，下一轮按新
+          // 版本重拆才有机会收敛。
           const nowSource = sourceOf(store, sourceId);
           const nowText = String(nowSource?.text ?? '');
           if (!nowSource || nowText.trim() !== task.text.trim()) {
@@ -1166,10 +1180,17 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
               `[split] item=${sourceId} op=${op.id} text_changed_during_split db_len=${nowText.length} split_len=${task.text.length} ` +
                 `db_sha1=${sha1Hex(nowText)} split_sha1=${sha1Hex(task.text)}`,
             );
-            markOp(db, op.id, 'dead', 'text_version_mismatch', { now: nowOf(), dryRun, log });
+            const cleaned = await archiveGroup(store, pendingSplitIds(group), PARTIAL_SPLIT_REASON);
+            failedThisRound.push(op.id);
             stats.versionMismatch += 1;
             stats.failed += 1;
-              failedThisRound.push(op.id);
+            stats.pendingAfter += 1;
+            const marked = markOp(db, op.id, 'pending', 'text_changed_during_split', { now: nowOf(), dryRun, log });
+            log?.(
+              `[split] item=${sourceId} 拆中正文被改，op ${String(marked?.status) === 'dead' ? '已判 dead' : '回 pending'}`
+                + `（attempts=${marked?.attempts ?? '?'}）`
+                + (cleaned ? `，半成品 ${cleaned} 段已归档 reason=${PARTIAL_SPLIT_REASON}` : ''),
+            );
             return;
           }
         }
