@@ -10,6 +10,8 @@
 import { clamp01, dateOnly, entityList, normalizeType } from './types.js';
 import type { MemoryRecord, MemoryRow, Row, StoreState } from './types.js';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './sqlite-backend.js';
+import type { DatabaseBackend } from './backend.js';
 
 /* ── rows ↔ 内存记录 ────────────────────────────────────────────────────
  * memories 表的列就是 jsonl 那 15 个 key + extra / present / rowSeq。
@@ -35,30 +37,25 @@ ON CONFLICT(id) DO UPDATE SET ${MEMORY_COLUMNS.filter((c) => c !== 'id').map((c)
  * 记忆照常落库，只是 scope 不生效——不许因为缺一列把整条记忆写失败。
  * 探测结果按连接缓存；脚本跑完要重载插件（本进程内连接不会自己知道加了列）。
  */
-const SCOPE_COLUMN = new WeakMap<DatabaseSync, boolean>();
+const SCOPE_COLUMN = new WeakMap<object, boolean>();
 const UPSERT_SQL_CACHE = new Map<string, string>();
 
-export function hasMemoryScopeColumn(db: DatabaseSync): boolean {
-  const hit = SCOPE_COLUMN.get(db);
+export function hasMemoryScopeColumn(db: DatabaseSync | DatabaseBackend): boolean {
+  const backend = backendOf(db);
+  const hit = SCOPE_COLUMN.get(backend);
   if (hit !== undefined) return hit;
-  let ok = false;
-  try {
-    ok = (db.prepare("PRAGMA table_info('memories')").all() as Array<{ name?: unknown }>)
-      .some((r) => String(r.name) === 'scope');
-  } catch {
-    ok = false;
-  }
-  SCOPE_COLUMN.set(db, ok);
+  const ok = backend.memories.hasColumn('scope');
+  SCOPE_COLUMN.set(backend, ok);
   return ok;
 }
 
 /** 当前库里 memories 实际可用的列（老库少 scope 一列）。 */
-export function memoryColumnsOf(db: DatabaseSync): string[] {
+export function memoryColumnsOf(db: DatabaseSync | DatabaseBackend): string[] {
   return hasMemoryScopeColumn(db) ? MEMORY_COLUMNS : MEMORY_COLUMNS.filter((c) => c !== 'scope');
 }
 
 /** 按列集取 UPSERT 语句（同一列集只拼一次）。 */
-export function upsertMemorySqlOf(db: DatabaseSync): string {
+export function upsertMemorySqlOf(db: DatabaseSync | DatabaseBackend): string {
   const cols = memoryColumnsOf(db);
   const key = cols.join(',');
   let sql = UPSERT_SQL_CACHE.get(key);
@@ -130,10 +127,7 @@ export function recordToRow(rec: MemoryRecord, rowSeq: number): MemoryRow {
 
 /** 从 memories 表按 rowSeq 读出全部记录，内存结构跟原来的 jsonl 记录一致 */
 export function loadMemories(state: StoreState): MemoryRecord[] {
-  const d = state.connect();
-  const rows = d.prepare(
-    `SELECT ${memoryColumnsOf(d).join(', ')} FROM memories ORDER BY rowSeq, id`,
-  ).all();
+  const rows = state.backend.memories.loadAll(memoryColumnsOf(state.backend));
   const out = [];
   state.rowSeqById.clear();
   state.maxRowSeq = 0;
@@ -148,10 +142,9 @@ export function loadMemories(state: StoreState): MemoryRecord[] {
 
 export function upsertRow(state: StoreState, rec: MemoryRecord, rowSeq: number): void {
   const row = recordToRow(rec, rowSeq);
-  const d = state.connect();
-  const cols = memoryColumnsOf(d);
-  d.prepare(upsertMemorySqlOf(d)).run(...cols.map((c) => row[c]));
-  syncMetaRowCount(state, d);
+  const cols = memoryColumnsOf(state.backend);
+  state.backend.memories.upsert(row, cols);
+  syncMetaRowCount(state, state.backend);
 }
 
 /* ── meta.rows：让它跟着 memories 真实行数走（2026-11-24，t-mwuaarcz-ere0） ──────────
@@ -168,24 +161,16 @@ export const META_ROWS_KEY = 'rows';
 export const META_ROWS_BASIS_KEY = 'rows_basis';
 export const META_ROWS_BASIS = 'memories';
 
-/** meta 表在不在（老库/测试库可能没有）。 */
-function hasMetaTable(d: DatabaseSync): boolean {
-  try {
-    return Boolean(d.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='meta'").get());
-  } catch {
-    return false;
-  }
-}
-
 /** memories 真实行数。 */
-export function metaRowCountOf(d: DatabaseSync): number {
-  return Number((d.prepare('SELECT count(*) AS n FROM memories').get() as { n?: unknown } | undefined)?.n ?? 0);
+export function metaRowCountOf(d: DatabaseSync | DatabaseBackend): number {
+  return backendOf(d).memories.count();
 }
 
 /** 读当前 meta.rows（没表/没键返回 null）。 */
-export function readMetaRows(d: DatabaseSync): number | null {
-  if (!hasMetaTable(d)) return null;
-  const row = d.prepare('SELECT value FROM meta WHERE key = ?').get(META_ROWS_KEY) as { value?: unknown } | undefined;
+export function readMetaRows(d: DatabaseSync | DatabaseBackend): number | null {
+  const backend = backendOf(d);
+  if (!backend.meta.hasTable()) return null;
+  const row = backend.meta.get(META_ROWS_KEY);
   if (row === undefined || row.value === null || row.value === undefined) return null;
   const n = Number(row.value);
   return Number.isFinite(n) ? n : null;
@@ -196,13 +181,13 @@ export function readMetaRows(d: DatabaseSync): number | null {
  * 调用方必须已在写事务里（upsertRow 就是这么调的）。返回写入的值；库没有 meta 表、写失败都返回 null，
  * 绝不挡正文落库。
  */
-export function syncMetaRowCount(state: StoreState, d: DatabaseSync = state.connect()): number | null {
+export function syncMetaRowCount(state: StoreState, d: DatabaseSync | DatabaseBackend = state.backend): number | null {
   try {
-    if (!hasMetaTable(d)) return null;
-    const actual = metaRowCountOf(d);
-    const write = d.prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
-    write.run(META_ROWS_KEY, String(actual));
-    write.run(META_ROWS_BASIS_KEY, META_ROWS_BASIS);
+    const backend = backendOf(d);
+    if (!backend.meta.hasTable()) return null;
+    const actual = backend.memories.count();
+    backend.meta.set(META_ROWS_KEY, String(actual));
+    backend.meta.set(META_ROWS_BASIS_KEY, META_ROWS_BASIS);
     state.metaRows = actual;
     state.metaRowsBasis = META_ROWS_BASIS;
     return actual;
@@ -211,16 +196,14 @@ export function syncMetaRowCount(state: StoreState, d: DatabaseSync = state.conn
   }
 }
 
-export function allocRowSeq(d: DatabaseSync): number {
-  const row = d.prepare('SELECT COALESCE(MAX(rowSeq), 0) + 1 AS n FROM memories').get();
-  return Number(row?.n) || 1;
+export function allocRowSeq(d: DatabaseSync | DatabaseBackend): number {
+  return backendOf(d).memories.allocRowSeq();
 }
 
 /** 老条改正文时保住它原来的 rowSeq；内存映射没这条（别的进程插的）就现查一次。 */
-export function existingRowSeq(state: StoreState, d: DatabaseSync, id: string): number | null | undefined {
+export function existingRowSeq(state: StoreState, d: DatabaseSync | DatabaseBackend, id: string): number | null | undefined {
   if (state.rowSeqById.has(id)) return state.rowSeqById.get(id);
-  const row = d.prepare('SELECT rowSeq FROM memories WHERE id = ?').get(String(id));
-  return row ? Number(row.rowSeq) : null;
+  return backendOf(d).memories.rowSeqOf(id);
 }
 
 export function normalizeRecord(m: MemoryRecord): MemoryRecord {

@@ -7,9 +7,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
+import { createSqliteBackend } from './sqlite-backend.js';
 import { logStore } from './log.js';
-import { META_ROWS_BASIS, metaRowCountOf, readMetaRows, syncMetaRowCount } from './rows.js';
+import { META_ROWS_BASIS, readMetaRows, syncMetaRowCount } from './rows.js';
 import type { StoreState } from './types.js';
 
 /**
@@ -25,22 +25,19 @@ export function premigrateBackup(state: StoreState): string {
   for (let n = 1; fs.existsSync(dst) || fs.existsSync(`${dst}-wal`); n += 1) {
     dst = `${dbPath}.premigrate-${stamp}-${n}`;
   }
-  try {
-    state.connect().exec('PRAGMA wal_checkpoint(TRUNCATE);');
-  } catch {
-    /* 有别人在写就照拷，整组一起拷 */
-  }
+  state.backend.checkpoint();
   fs.copyFileSync(dbPath, dst);
   for (const suffix of ['-wal', '-shm']) {
     if (fs.existsSync(`${dbPath}${suffix}`)) fs.copyFileSync(`${dbPath}${suffix}`, `${dst}${suffix}`);
   }
   let integrity = 'skipped';
+  const copy = createSqliteBackend({ dbPath: dst, readOnly: true, pragmas: false });
   try {
-    const copy = new DatabaseSync(dst, { readOnly: true });
-    integrity = String(Object.values(copy.prepare('PRAGMA integrity_check').get() || {})[0] || 'unknown');
-    copy.close();
+    integrity = copy.integrityCheck();
   } catch (error) {
     integrity = `check failed: ${(error as { message?: unknown }).message}`;
+  } finally {
+    copy.close();
   }
   logStore(cfg, 'INFO', '迁移前副本已建', `${dst}（integrity=${integrity}）`);
   return dst;
@@ -86,13 +83,7 @@ export function ensureSchema(state: StoreState): boolean {
 export function logVectorGaps(state: StoreState): { orphans: number; missing: number } | null {
   const { cfg } = state;
   try {
-    const d = state.connect();
-    const orphans = Number(
-      d.prepare('SELECT count(*) AS c FROM vec_map v LEFT JOIN memories m ON m.id = v.id WHERE m.id IS NULL').get()?.c ?? 0,
-    );
-    const missing = Number(
-      d.prepare('SELECT count(*) AS c FROM memories m LEFT JOIN vec_map v ON v.id = m.id WHERE v.id IS NULL').get()?.c ?? 0,
-    );
+    const { orphans, missing } = state.backend.vectors.gaps();
     if (orphans || missing) {
       logStore(cfg, 'WARN', '向量与正文条数对不上', `孤儿向量 ${orphans} 条 / 没有向量的记忆 ${missing} 条（只报不删）`);
     }
@@ -116,18 +107,17 @@ export function logVectorGaps(state: StoreState): { orphans: number; missing: nu
 export function syncMetaRowsOnBoot(state: StoreState): { before: number | null; after: number | null; actual: number; fixed: boolean } | null {
   const { cfg } = state;
   try {
-    const d = state.connect();
-    const actual = metaRowCountOf(d);
-    const before = readMetaRows(d);
-    if (before === null && !state.tableExists('meta')) {
+    const actual = state.backend.memories.count();
+    const before = readMetaRows(state.backend);
+    if (before === null && !state.backend.meta.hasTable()) {
       logStore(cfg, 'INFO', 'meta.rows 跳过（库没有 meta 表）', `memories 实际 ${actual} 条`);
       state.metaRows = null;
       return null;
     }
-    const basisRow = d.prepare('SELECT value FROM meta WHERE key = ?').get(META_ROWS_BASIS) as { value?: unknown } | undefined;
+    const basisRow = state.backend.meta.get(META_ROWS_BASIS);
     const beforeBasis = basisRow?.value === undefined || basisRow.value === null ? '(无)' : String(basisRow.value);
     const fixed = before !== actual;
-    const after = syncMetaRowCount(state, d);
+    const after = syncMetaRowCount(state, state.backend);
     state.metaRowsBasis = META_ROWS_BASIS;
     if (fixed) {
       logStore(
