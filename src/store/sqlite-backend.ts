@@ -268,8 +268,9 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
   const links: LinkRepository = {
     hasTable: () => tableExists('memory_link'),
     targetActive(id) {
-      const row = stmt('SELECT status FROM memories WHERE id=?').get(String(id)) as Row | undefined;
-      return Boolean(row) && String(row!.status || 'active') !== 'archived';
+      const row = stmt('SELECT id, status FROM memories WHERE id=?').get(String(id)) as Row | undefined;
+      if (!row) return false;
+      return String(row.status || 'active').toLowerCase() === 'active';
     },
     evidenceOf(observationId) {
       try {
@@ -333,6 +334,26 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
       if (!list.length) return [];
       return stmt(`SELECT * FROM memory_link WHERE rel='derived_from' AND src IN (${list.map(() => '?').join(',')})`)
         .all(...list) as Row[];
+    },
+    edgesOf(src, rel) {
+      try {
+        return (stmt('SELECT dst, origin FROM memory_link WHERE src=? AND rel=?').all(String(src), String(rel)) as Row[])
+          .map((row) => ({ dst: String(row.dst), origin: String(row.origin || '') }));
+      } catch {
+        return [];
+      }
+    },
+    deleteMatching(src, dst, rel, origin = '') {
+      if (!tableExists('memory_link')) return 0;
+      const who = String(origin || '').trim();
+      try {
+        const res = who
+          ? stmt('DELETE FROM memory_link WHERE src=? AND dst=? AND rel=? AND origin=?').run(String(src), String(dst), String(rel), who)
+          : stmt('DELETE FROM memory_link WHERE src=? AND dst=? AND rel=?').run(String(src), String(dst), String(rel));
+        return Number(res.changes) || 0;
+      } catch {
+        return 0;
+      }
     },
   };
 
@@ -404,6 +425,113 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
     },
     mountCount(entityId) {
       try { return countOf(stmt('SELECT count(*) AS n FROM memory_entity WHERE entity_id=?').get(Number(entityId))); } catch { return 0; }
+    },
+    hasOriginColumn() {
+      return columnNames('memory_entity').includes('origin');
+    },
+    insertMount({ memoryId, entityId, role, ts, attrs, origin }) {
+      try {
+        if (stmt('SELECT 1 AS ok FROM memory_entity WHERE memory_id=? AND entity_id=?')
+          .get(String(memoryId), Number(entityId))) return false;
+      } catch { /* 表不在下面 INSERT 会自己炸 */ }
+      const withOrigin = this.hasOriginColumn();
+      const sql = withOrigin
+        ? `INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id, origin)
+           VALUES (?, ?, ?, ?, 'active', ?, 0, '', ?)`
+        : `INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id)
+           VALUES (?, ?, ?, ?, 'active', ?, 0, '')`;
+      const args = withOrigin
+        ? [String(memoryId), Number(entityId), role, String(ts || ''), JSON.stringify(attrs || {}), String(origin || '')]
+        : [String(memoryId), Number(entityId), role, String(ts || ''), JSON.stringify(attrs || {})];
+      return Number(stmt(sql).run(...args).changes) === 1;
+    },
+    mountEntityIds(memoryId, origin = null) {
+      try {
+        const byOrigin = origin !== null && origin !== undefined;
+        const rows = byOrigin
+          ? stmt('SELECT DISTINCT entity_id FROM memory_entity WHERE memory_id=? AND origin=?').all(String(memoryId), String(origin)) as Row[]
+          : stmt('SELECT DISTINCT entity_id FROM memory_entity WHERE memory_id=?').all(String(memoryId)) as Row[];
+        return rows.map((r) => Number(r.entity_id)).filter(Number.isFinite);
+      } catch {
+        return [];
+      }
+    },
+    deleteMounts(memoryId, origin = null) {
+      try {
+        const byOrigin = origin !== null && origin !== undefined;
+        const res = byOrigin
+          ? stmt('DELETE FROM memory_entity WHERE memory_id=? AND origin=?').run(String(memoryId), String(origin))
+          : stmt('DELETE FROM memory_entity WHERE memory_id=?').run(String(memoryId));
+        return Number(res.changes) || 0;
+      } catch {
+        return 0;
+      }
+    },
+    activeMemoryCount() {
+      try { return countOf(stmt("SELECT count(*) AS n FROM memories WHERE coalesce(status,'') IN ('','active')").get()); } catch { return 0; }
+    },
+    df(entityId) {
+      try { return countOf(stmt('SELECT count(*) AS n FROM memory_entity WHERE entity_id=?').get(Number(entityId))); } catch { return 0; }
+    },
+    normDisplayOf(entityId) {
+      const row = stmt('SELECT norm, display FROM entities WHERE id=?').get(Number(entityId)) as Row | undefined;
+      return row ? { norm: String(row.norm || ''), display: String(row.display || '') } : undefined;
+    },
+    surfaceVersion() {
+      try {
+        const rows = stmt("SELECT key, value FROM meta WHERE key IN ('entity_schema_version','entity_surface_epoch')").all() as Row[];
+        const get = (k: string): string => {
+          const row = rows.find((r) => String(r.key) === k);
+          return row ? String(row.value ?? '') : '';
+        };
+        const schema = get('entity_schema_version');
+        const epoch = get('entity_surface_epoch');
+        return epoch ? `${schema}:${epoch}` : schema;
+      } catch {
+        return '';
+      }
+    },
+    surfaceRows() {
+      return stmt('SELECT surface, norm, entity_id FROM entity_surface').all() as Row[];
+    },
+    touchSurface(surface, stamp) {
+      stmt('UPDATE entity_surface SET count = count + 1, last_seen = ? WHERE surface = ?').run(String(stamp), String(surface));
+    },
+    insertSurface({ surface, norm, entityId, stamp, seedCount = 1 }) {
+      const flag = String(norm).includes('/') && !String(norm).startsWith('@') ? 'path' : '';
+      return Number(stmt(
+        `INSERT OR IGNORE INTO entity_surface(surface, norm, entity_id, source, count, first_seen, last_seen, flag)
+         VALUES (?, ?, ?, 'gate', ?, ?, ?, ?)`,
+      ).run(String(surface), String(norm), Number(entityId), Number(seedCount) || 0, String(stamp), String(stamp), flag).changes) || 0;
+    },
+    bumpSurfaceCount(entityId, delta = -1) {
+      const d = Number(delta) || 0;
+      if (!d) return 0;
+      try {
+        const row = this.normDisplayOf(entityId);
+        if (!row) return 0;
+        const surface = String(row.display || row.norm).trim() || row.norm;
+        return Number(stmt('UPDATE entity_surface SET count = max(0, coalesce(count, 0) + ?) WHERE surface = ? AND entity_id = ?')
+          .run(d, surface, Number(entityId)).changes) || 0;
+      } catch {
+        return 0;
+      }
+    },
+    coarseWords() {
+      return stmt(`SELECT e.id, e.norm, e.display, e.etype,
+                          (SELECT count(*) FROM memory_entity me WHERE me.entity_id = e.id) AS df
+                     FROM entities e
+                    WHERE e.status = 'active'
+                    ORDER BY df DESC, e.id`).all() as Row[];
+    },
+    entityIssue({ memoryId, norm, raw, reason, detail, now = Date.now() }) {
+      try {
+        stmt(`INSERT OR IGNORE INTO entity_issue(memory_id, entity_norm, raw_name, reason, detail, created_at)
+              VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(String(memoryId), String(norm || ''), String(raw || ''), String(reason || ''), String(detail || ''), new Date(now).toISOString());
+      } catch {
+        /* 没有 entity_issue 表就算了，别把队列搞死 */
+      }
     },
   };
 

@@ -118,6 +118,10 @@ export interface LinkRepository {
   observationsOf(evidenceIds: string[], rel: string): string[];
   /** 和这批 id 有关的全部边（来源根要把血缘一起看到）。 */
   touching(ids: string[]): Array<{ src: string; dst: string; rel: string }>;
+  /** 某个 src 的某一类边（取代边优先级判定用）。 */
+  edgesOf(src: string, rel: string): Array<{ dst: string; origin: string }>;
+  /** 删边：origin 为空表示不限来源。 */
+  deleteMatching(src: string, dst: string, rel: string, origin?: string): number;
   /** 某个观察引用了哪些证据（逐条查，给批量复核用）。 */
   evidenceRows(observationIds: string[]): Row[];
 }
@@ -139,6 +143,29 @@ export interface EntityRepository {
   /** memory_entity：某实体的挂载记忆 id。 */
   memoryIdsOfEntity(entityId: number): string[];
   mountCount(entityId: number): number;
+  /** memory_entity 有没有 origin 列（老库可能还没跑 apply-curate-schema）。 */
+  hasOriginColumn(): boolean;
+  /** 落一条 memory_entity（幂等，去重口径 memory_id+entity_id）；返回是否真插了一行。 */
+  insertMount(input: { memoryId: string; entityId: number; role: string; ts: string; attrs: Record<string, unknown>; origin: string }): boolean;
+  /** 这条记忆挂着的 entity_id（可按 origin 过滤）。 */
+  mountEntityIds(memoryId: string, origin?: string | null): number[];
+  /** 删挂载；origin 为空表示按 memory_id 全删。返回删掉的行数。 */
+  deleteMounts(memoryId: string, origin?: string | null): number;
+
+  activeMemoryCount(): number;
+  df(entityId: number): number;
+  normDisplayOf(entityId: number): { norm: string; display: string } | undefined;
+
+  /** entity_surface 缓存版本：schema 版本 + surface epoch。 */
+  surfaceVersion(): string;
+  surfaceRows(): Row[];
+  touchSurface(surface: string, stamp: string): void;
+  insertSurface(input: { surface: string; norm: string; entityId: number; stamp: string; seedCount?: number }): number;
+  bumpSurfaceCount(entityId: number, delta?: number): number;
+
+  entityIssue(input: { memoryId: string; norm?: string; raw?: string; reason?: string; detail?: string; now?: number }): void;
+  /** 粗实体词典：active 实体 + memory_entity df，按 df/id 排序。 */
+  coarseWords(): Row[];
 }
 
 /** discards 表：被写入闸/复核丢掉的那条留证。 */
