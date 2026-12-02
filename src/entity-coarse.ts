@@ -13,6 +13,7 @@
  * 匹配命中里的一大半噪声，见票面「四、泛词过滤」。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { foldForMatch, dropReason, isGenericName } from './shared/entity-normalize.js';
 
 /** 词典里的一行：norm 的折叠名 fl 用来扫正文，df 记出现次数。 */
@@ -108,16 +109,8 @@ const GENERIC_TYPES = new Set(['concept', 'unknown']);
  * @returns {{words:Array<{id:number,norm:string,display:string,etype:string,fl:string,df:number}>, builtAt:number, activeCount:number, dropped:string[]}}
  */
 export function buildCoarseDict(db: DatabaseSync, { genericDf = 0.05, genericDfMin = COARSE_GENERIC_MIN_DF, maxWords = 4000 }: { genericDf?: number; genericDfMin?: number; maxWords?: number } = {}): CoarseDict {
-  const activeCount = Number(
-    (db.prepare("SELECT count(*) AS n FROM memories WHERE coalesce(status,'') IN ('','active')").get() as { n?: unknown } | undefined)?.n || 0,
-  );
-  const rows = db
-    .prepare(`SELECT e.id, e.norm, e.display, e.etype,
-                     (SELECT count(*) FROM memory_entity me WHERE me.entity_id = e.id) AS df
-                FROM entities e
-               WHERE e.status = 'active'
-               ORDER BY df DESC, e.id`)
-    .all() as Array<{ id: unknown; norm: string; display: unknown; etype: unknown; df: unknown }>;
+  const activeCount = backendOf(db).memories.countActive();
+  const rows = backendOf(db).entities.coarseWords() as Array<{ id: unknown; norm: string; display: unknown; etype: unknown; df: unknown }>;
   const words: CoarseWord[] = [];
   const dropped: CoarseDropped = { single: 0, generic: 0, stopword: 0, dirty: 0, dup: 0, capped: 0 };
   const seen = new Set();
@@ -234,7 +227,7 @@ export class CoarseMatcher {
 
   #activeCount(): number {
     try {
-      return Number((this.#db!().prepare("SELECT count(*) AS n FROM memories WHERE coalesce(status,'') IN ('','active')").get() as { n?: unknown } | undefined)?.n || 0);
+      return backendOf(this.#db!()).memories.countActive();
     } catch {
       return 0;
     }

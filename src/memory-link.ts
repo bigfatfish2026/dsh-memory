@@ -20,6 +20,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { withNestedTransaction } from './shared/tx.js';
 
 /** 写取代边的结果：ok=false 时 reason 说明为什么没写。 */
@@ -65,7 +66,7 @@ function rankOf(origin: unknown): number {
 export function hasMemoryLinkTable(db: DatabaseSync | null | undefined): boolean {
   if (!db) return false;
   try {
-    return Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='memory_link'").get());
+    return backendOf(db).links.hasTable();
   } catch {
     return false;
   }
@@ -113,10 +114,7 @@ export function isHiddenObservation(
 /** 目标记忆还活着吗：缺行、archived、merged、deleted 都算不活。 */
 function targetIsActive(db: DatabaseSync, id: string): boolean {
   try {
-    const row = db.prepare('SELECT id, status FROM memories WHERE id=?').get(id) as { status?: unknown } | undefined;
-    if (!row) return false;
-    const status = String(row.status || 'active').toLowerCase();
-    return status === 'active';
+    return backendOf(db).links.targetActive(id);
   } catch {
     return false;
   }
@@ -147,11 +145,7 @@ export function deleteSupersedesLink(db: DatabaseSync | null | undefined, {
   if (!hasMemoryLinkTable(db)) return 0;
   const who = String(origin || '').trim();
   try {
-    const sql = who
-      ? "DELETE FROM memory_link WHERE src=? AND dst=? AND rel='supersedes' AND origin=?"
-      : "DELETE FROM memory_link WHERE src=? AND dst=? AND rel='supersedes'";
-    const args = who ? [from, to, who] : [from, to];
-    return Number(db.prepare(sql).run(...args).changes) || 0;
+    return backendOf(db).links.deleteMatching(from, to, 'supersedes', who);
   } catch {
     return 0;
   }
@@ -210,9 +204,7 @@ export function writeSupersedesLink(db: DatabaseSync | null | undefined, { src, 
       if (!active) return abort('target_not_active');
       let existing: MemoryLinkRow[] = [];
       try {
-        existing = db!
-          .prepare("SELECT dst, origin FROM memory_link WHERE src=? AND rel='supersedes'")
-          .all(from) as unknown as MemoryLinkRow[];
+        existing = backendOf(db!).links.edgesOf(from, 'supersedes') as MemoryLinkRow[];
       } catch {
         return abort('read_failed');
       }
@@ -238,13 +230,12 @@ export function writeSupersedesLink(db: DatabaseSync | null | undefined, { src, 
 
       try {
         if (replaced.length) {
-          const del = db!.prepare("DELETE FROM memory_link WHERE src=? AND rel='supersedes' AND dst=?");
-          for (const d of replaced) del.run(from, d);
+          for (const d of replaced) backendOf(db!).links.deleteMatching(from, d, 'supersedes');
         }
-        db!.prepare(
-          `INSERT INTO memory_link(src, dst, rel, origin, attr_key, ts, created_ts)
-           VALUES (?, ?, 'supersedes', ?, ?, ?, ?)`,
-        ).run(from, to, who, String(attrKey || ''), new Date(now).toISOString(), now);
+        backendOf(db!).links.insertEdge({
+          src: from, dst: to, rel: 'supersedes', origin: who,
+          attrKey: String(attrKey || ''), ts: new Date(now).toISOString(), createdTs: now,
+        });
       } catch (error) {
         return abort(`constraint:${String((error as { message?: unknown })?.message || error).slice(0, 80)}`);
       }
