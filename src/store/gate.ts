@@ -12,6 +12,7 @@ import { enqueue, MAX_ATTEMPTS } from '../ingest-index.js';
 import { recordAttempt } from '../ledger.js';
 import { dateOnly, entityList, normalizeType } from './types.js';
 import { logStore } from './log.js';
+import { backendOf } from './sqlite-backend.js';
 import type {
   CandidateSource, DedupeDiagnostics, DiscardedRecord, LintReview, MemoryRecord, StoreState,
   WriteGateResult,
@@ -246,8 +247,7 @@ export function enqueueDedupePending(
     const dedupeKey = sha1Hex(payload);
     const now = Date.now();
     const conn = state.connect();
-    const prior = conn.prepare("SELECT status, attempts FROM pending_ops WHERE kind = 'dedupe_check' AND dedupe_key = ?")
-      .get(dedupeKey);
+    const prior = backendOf(conn).queues.pendingOpByKindKey('dedupe_check', dedupeKey);
     enqueue(conn, 'dedupe_check', dedupeKey, payload, {
       now,
       nextTryAt: now + 60000,
@@ -259,8 +259,9 @@ export function enqueueDedupePending(
       // 重放段判死看的是「重放又失败了几次」，和 2026-11-06 之前的老行为一致）
       // 记账口径统一走 ledger.recordAttempt（+1、原因截 500）；这里不判死，状态留给重放段。
       const rec = recordAttempt({ attempts: prior.attempts as number, maxAttempts: MAX_ATTEMPTS, error: lastError as unknown as null, now });
-      conn.prepare(`UPDATE pending_ops SET attempts = ?, next_try_at = ?, last_error = ?, updated_ts = ?
-          WHERE kind = 'dedupe_check' AND dedupe_key = ?`).run(rec.attempts, now + 60000, rec.message, now, dedupeKey);
+      backendOf(conn).queues.updatePendingOpByKindKey('dedupe_check', dedupeKey, {
+        attempts: rec.attempts, nextTryAt: now + 60000, lastError: rec.message, updatedTs: now,
+      });
     }
     return true;
   } catch (error) {

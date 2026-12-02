@@ -11,7 +11,7 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import { createSqliteBackend } from './store/sqlite-backend.js';
 
 /** 要比的计数列；缺表记 null，别把"表不存在"当成"0 行"糊过去。 */
 export const LOGICAL_COUNTS: ReadonlyArray<readonly [string, string]> = [
@@ -50,33 +50,31 @@ export interface FileInfo {
  * @param file 库路径
  */
 export function logicalFingerprint(file: string): LogicalFingerprint {
-  let db: DatabaseSync | null = null;
+  const backend = createSqliteBackend({ dbPath: file, readOnly: true, pragmas: false });
   try {
-    db = new DatabaseSync(file, { readOnly: true });
-    // 一个读事务里取完几个数，避免"取到一半有人写了"取成拼接货
-    db.exec('BEGIN');
     const out: LogicalFingerprint = { path: file };
-    for (const [key, sql] of LOGICAL_COUNTS) {
-      try {
-        out[key] = Number(db.prepare(sql).get()?.n ?? 0);
-      } catch {
-        out[key] = null;
+    // 一个读事务里取完几个数，避免"取到一半有人写了"取成拼接货
+    backend.readTransaction(() => {
+      for (const [key] of LOGICAL_COUNTS) {
+        try {
+          out[key] = backend.meta.rowCount(key);
+        } catch {
+          out[key] = null;
+        }
       }
-    }
-    try {
-      const row = db.prepare('SELECT max(rowSeq) AS seq FROM memories').get();
-      out.maxRowSeq = row && row.seq !== null && row.seq !== undefined ? Number(row.seq) : null;
-    } catch {
-      out.maxRowSeq = null;
-    }
-    db.exec('COMMIT');
+      try {
+        out.maxRowSeq = backend.tableExists('memories') && backend.memories.count() > 0 ? backend.meta.maxRowSeq() : null;
+      } catch {
+        out.maxRowSeq = null;
+      }
+    });
     out.canonical = `${LOGICAL_COUNTS.map(([key]) => `${key}=${out[key]}`).join(' ')} maxRowSeq=${out.maxRowSeq}`;
     out.digest = crypto.createHash('sha256').update(out.canonical).digest('hex').slice(0, 16);
     return out;
   } catch (error) {
     return { path: file, error: String((error as { message?: unknown })?.message || error) };
   } finally {
-    try { db?.close(); } catch { /* 关不掉不影响判定 */ }
+    backend.close();
   }
 }
 

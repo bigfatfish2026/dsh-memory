@@ -10,6 +10,7 @@ import {
 } from '../item-review-cache.js';
 import { llmOf } from '../llm-service.js';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from '../store/sqlite-backend.js';
 import type { DueOp } from '../ingest-index.js';
 import type { Row } from '../store/types.js';
 import type { SnapshotView, MemoryView } from '../store/types.js';
@@ -440,7 +441,7 @@ async function replayDedupeCheckSegment(deps: ReplayDeps): Promise<void> {
         } catch (error) {
           if ((error as { code?: unknown } | null)?.code === 'WRITE_GATE_PENDING') {
             // store 那一层（enqueueDedupePending）已经 attempts+1、刷新了 next_try_at，这里不重复计数
-            const row = db.prepare('SELECT attempts FROM pending_ops WHERE id = ?').get(op.id);
+            const row = { attempts: backendOf(db).queues.pendingOpStatusAttempts(op.id)?.attempts ?? 0 };
             const attempts = Number(row?.attempts) || 0;
             if (attempts >= MAX_ATTEMPTS) finish('dedupe_check', op, 'dead', shortErr(error));
             else finish('dedupe_check', op, 'pending', shortErr(error), { increment: false });

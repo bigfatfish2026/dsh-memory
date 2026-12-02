@@ -94,6 +94,8 @@ export interface MemoryRepository {
   gateRows(): Array<{ id: string; text: string; entities: string | null; ts: string | null; status: string | null }>;
   /** 字面 hash 召回：全部 id + 正文。 */
   allIdText(): Array<{ id: string; text: string }>;
+  /** 判重扫描：id/text/status 全表。 */
+  allIdTextStatus(): Array<{ id: string; text: string; status: string | null }>;
   textById(id: string): string | null;
   statusById(id: string): string | null;
   setStatus(id: string, status: string, reason: string, updatedAt: string): number;
@@ -109,6 +111,9 @@ export interface MemoryRepository {
   rowsByTypeStatus(type: string, statuses: string[]): Row[];
   /** 一批 id 里仍然 active 的（来源根活性判定）。 */
   activeIdsOf(ids: string[]): string[];
+  /** 只读阅读器的过滤列表 / 计数（status/type 可空）。 */
+  listFiltered(input: { status?: string | null; type?: string | null; limit?: number | null; columns: string[] }): Row[];
+  countFiltered(input: { status?: string | null; type?: string | null }): number;
   /** 按 id 读单列（正文/状态/来源），供诊断与门面用。 */
   valueOf(id: string, column: string): unknown;
 }
@@ -279,6 +284,31 @@ export interface QueueRepository {
   leaseObserveTask(input: { entityKey: string; version: number; owner: string; leaseUntil: number; now: number }): number;
   completeObserveTask(entityKey: string, version: number, now: number, owner?: string | null): number;
   failObserveTask(entityKey: string, version: number, now: number, message: string, owner?: string | null): number;
+
+  /** ingest_files：一行 / 已确认位点 / 总数。 */
+  ingestFile(path: string): Row | null;
+  ingestFileLastAcked(path: string): number;
+  ingestFileCount(): number;
+
+  /** pending_ops：按 id / kind+dedupe_key 读写。 */
+  pendingOp(id: string | number): Row | undefined;
+  pendingOpStatusAttempts(id: string | number): { status: string; attempts: number } | undefined;
+  pendingOpLastError(id: string | number): string;
+  pendingOpByKindKey(kind: string, dedupeKey: string): Row | undefined;
+  updatePendingOp(id: string | number, input: {
+    status?: string; attempts?: number; lastError?: string | null; nextTryAt?: number; updatedTs: number;
+  }): number;
+  updatePendingOpByKindKey(kind: string, dedupeKey: string, input: {
+    attempts: number; nextTryAt: number; lastError: string | null; updatedTs: number;
+  }): number;
+  /** merge_op 入队：同键不同 payload 时把 dead 拉回 pending。 */
+  enqueueMergeOp(input: { dedupeKey: string; payload: string; nextTryAt: number; createdTs: number; updatedTs: number }): void;
+
+  /** curate_run：消费 run 记录。 */
+  startCurateRun(input: { runId: string; channel: string; stage: string; owner: string; leaseExpires: number; now: number }): void;
+  finishCurateRun(input: { runId: string; state: string; cursor: string; budget: string; now: number; stopReason: string }): void;
+  reapCurateRuns(now: number, state: string): number;
+  insertCompactRun(input: { runId: string; budget: string; owner: string; now: number }): void;
 }
 
 /** discards 表：被写入闸/复核丢掉的那条留证。 */
@@ -300,6 +330,10 @@ export interface VectorRepository {
   viewAll(): Map<string, Float32Array>;
   /** 正文与向量对不上的地方：孤儿向量 / 缺向量的记忆（只报不删）。 */
   gaps(): { orphans: number; missing: number };
+  /** 只读阅读器：正文 + 向量 / 缺向量 / 孤儿向量三类行。 */
+  memoryRowsWithVectors(columns: string[]): Row[];
+  memoryRowsWithoutVectors(columns: string[]): Row[];
+  orphanVectors(): Row[];
   checkpoint(): void;
   backupTo(dstPath: string): Promise<void>;
   close(): void;

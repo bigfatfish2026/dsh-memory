@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { isSessionFile, readSessionEvents, type SessionEvent } from './transcript.js';
 import type { Row } from './store/types.js';
 
@@ -93,7 +94,7 @@ export function scanSessions(sessionsRoot: string): SessionFileInfo[] {
 }
 
 export function rowOf(db: DatabaseSync, filePath: string): Row | null {
-  return db.prepare('SELECT * FROM ingest_files WHERE path = ?').get(filePath) ?? null;
+  return backendOf(db).queues.ingestFile(String(filePath));
 }
 
 /**

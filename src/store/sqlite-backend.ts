@@ -235,6 +235,10 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
       return (stmt('SELECT id, text FROM memories').all() as Row[])
         .map((r) => ({ id: String(r.id), text: String(r.text ?? '') }));
     },
+    allIdTextStatus() {
+      return (stmt('SELECT id, text, status FROM memories').all() as Row[])
+        .map((r) => ({ id: String(r.id), text: String(r.text ?? ''), status: r.status === null || r.status === undefined ? null : String(r.status) }));
+    },
     gateRows() {
       return stmt('SELECT id, text, entities, ts, status FROM memories').all() as Array<{
         id: string; text: string; entities: string | null; ts: string | null; status: string | null;
@@ -271,6 +275,41 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
       } catch {
         return [];
       }
+    },
+    listFiltered({ status = null, type = null, limit = null, columns }) {
+      const where: string[] = [];
+      const args: SQLInputValue[] = [];
+      if (status !== null && status !== undefined && status !== '') {
+        where.push("COALESCE(NULLIF(status, ''), 'active') = ?");
+        args.push(String(status));
+      }
+      if (type !== null && type !== undefined && type !== '') {
+        where.push('type = ?');
+        args.push(String(type));
+      }
+      let sql = `SELECT ${columns.join(', ')} FROM memories`;
+      if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
+      sql += ' ORDER BY rowSeq ASC';
+      if (Number.isFinite(limit) && (limit as number) >= 0) {
+        sql += ' LIMIT ?';
+        args.push(Math.trunc(limit as number));
+      }
+      return stmt(sql).all(...args) as Row[];
+    },
+    countFiltered({ status = null, type = null }) {
+      const where: string[] = [];
+      const args: SQLInputValue[] = [];
+      if (status !== null && status !== undefined && status !== '') {
+        where.push("COALESCE(NULLIF(status, ''), 'active') = ?");
+        args.push(String(status));
+      }
+      if (type !== null && type !== undefined && type !== '') {
+        where.push('type = ?');
+        args.push(String(type));
+      }
+      let sql = 'SELECT count(*) AS c FROM memories';
+      if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
+      return countOf(stmt(sql).get(...args));
     },
     activeIdsOf(ids) {
       const list = ids.map(String);
@@ -641,6 +680,93 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
                           WHERE entity_key = ? AND version = ?
                             AND (? IS NULL OR lease_owner = ?)`)
         .run(String(message), Number(now), String(entityKey), Number(version), ownerText, ownerText).changes) || 0;
+    },
+    ingestFile(path) {
+      try { return stmt('SELECT * FROM ingest_files WHERE path = ?').get(String(path)) as Row | null; } catch { return null; }
+    },
+    ingestFileLastAcked(path) {
+      try {
+        const row = stmt('SELECT last_acked_ts FROM ingest_files WHERE path = ?').get(String(path)) as Row | undefined;
+        return Number(row?.last_acked_ts ?? 0);
+      } catch { return 0; }
+    },
+    ingestFileCount() {
+      try { return countOf(stmt('SELECT count(*) AS n FROM ingest_files').get()); } catch { return 0; }
+    },
+    pendingOp(id) {
+      try { return stmt('SELECT * FROM pending_ops WHERE id = ?').get(Number(id)) as Row | undefined; } catch { return undefined; }
+    },
+    pendingOpStatusAttempts(id) {
+      try {
+        const row = stmt('SELECT status, attempts FROM pending_ops WHERE id = ?').get(Number(id)) as Row | undefined;
+        return row ? { status: String(row.status ?? ''), attempts: Number(row.attempts ?? 0) } : undefined;
+      } catch { return undefined; }
+    },
+    pendingOpLastError(id) {
+      try {
+        const row = stmt('SELECT last_error FROM pending_ops WHERE id = ?').get(Number(id)) as Row | undefined;
+        return String(row?.last_error ?? '');
+      } catch { return ''; }
+    },
+    pendingOpByKindKey(kind, dedupeKey) {
+      try {
+        return stmt('SELECT * FROM pending_ops WHERE kind = ? AND dedupe_key = ?').get(String(kind), String(dedupeKey)) as Row | undefined;
+      } catch { return undefined; }
+    },
+    updatePendingOp(id, input) {
+      const sets: string[] = [];
+      const args: SQLInputValue[] = [];
+      if (input.status !== undefined) { sets.push('status = ?'); args.push(String(input.status)); }
+      if (input.attempts !== undefined) { sets.push('attempts = ?'); args.push(Number(input.attempts)); }
+      if (input.lastError !== undefined) { sets.push('last_error = ?'); args.push(input.lastError); }
+      if (input.nextTryAt !== undefined) { sets.push('next_try_at = ?'); args.push(Number(input.nextTryAt)); }
+      sets.push('updated_ts = ?'); args.push(Number(input.updatedTs));
+      args.push(Number(id));
+      return Number(stmt(`UPDATE pending_ops SET ${sets.join(', ')} WHERE id = ?`).run(...args).changes) || 0;
+    },
+    updatePendingOpByKindKey(kind, dedupeKey, input) {
+      return Number(stmt(`UPDATE pending_ops SET attempts = ?, next_try_at = ?, last_error = ?, updated_ts = ?
+                            WHERE kind = ? AND dedupe_key = ?`)
+        .run(Number(input.attempts), Number(input.nextTryAt), input.lastError, Number(input.updatedTs), String(kind), String(dedupeKey)).changes) || 0;
+    },
+    enqueueMergeOp({ dedupeKey, payload, nextTryAt, createdTs, updatedTs }) {
+      stmt(`INSERT INTO pending_ops
+        (kind, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts)
+        VALUES ('merge_op', ?, ?, 0, ?, ?, 'pending', ?, ?)
+        ON CONFLICT(kind, dedupe_key) DO UPDATE SET
+          payload_json = excluded.payload_json, updated_ts = excluded.updated_ts,
+          attempts = CASE WHEN pending_ops.status = 'dead' AND pending_ops.payload_json <> excluded.payload_json
+                          THEN 0 ELSE pending_ops.attempts END,
+          status = CASE WHEN pending_ops.status = 'dead' AND pending_ops.payload_json <> excluded.payload_json
+                        THEN 'pending' ELSE pending_ops.status END,
+          next_try_at = CASE WHEN pending_ops.status = 'dead' AND pending_ops.payload_json <> excluded.payload_json
+                             THEN excluded.updated_ts ELSE pending_ops.next_try_at END`)
+        .run(String(dedupeKey), String(payload), Number(nextTryAt), null, Number(createdTs), Number(updatedTs));
+    },
+    startCurateRun({ runId, channel, stage, owner, leaseExpires, now }) {
+      stmt(`INSERT INTO curate_run(run_id, channel, state, stage, cursor_json, budget_json, owner,
+                                   lease_expires, started_ts, heartbeat_ts, updated_ts)
+            VALUES (?, ?, 'executing', ?, '{}', '{}', ?, ?, ?, ?, ?)`)
+        .run(String(runId), String(channel), String(stage), String(owner), Number(leaseExpires),
+          Number(now), Number(now), Number(now));
+    },
+    finishCurateRun({ runId, state, cursor, budget, now, stopReason }) {
+      stmt(`UPDATE curate_run SET state=?, cursor_json=?, budget_json=?, updated_ts=?, heartbeat_ts=?,
+                                 lease_expires=0, stop_reason=? WHERE run_id=?`)
+        .run(String(state), String(cursor), String(budget), Number(now), Number(now), String(stopReason).slice(0, 300), String(runId));
+    },
+    reapCurateRuns(now, state) {
+      try {
+        return Number(stmt(`UPDATE curate_run SET state=?, updated_ts=?, stop_reason=?
+                              WHERE state='executing' AND lease_expires>0 AND lease_expires<?`)
+          .run(String(state), Number(now), 'lease_expired', Number(now)).changes) || 0;
+      } catch { return 0; }
+    },
+    insertCompactRun({ runId, budget, owner, now }) {
+      stmt(`INSERT INTO curate_run(run_id, channel, state, stage, cursor_json, budget_json, owner, lease_expires,
+                                   started_ts, heartbeat_ts, updated_ts)
+            VALUES (?, 'compact', 'done', 'compact', '{}', ?, ?, 0, ?, ?, ?)`)
+        .run(String(runId), String(budget), String(owner), Number(now), Number(now), Number(now));
     },
   };
 
@@ -1246,6 +1372,28 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
         orphans: countOf(stmt('SELECT count(*) AS c FROM vec_map v LEFT JOIN memories m ON m.id = v.id WHERE m.id IS NULL').get()),
         missing: countOf(stmt('SELECT count(*) AS c FROM memories m LEFT JOIN vec_map v ON v.id = m.id WHERE v.id IS NULL').get()),
       };
+    },
+    memoryRowsWithVectors(columns) {
+      if (!tableExists('vec_map')) return [];
+      ensureVec();
+      return stmt(`SELECT ${columns.map((c) => `m.${c}`).join(', ')}, i.embedding
+                     FROM memories m JOIN vec_map v ON v.id = m.id JOIN vec_items i ON i.rowid = v.rowid
+                    ORDER BY m.rowSeq ASC`).all() as Row[];
+    },
+    memoryRowsWithoutVectors(columns) {
+      if (!tableExists('vec_map')) return [];
+      ensureVec();
+      return stmt(`SELECT ${columns.map((c) => `m.${c}`).join(', ')}
+                     FROM memories m LEFT JOIN vec_map v ON v.id = m.id
+                    WHERE v.id IS NULL ORDER BY m.rowSeq ASC`).all() as Row[];
+    },
+    orphanVectors() {
+      if (!tableExists('vec_map')) return [];
+      ensureVec();
+      return stmt(`SELECT v.id, i.embedding, v.rowid AS vecRowid
+                     FROM vec_map v JOIN vec_items i ON i.rowid = v.rowid
+                     LEFT JOIN memories m ON m.id = v.id
+                    WHERE m.id IS NULL ORDER BY v.rowid ASC`).all() as Row[];
     },
     viewAll() {
       const out = new Map<string, Float32Array>();
