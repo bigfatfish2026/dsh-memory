@@ -20,6 +20,7 @@
  * 本来就只看 active），同时保留审计线索。
  */
 import type { MemoryRecord, StoreState } from './types.js';
+import { backendOf } from './sqlite-backend.js';
 
 /** 子段已落库、但整组还没判完的中间态；默认召回与 memory_entity 都不许看见。 */
 export const PENDING_SPLIT_STATUS = 'pending_split';
@@ -132,10 +133,7 @@ export function splitGroupFromRecords(records: MemoryRecord[], sourceTag: string
 export function splitGroupOf(state: StoreState, sourceTag: string): SplitGroupView {
   const source = String(sourceTag || '').trim();
   if (!source) return splitGroupFromRecords([], '');
-  const d = state.connect();
-  const rows = d.prepare(
-    'SELECT id, text, status, source, extra, rowSeq FROM memories WHERE source = ? ORDER BY rowSeq, id',
-  ).all(source) as Array<Record<string, unknown>>;
+  const rows = state.backend.memories.rowsBySource(source, ['id', 'text', 'status', 'source', 'extra', 'rowSeq']) as Array<Record<string, unknown>>;
   const records: MemoryRecord[] = [];
   for (const row of rows) {
     const rec: MemoryRecord = { id: String(row.id), text: String(row.text ?? ''), status: String(row.status ?? 'active'), source: String(row.source ?? '') };
@@ -203,9 +201,9 @@ function setGroupStatus(state: StoreState, ids: string[], status: string, reason
   if (!list.length) return 0;
   const now = new Date().toISOString();
   const changed = state.writeTx(label, (db) => {
-    const stmt = db.prepare('UPDATE memories SET status = ?, reason = ?, updatedAt = ? WHERE id = ? AND status = ?');
+    const backend = backendOf(db);
     let n = 0;
-    for (const id of list) n += Number(stmt.run(status, reason, now, id, PENDING_SPLIT_STATUS).changes) || 0;
+    for (const id of list) n += backend.memories.setStatusIf(id, PENDING_SPLIT_STATUS, status, reason, now);
     return n;
   });
   // 内存记录跟库同一口径地改（快照/召回都读 state.metas，不能只在库里改）

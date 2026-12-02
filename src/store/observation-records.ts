@@ -19,11 +19,12 @@
  * 默认召回剔除这类自动观察（isHiddenObservation）。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './sqlite-backend.js';
 import { buildNewRecord, commitWrite } from './records.js';
 import { assertTextLint } from './gate.js';
 import { writeCoarseEntities } from './entities.js';
 import { allocRowSeq, existingRowSeq, isActive, upsertRow } from './rows.js';
-import { hasMemoryLinkTable, OBSERVATION_PENDING_REVIEW_STATUS } from '../memory-link.js';
+import { OBSERVATION_PENDING_REVIEW_STATUS } from '../memory-link.js';
 import { entityKeysOf, notifyEntityNamesChanged } from './observe-notify.js';
 import { evidenceBindingOf } from '../sleep/observation-sources.js';
 import { normalizeEntity } from '../shared/entity-normalize.js';
@@ -139,10 +140,7 @@ function textOf(value: unknown): string {
 }
 
 function evidenceRows(d: DatabaseSync, ids: string[]): Map<string, MemoryRecord> {
-  const placeholders = ids.map(() => '?').join(',');
-  const rows = d.prepare(
-    `SELECT id, text, type, status, entities FROM memories WHERE id IN (${placeholders})`,
-  ).all(...ids) as Array<Record<string, unknown>>;
+  const rows = backendOf(d).memories.findByIds(ids, ['id', 'text', 'type', 'status', 'entities']) as Array<Record<string, unknown>>;
   const out = new Map<string, MemoryRecord>();
   for (const row of rows) {
     // memories.entities 是 JSON 文本列；这里逐行解成数组，交给 entityList 时不会再被逗号切开
@@ -243,10 +241,7 @@ function entityHits(d: DatabaseSync, names: string[]): CoarseHit[] {
   const norms = [...new Set(names.map((name) => normalizeEntity(name).norm).filter(Boolean))];
   if (!norms.length) return [];
   try {
-    const placeholders = norms.map(() => '?').join(',');
-    const rows = d.prepare(
-      `SELECT id, norm, display FROM entities WHERE norm IN (${placeholders})`,
-    ).all(...norms) as Array<Record<string, unknown>>;
+    const rows = backendOf(d).entities.findByNorms(norms) as Array<Record<string, unknown>>;
     return rows.map((row) => ({
       id: Number(row.id),
       norm: String(row.norm || ''),
@@ -272,31 +267,20 @@ function coarseHitsOf(state: StoreState, d: DatabaseSync, text: string, names: s
 
 /** 写 derived_from 边：唯一键 (src,dst,rel) 已存在就跳过，同事务。 */
 function writeEvidenceEdges(d: DatabaseSync, observationId: string, evidenceIds: string[], now: number): number {
-  if (!hasMemoryLinkTable(d)) return 0;
-  const stmt = d.prepare(
-    `INSERT OR IGNORE INTO memory_link(src, dst, rel, origin, attr_key, ts, created_ts)
-     VALUES (?, ?, ?, ?, '', ?, ?)`,
-  );
+  const backend = backendOf(d);
+  if (!backend.links.hasTable()) return 0;
   const iso = new Date(now).toISOString();
   let n = 0;
   for (const evidenceId of evidenceIds) {
-    const res = stmt.run(observationId, evidenceId, EVIDENCE_REL, EVIDENCE_ORIGIN, iso, now);
-    if (Number(res.changes) > 0) n += 1;
+    n += backend.links.insertEdge({ src: observationId, dst: evidenceId, rel: EVIDENCE_REL, origin: EVIDENCE_ORIGIN, ts: iso, createdTs: now });
   }
   return n;
 }
 
 /** 命中去重时把库里真实的边读回来（别拿这次入参冒充）。 */
 export function observationEvidence(db: DatabaseSync | null | undefined, observationId: string): string[] {
-  if (!db || !hasMemoryLinkTable(db)) return [];
-  try {
-    const rows = db.prepare(
-      `SELECT dst FROM memory_link WHERE src = ? AND rel = ? ORDER BY created_ts, dst`,
-    ).all(String(observationId), EVIDENCE_REL) as Array<{ dst?: unknown }>;
-    return rows.map((row) => String(row.dst)).filter(Boolean);
-  } catch {
-    return [];
-  }
+  if (!db) return [];
+  return backendOf(db).links.evidenceOf(observationId);
 }
 
 /**
@@ -309,10 +293,8 @@ export function observationEvidence(db: DatabaseSync | null | undefined, observa
 export function observationEpoch(db: DatabaseSync | null | undefined): number {
   if (!db) return 0;
   try {
-    const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(OBSERVATION_EPOCH_KEY) as
-      | { value?: unknown }
-      | undefined;
-    const n = Number(row?.value);
+    const value = backendOf(db).meta.value(OBSERVATION_EPOCH_KEY);
+    const n = Number(value);
     return Number.isFinite(n) ? Math.trunc(n) : 0;
   } catch {
     return 0;
@@ -323,10 +305,7 @@ export function observationEpoch(db: DatabaseSync | null | undefined): number {
 export function bumpObservationEpoch(d: DatabaseSync): number {
   try {
     const next = observationEpoch(d) + 1;
-    d.prepare(
-      `INSERT INTO meta(key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    ).run(OBSERVATION_EPOCH_KEY, String(next));
+    backendOf(d).meta.set(OBSERVATION_EPOCH_KEY, String(next));
     return next;
   } catch {
     return 0;
@@ -384,7 +363,7 @@ export async function saveObservation(
       created: false,
       text: String(duplicate.text),
       entities: entityList(duplicate.entities),
-      evidenceIds: observationEvidence(state.connect(), duplicate.id),
+      evidenceIds: observationEvidence(state.backend.connect(), duplicate.id),
       replaced: null,
       rowSeq: state.rowSeqById.get(duplicate.id) ?? null,
       status: String(duplicate.status || OBSERVATION_INITIAL_STATUS),
