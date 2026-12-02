@@ -239,7 +239,7 @@ flowchart LR
 
 源码在 `src/**/*.ts`，`lib/` 是 `pnpm run build` 的产物，进 `.gitignore`，手改会被下一次构建盖掉。构建是 `tsc --noEmit && tsdown`，类型不过就出不来；`prepare` 只在 install 时自动跑，且只有 `tsdown`。切分支、回滚、拉完远端先 `pnpm run build`，否则跑的还是旧产物。
 
-`pnpm test` 跑 `node --test test/`，全量 1022 条（2026-12-02 实测）。测试直接 import `lib/`，所以先构建。
+`pnpm test` 跑 `node --test test/`，全量 1026 条（2026-12-02 实测）。测试直接 import `lib/`，所以先构建。
 
 ### 数据库后端
 

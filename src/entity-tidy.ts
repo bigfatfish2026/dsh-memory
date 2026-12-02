@@ -37,6 +37,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { splitVersion } from './shared/entity-normalize.js';
 import type { PendingNameScan } from './person-maintain.js';
 import type { RelationSuspectScan } from './person-relation.js';
@@ -177,6 +178,11 @@ export interface TidyStmts {
   mergePersonPlay?: StatementSync;
   dropPersonPlay?: StatementSync;
   personLeft?: StatementSync;
+  /** 撤销合并要用的额外语句。 */
+  restoreSurface?: StatementSync;
+  dropMount?: StatementSync;
+  earlierMount?: StatementSync;
+  restorePerson?: PersonRestoreStmts | null;
   /** S6：person_relations 相关语句（表不存在时为 undefined）。 */
   personRelationsOf?: StatementSync;
   updateRelEnds?: StatementSync;
@@ -372,13 +378,7 @@ function makeUnion(): UnionFind {
 
 /** 给 entity_surface 缓存一个跨进程失效信号：epoch +1。没有 meta 表的库跳过，不拖累合并。 */
 function bumpSurfaceEpoch(db: DatabaseSync): void {
-  try {
-    const epoch = Number(db.prepare("SELECT value FROM meta WHERE key='entity_surface_epoch'").get()?.value || 0) + 1;
-    db.prepare("INSERT INTO meta(key,value) VALUES ('entity_surface_epoch',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-      .run(String(epoch));
-  } catch {
-    /* 老库没有 meta 表：跳过，缓存失效只能等进程重启 */
-  }
+  backendOf(db).tidy.bumpSurfaceEpoch();
 }
 
 /** 实体 → 它挂着的 surface 行（原文 + 出现次数）。 */
@@ -386,7 +386,7 @@ function surfaceMapOf(db: DatabaseSync): Map<number, SurfaceRow[]> {
   const out = new Map<number, SurfaceRow[]>();
   let rows: Array<{ surface: unknown; norm: unknown; entity_id: unknown; count: unknown; flag: unknown }> = [];
   try {
-    rows = db.prepare('SELECT surface, norm, entity_id, count, flag FROM entity_surface').all() as Array<{ surface: unknown; norm: unknown; entity_id: unknown; count: unknown; flag: unknown }>;
+    rows = backendOf(db).tidy.surfaceRowsFull() as Array<{ surface: unknown; norm: unknown; entity_id: unknown; count: unknown; flag: unknown }>;
   } catch {
     rows = [];
   }
@@ -427,20 +427,18 @@ function domainOf(domains: Map<number, PersonDomain>, id: number): PersonDomain 
 function personDomainsOf(db: DatabaseSync): Map<number, PersonDomain> | null {
   if (!hasPersonTables(db)) return null;
   const out = new Map<number, PersonDomain>();
-  const rows = (sql: string): Array<Record<string, unknown>> => {
-    try { return db.prepare(sql).all() as Array<Record<string, unknown>>; } catch { return []; }
-  };
-  for (const r of rows('SELECT entity_id, scope FROM person_names WHERE entity_id IS NOT NULL')) {
+  const rows = backendOf(db).tidy.personDomainRows();
+  for (const r of rows.names) {
     const d = domainOf(out, Number(r.entity_id));
     const scope = String(r.scope ?? '');
     if (scope && scope !== 'global') d.scopes.add(scope);
   }
-  for (const r of rows('SELECT entity_id, camp_id FROM person_plays')) {
+  for (const r of rows.plays) {
     const d = domainOf(out, Number(r.entity_id));
     const camp = String(r.camp_id ?? '');
     if (camp) d.camps.add(camp);
   }
-  for (const r of rows('SELECT entity_id, namespace, scope, key FROM person_identifiers')) {
+  for (const r of rows.identifiers) {
     const d = domainOf(out, Number(r.entity_id));
     d.keys.add(`${String(r.namespace)}|${String(r.scope)}|${String(r.key)}`);
   }
@@ -450,23 +448,12 @@ function personDomainsOf(db: DatabaseSync): Map<number, PersonDomain> | null {
 /** 单实体版（apply 事务内复核用；按 entity_id 走索引，不整表读）。 */
 function personDomainOfEntity(db: DatabaseSync, id: number): PersonDomain | null {
   if (!hasPersonTables(db)) return null;
+  const found = backendOf(db).tidy.personDomainOfEntity(Number(id));
+  if (!found) return null;
   const d = emptyDomain();
-  try {
-    for (const r of db.prepare('SELECT scope FROM person_names WHERE entity_id=?').all(id)) {
-      const scope = String((r as { scope?: unknown }).scope ?? '');
-      if (scope && scope !== 'global') d.scopes.add(scope);
-    }
-    for (const r of db.prepare('SELECT camp_id FROM person_plays WHERE entity_id=?').all(id)) {
-      const camp = String((r as { camp_id?: unknown }).camp_id ?? '');
-      if (camp) d.camps.add(camp);
-    }
-    for (const r of db.prepare('SELECT namespace, scope, key FROM person_identifiers WHERE entity_id=?').all(id)) {
-      const row = r as { namespace?: unknown; scope?: unknown; key?: unknown };
-      d.keys.add(`${String(row.namespace)}|${String(row.scope)}|${String(row.key)}`);
-    }
-  } catch {
-    return null;
-  }
+  for (const x of found.scopes) d.scopes.add(x);
+  for (const x of found.camps) d.camps.add(x);
+  for (const x of found.keys) d.keys.add(x);
   return d;
 }
 
@@ -478,12 +465,6 @@ function personDomainHit(a: PersonDomain, b: PersonDomain): string {
   return '';
 }
 
-/**
- * 两个实体能不能自动合的人物证据判断（审计 P0-5）：
- *   - 非人物实体、或老库没有人物表：不套这条（旧行为）；
- *   - 双方都是 person：必须共享硬键，或共享非 global 的 scope / 团；否则只报不合。
- * 事务内复核走同一个函数（evidence 现取）。
- */
 function personPairProof(x: TidyEntity, y: TidyEntity, domains: Map<number, PersonDomain> | null): { ok: boolean; detail: string } {
   if (!domains) return { ok: true, detail: '' };
   if (x.etype !== 'person' || y.etype !== 'person') return { ok: true, detail: '' };
@@ -496,7 +477,6 @@ function personPairProof(x: TidyEntity, y: TidyEntity, domains: Map<number, Pers
   return { ok: false, detail: `scope 无交集（${name(a)} vs ${name(b)}）` };
 }
 
-/** apply 事务内复核用：现查两个实体的域证据，再走同一判定。 */
 function personPairProofNow(db: DatabaseSync, x: TidyEntity, y: TidyEntity): { ok: boolean; detail: string } {
   if (x.etype !== 'person' || y.etype !== 'person') return { ok: true, detail: '' };
   if (!hasPersonTables(db)) return { ok: true, detail: '' };
@@ -508,12 +488,11 @@ function personPairProofNow(db: DatabaseSync, x: TidyEntity, y: TidyEntity): { o
   return { ok: false, detail: '事务内复核：人物 scope 无交集' };
 }
 
-/** 某实体挂了多少条 memory_entity（真数，不信 mem_count 列）。 */
 function mountCount(db: DatabaseSync, entityId: number, cache?: Map<number, number> | null): number {
   if (cache && cache.has(entityId)) return cache.get(entityId)!;
   let n = 0;
   try {
-    n = Number((db.prepare('SELECT count(*) AS n FROM memory_entity WHERE entity_id=?').get(entityId) as { n?: unknown } | undefined)?.n || 0);
+    n = backendOf(db).entities.mountCount(Number(entityId));
   } catch {
     n = 0;
   }
@@ -822,9 +801,7 @@ function reportCandidatesOf({ entities, autoOf, mountOf }: {
  */
 export function scanEntityTidy(db: DatabaseSync, { log = null }: { log?: ((line: string) => void) | null } = {}): TidyScanResult {
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
-  const rows = db.prepare(
-    "SELECT id, norm, display, etype, mem_count FROM entities WHERE status='active' ORDER BY id",
-  ).all() as Array<{ id: unknown; norm: unknown; display: unknown; etype: unknown; mem_count: unknown }>;
+  const rows = backendOf(db).tidy.activeEntityRows() as Array<{ id: unknown; norm: unknown; display: unknown; etype: unknown; mem_count: unknown }>;
   const entities = rows.map((r) => ({
     id: Number(r.id),
     norm: String(r.norm || ''),
@@ -906,13 +883,12 @@ export function scanEntityTidy(db: DatabaseSync, { log = null }: { log?: ((line:
 
 /** memory_entity 有哪些列（老库没有 origin）。表不在时 PRAGMA 返回空集，由调用方按「没有 origin」处理。 */
 function memoryEntityColumns(db: DatabaseSync): Set<string> {
-  return new Set(db.prepare("PRAGMA table_info('memory_entity')").all().map((r) => String(r.name)));
+  return new Set(backendOf(db).columnNames('memory_entity'));
 }
 
 /** person_* 三张表是否齐全（S1 之前的老库没有）。 */
 export function hasPersonTables(db: DatabaseSync): boolean {
-  const rows = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('person_identifiers','person_names','person_plays')").all();
-  return rows.length === 3;
+  return backendOf(db).tidy.hasPersonTables();
 }
 
 /**
@@ -1049,70 +1025,7 @@ function moveRelationRows(stmts: TidyStmts, { src, dst, snapshot }: { src: numbe
  */
 function prepareApplyStatements(db: DatabaseSync): { stmts: TidyStmts | null; error: string } {
   const hasOrigin = memoryEntityColumns(db).has('origin');
-  const hasPerson = hasPersonTables(db);
-  const stmts: TidyStmts = { hasOrigin, hasPerson } as TidyStmts;
-  try {
-    // 空串按 active 读出（口径同 entity-worker 的 COALESCE）：这一列是「搬走再插回」的搬运源，
-    // 原样搬会把老库的空串搬成新行；存量已于 2026-11-20 清洗，老 evidence 另在 undo 写回处兜底。
-    // origin 只在新库有：撤回要按原值写回，不能一律改成 manual（审计 P0-1）。
-    stmts.selectMounts = db.prepare(`SELECT memory_id, role, ts,
-        COALESCE(NULLIF(status, ''), 'active') AS status,
-        attrs, version, prev_memory_id${hasOrigin ? ", COALESCE(origin, '') AS origin" : ''}
-      FROM memory_entity WHERE entity_id=?`);
-    stmts.mountRow = db.prepare('SELECT * FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
-  } catch (error) {
-    return { stmts: null, error: `memory_entity 读不了（${String((error as { message?: unknown } | null | undefined)?.message || error)}）` };
-  }
-  try {
-    stmts.insertMount = hasOrigin
-      ? db.prepare(`INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id, origin)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      : db.prepare(`INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-    // 搬移语句一律带 entity_id 双约束：只搬「确实还挂在 src 上」的那几行，
-    // 中途被别人挪走的行不许顺手改走（审计 实体高-1 / 高-2）。
-    stmts.moveSurfaces = db.prepare('UPDATE entity_surface SET entity_id=? WHERE surface=? AND entity_id=?');
-    stmts.surfacesOf = db.prepare('SELECT surface, norm FROM entity_surface WHERE entity_id=?');
-    stmts.deleteMount = db.prepare('DELETE FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
-    stmts.mountOf = db.prepare('SELECT 1 AS ok FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
-    stmts.entityOf = db.prepare('SELECT id, display, status FROM entities WHERE id=?');
-    stmts.setStatus = db.prepare('UPDATE entities SET status=?, last_seen=? WHERE id=?');
-    stmts.recalc = db.prepare('UPDATE entities SET mem_count=(SELECT count(*) FROM memory_entity WHERE entity_id=?) WHERE id=?');
-    stmts.recordMerge = db.prepare(`INSERT INTO entity_merge(src_entity, dst_entity, reason, evidence, run_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)`);
-    if (hasPerson) {
-      stmts.personNamesOf = db.prepare('SELECT * FROM person_names WHERE entity_id=?');
-      stmts.personPlaysOf = db.prepare('SELECT * FROM person_plays WHERE entity_id=?');
-      stmts.personIdentifiersOf = db.prepare('SELECT * FROM person_identifiers WHERE entity_id=?');
-      stmts.movePersonNames = db.prepare('UPDATE person_names SET entity_id=? WHERE entity_id=?');
-      stmts.movePersonIdentifier = db.prepare('UPDATE person_identifiers SET entity_id=? WHERE id=?');
-      stmts.mergePersonIdentifier = db.prepare('UPDATE person_identifiers SET source=?, confidence=? WHERE id=?');
-      stmts.dropPersonIdentifier = db.prepare('DELETE FROM person_identifiers WHERE id=?');
-      stmts.movePersonPlay = db.prepare('UPDATE person_plays SET entity_id=? WHERE id=?');
-      stmts.mergePersonPlay = db.prepare('UPDATE person_plays SET source=?, confidence=? WHERE id=?');
-      stmts.dropPersonPlay = db.prepare('DELETE FROM person_plays WHERE id=?');
-      stmts.personLeft = db.prepare(`SELECT
-          (SELECT count(*) FROM person_names WHERE entity_id=?)
-        + (SELECT count(*) FROM person_plays WHERE entity_id=?)
-        + (SELECT count(*) FROM person_identifiers WHERE entity_id=?) AS n`);
-      // S6：关系边表（S6 之前的老库没有）。src、dst 两列都要改指，撞 uq_rel_live 时合并。
-      const hasRel = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_relations'").get());
-      if (hasRel) {
-        stmts.personRelationsOf = db.prepare('SELECT * FROM person_relations WHERE src_entity_id=? OR dst_entity_id=?');
-        stmts.updateRelEnds = db.prepare('UPDATE person_relations SET src_entity_id=?, dst_entity_id=? WHERE id=?');
-        stmts.findLiveRel = db.prepare(`SELECT * FROM person_relations
-          WHERE src_entity_id=? AND coalesce(dst_entity_id,-1)=coalesce(?,-1)
-            AND coalesce(dst_label,'')=coalesce(?,'') AND kind=? AND scope=?
-            AND valid_to='' AND status IN ('active','pending')`);
-        stmts.mergeRel = db.prepare('UPDATE person_relations SET evidence=?, confidence=?, valid_from=?, source=?, updated_at=? WHERE id=?');
-        stmts.dropRel = db.prepare('DELETE FROM person_relations WHERE id=?');
-        stmts.relLeft = db.prepare('SELECT count(*) AS n FROM person_relations WHERE src_entity_id=? OR dst_entity_id=?');
-      }
-    }
-  } catch (error) {
-    return { stmts: null, error: `账本表不全（${String((error as { message?: unknown } | null | undefined)?.message || error)}）` };
-  }
-  return { stmts, error: '' };
+  return backendOf(db).tidy.applyStatements(hasOrigin);
 }
 
 /**
@@ -1341,7 +1254,7 @@ function recalcChain(db: DatabaseSync, ids: unknown[]): number[] {
   // 合并链上（含已撤销的历史行）所有碰过的实体一起重算 mem_count：链式合并会让
   // 中间实体的计数在撤一条之后仍然虚高，只重算 src/dst 两个数是不够的。
   const set = new Set(ids.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0));
-  const rows = db.prepare('SELECT src_entity, dst_entity FROM entity_merge').all();
+  const rows = backendOf(db).tidy.entityMergeRows();
   let grew = true;
   while (grew) {
     grew = false;
@@ -1353,8 +1266,7 @@ function recalcChain(db: DatabaseSync, ids: unknown[]): number[] {
       if (!set.has(b)) { set.add(b); grew = true; }
     }
   }
-  const recalc = db.prepare('UPDATE entities SET mem_count=(SELECT count(*) FROM memory_entity WHERE entity_id=?) WHERE id=?');
-  for (const id of set) recalc.run(id, id);
+  for (const id of set) backendOf(db).tidy.recalcMemCount(id);
   return [...set];
 }
 
@@ -1591,50 +1503,6 @@ function restorePersonEvidence(stmts: PersonRestoreStmts | null, person: PersonT
   return restored;
 }
 
-/** undo 要用的三表语句；老库没有人物表返回 null。 */
-function preparePersonRestore(db: DatabaseSync): PersonRestoreStmts | null {
-  if (!hasPersonTables(db)) return null;
-  return {
-    byId: {
-      names: db.prepare('SELECT * FROM person_names WHERE id=?'),
-      plays: db.prepare('SELECT * FROM person_plays WHERE id=?'),
-      identifiers: db.prepare('SELECT * FROM person_identifiers WHERE id=?'),
-    },
-    setEntity: {
-      names: db.prepare('UPDATE person_names SET entity_id=? WHERE id=? AND entity_id=?'),
-      plays: db.prepare('UPDATE person_plays SET entity_id=? WHERE id=? AND entity_id=?'),
-      identifiers: db.prepare('UPDATE person_identifiers SET entity_id=? WHERE id=? AND entity_id=?'),
-    },
-    setMerged: {
-      plays: db.prepare('UPDATE person_plays SET source=?, confidence=? WHERE id=?'),
-      identifiers: db.prepare('UPDATE person_identifiers SET source=?, confidence=? WHERE id=?'),
-    },
-    insert: {
-      names: db.prepare(`INSERT INTO person_names
-        (id, entity_id, scope, norm, display, kind, evidence, confidence, first_seen, last_seen)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-      plays: db.prepare(`INSERT INTO person_plays
-        (id, entity_id, camp_id, role_norm, role_disp, source, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)`),
-      identifiers: db.prepare(`INSERT INTO person_identifiers
-        (id, entity_id, namespace, scope, key, source, confidence, valid_from, valid_to)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-    },
-    relation: (() => {
-      const hasRel = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_relations'").get());
-      if (!hasRel) return null;
-      return {
-        byId: db.prepare('SELECT * FROM person_relations WHERE id=?'),
-        setSrc: db.prepare('UPDATE person_relations SET src_entity_id=? WHERE id=? AND src_entity_id=?'),
-        setDst: db.prepare('UPDATE person_relations SET dst_entity_id=? WHERE id=? AND dst_entity_id=?'),
-        insert: db.prepare(`INSERT INTO person_relations
-          (id, src_entity_id, dst_entity_id, dst_label, kind, direction, scope, source, confidence, evidence,
-           valid_from, valid_to, status, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-      };
-    })(),
-  };
-}
-
 /**
  * 撤回关系边：按快照 id 找行，被改到 dst 的端点改回 src；合并时删掉的 src 行按原 id 插回。
  * 合后被人工改过的行不覆盖（抛 person_conflict 让整步回滚）。
@@ -1678,9 +1546,16 @@ export function undoEntityMerge(db: DatabaseSync, { mergeId = 0, log = null, now
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
   const hasOrigin = memoryEntityColumns(db).has('origin');
   const undoAt = new Date(now).toISOString();
+  const prepared = prepareApplyStatements(db).stmts;
   const stmts: TidyUndoStmts = {
-    hasOrigin, hasPerson: hasPersonTables(db), restoreSurface: null, insertMount: null, dropMount: null,
-    mountRow: null, earlierMount: null, restorePerson: null,
+    hasOrigin,
+    hasPerson: prepared?.hasPerson ?? hasPersonTables(db),
+    restoreSurface: prepared?.restoreSurface ?? null,
+    insertMount: prepared?.insertMount ?? null,
+    dropMount: prepared?.dropMount ?? null,
+    mountRow: prepared?.mountRow ?? null,
+    earlierMount: prepared?.earlierMount ?? null,
+    restorePerson: prepared?.restorePerson ?? null,
   };
   let row: Record<string, unknown> = null as unknown as Record<string, unknown>;
   // 事务里要提前收手的分支：抛一个带结果的哨兵，由 withTransaction 回滚，再在外层原样返回。
@@ -1693,17 +1568,13 @@ export function undoEntityMerge(db: DatabaseSync, { mergeId = 0, log = null, now
   try {
     const out: TidyUndoResult & { logLine: string } = withNestedTransaction(db, `tidy_undo_${mergeId || 'last'}`, () => {
       // 读也进事务（审计 实体中-5）：先拿写锁再读，读完到写完之间别人插不进来
-      row = mergeId
-        ? db.prepare("SELECT * FROM entity_merge WHERE id=? AND undone_at=''").get(Number(mergeId)) as Record<string, unknown>
-        : db.prepare("SELECT * FROM entity_merge WHERE undone_at='' ORDER BY id DESC LIMIT 1").get() as Record<string, unknown>;
+      row = backendOf(db).tidy.mergeRowById(mergeId ? Number(mergeId) : null) as Record<string, unknown>;
       if (!row) abort({ ok: false, reason: 'no_merge', restored: 0, skipped: 0 });
       const src = Number(row.src_entity);
       const dst = Number(row.dst_entity);
       // 链上还有更新的合并压着这条时先别撤（审计 实体高-1）：先撤 id 更大的那条，
       // 否则我们搬回去的行会落在已经并走的实体上，再撤新的那条就是重复挂载。
-      const newer = db.prepare(`SELECT id FROM entity_merge
-          WHERE undone_at='' AND id>? AND (src_entity IN (?,?) OR dst_entity IN (?,?))
-          ORDER BY id DESC LIMIT 1`).get(Number(row.id), src, dst, src, dst);
+      const newer = backendOf(db).tidy.newerMerge(Number(row.id), src, dst);
       if (newer) {
         const blockingMergeId = Number(newer.id);
         abort(
@@ -1739,31 +1610,17 @@ export function undoEntityMerge(db: DatabaseSync, { mergeId = 0, log = null, now
         );
       }
       // 搬回一律带 entity_id 约束：只把「现在还挂在 dst 上」的行搬回 src
-      stmts.restoreSurface = db.prepare('UPDATE entity_surface SET entity_id=? WHERE surface=? AND entity_id=?');
-      stmts.insertMount = hasOrigin
-        ? db.prepare(`INSERT INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id, origin)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        : db.prepare(`INSERT INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-      stmts.dropMount = db.prepare('DELETE FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
-      stmts.mountRow = db.prepare('SELECT * FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
-      stmts.earlierMount = db.prepare(`SELECT 1 AS ok FROM entity_merge e, json_each(e.evidence, '$.mounts') j
-        WHERE e.id < ? AND e.undone_at = '' AND e.dst_entity = ?
-          AND j.value ->> '$.memory_id' = ? AND j.value ->> '$.role' = ?
-        LIMIT 1`);
-      stmts.restorePerson = preparePersonRestore(db);
       const person = ev.person && typeof ev.person === 'object'
         ? ev.person as PersonTableSnapshot
         : null;
-      const personRestored = restorePersonEvidence(stmts.restorePerson, person, { src, dst });
+      const personRestored = restorePersonEvidence(stmts.restorePerson ?? null, person, { src, dst });
       const surfaceCounts = restoreSurfacesOf(stmts, { src, dst, surfaces });
       const mountCounts = restoreMountsOf(stmts, { mergeId: Number(row.id), src, dst, mounts });
       const counts = { ...surfaceCounts, ...mountCounts };
-      db.prepare("UPDATE entities SET status='active', last_seen=? WHERE id=?").run(undoAt, src);
+      backendOf(db).tidy.setEntityStatus(src, 'active', undoAt);
       // 链上所有碰过的实体一起重算：只算 src/dst 两个数，中间实体的 mem_count 会虚高
       recalcChain(db, [src, dst]);
-      const marked = Number(db.prepare("UPDATE entity_merge SET undone_at=? WHERE id=? AND undone_at=''")
-        .run(undoAt, Number(row.id)).changes) || 0;
+      const marked = backendOf(db).tidy.markMergeUndone(Number(row.id), undoAt);
       if (marked !== 1) {
         abort(
           { ok: false, reason: 'already_undone', mergeId: Number(row.id), restored: 0, skipped: 0 },
@@ -1819,7 +1676,7 @@ export function undoEntityTidyRun(db: DatabaseSync, { runId = '', log = null, no
   if (!key) return { ok: false, reason: 'run_id_required', runId: '', undone: 0, failed: 0, mergeIds: [] };
   let rows: Array<{ id: unknown }> = [];
   try {
-    rows = db.prepare("SELECT id FROM entity_merge WHERE run_id=? AND undone_at='' ORDER BY id DESC").all(key) as Array<{ id: unknown }>;
+    rows = backendOf(db).tidy.mergeRowsByRun(key) as Array<{ id: unknown }>;
   } catch (error) {
     return { ok: false, reason: String((error as { message?: unknown } | null | undefined)?.message || error), runId: key, undone: 0, failed: 0, mergeIds: [] };
   }
