@@ -32,6 +32,7 @@ import {
   judgeSuspected, buildLintRedoFeedback, mergeReviewRejects, lintKeptMarker,
 } from '../lint-review.js';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from '../store/sqlite-backend.js';
 import type { JudgeResult, ReviewItem, ReviewOpts } from '../lint-review.js';
 import type { LlmServiceLike } from '../llm-service.js';
 import type { Row } from '../store/types.js';
@@ -852,8 +853,7 @@ async function askParts({
 /** 读同一条 split_item 的旧 payload（回队时合并用）；表不在/JSON 坏一律当空对象。 */
 function priorSplitPayload(db: DatabaseSync, sourceId: unknown): Row {
   try {
-    const row = db.prepare("SELECT payload_json FROM pending_ops WHERE kind = 'split_item' AND dedupe_key = ?")
-      .get(String(sourceId)) as { payload_json?: string } | undefined;
+    const row = backendOf(db).queues.pendingOpByKindKey('split_item', String(sourceId)) as { payload_json?: string } | undefined;
     const parsed = row?.payload_json ? JSON.parse(row.payload_json) : null;
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Row : {};
   } catch {

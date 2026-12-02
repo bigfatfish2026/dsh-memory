@@ -7,6 +7,7 @@ import { recordAttempt } from '../ledger.js';
 import { enqueueSplitItem } from '../split-queue.js';
 import { relatedEntries } from '../related.js';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from '../store/sqlite-backend.js';
 import type { MemoryClusterItem } from '../batch-planner.js';
 import type { MemoryRecord, MemoryView } from '../store/types.js';
 import type { KeyLogConfig } from '../file-log.js';
@@ -100,9 +101,9 @@ function bumpMergeBatch(fp: string, cluster: MemoryClusterItem[], lastError: unk
     const rec = recordAttempt({ attempts: row?.attempts as number | undefined, maxAttempts: MAX_ATTEMPTS, error: message, now });
     const attempts = rec.attempts;
     const dead = rec.dead;
-    db.prepare(
-      'UPDATE pending_ops SET attempts = ?, status = ?, last_error = ?, next_try_at = ?, updated_ts = ? WHERE id = ?',
-    ).run(attempts, rec.status, rec.message, now, now, row.id as string | number);
+    backendOf(db).queues.updatePendingOp(row.id as string | number, {
+      attempts, status: rec.status, lastError: rec.message, nextTryAt: now, updatedTs: now,
+    });
     if (dead) {
       log(cfg, `[merge] WARN merge_batch dead fp=${fp} attempts=${attempts} last_error=${message} ids=${ids.join(',')}`);
     } else {

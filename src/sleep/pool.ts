@@ -23,6 +23,7 @@ import {
 } from '../item-review-cache.js';
 import type { ReviewItem, ItemReviewCache } from '../item-review-cache.js';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from '../store/sqlite-backend.js';
 import type { DueOp } from '../ingest-index.js';
 import type { MemoryRecord, MemoryView, SnapshotView, Row } from '../store/types.js';
 import type { BatchPlanner } from '../batch-planner.js';
@@ -309,7 +310,7 @@ function planPoolQueues(db: DatabaseSync, { dryRun, lastSleepAt }: { dryRun: boo
   // ① ingest：扫文件 + bootstrap + planFiles（与 legacy 同一份判定，不另写一套）
   const files = scanSessions(cfg.sessionsRoot);
   out.files = files.length;
-  const rows = Number(db.prepare('SELECT count(*) AS n FROM ingest_files').get()?.n ?? 0);
+  const rows = backendOf(db).queues.ingestFileCount();
   if (!rows && files.length) {
     const boot = bootstrapLegacy(db, files, lastSleepAt, { dryRun, log: (line: string) => log(cfg, line) });
     out.legacy = boot.legacy;

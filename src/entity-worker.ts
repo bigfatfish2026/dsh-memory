@@ -204,11 +204,9 @@ export function entityLog(cfg: EntityWorkerConfig | null | undefined, line: stri
 function startRun(db: DatabaseSync, { now = Date.now(), channel = 'curate' }: { now?: number; channel?: string } = {}): string | null {
   const runId = `r_${now.toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
   try {
-    db.prepare(
-      `INSERT INTO curate_run(run_id, channel, state, stage, cursor_json, budget_json, owner,
-                              lease_expires, started_ts, heartbeat_ts, updated_ts)
-       VALUES (?, ?, 'executing', 'entity_extract', '{}', '{}', ?, ?, ?, ?, ?)`,
-    ).run(runId, channel, leaseOwner(), now + LEASE_MS, now, now, now);
+    backendOf(db).queues.startCurateRun({
+      runId, channel, stage: 'entity_extract', owner: leaseOwner(), leaseExpires: now + LEASE_MS, now,
+    });
   } catch {
     return null;
   }
@@ -218,11 +216,10 @@ function startRun(db: DatabaseSync, { now = Date.now(), channel = 'curate' }: { 
 function finishRun(db: DatabaseSync, runId: string | null, { state = 'done', cursor = {}, budget = {}, now = Date.now(), stopReason = '' }: { state?: string; cursor?: Record<string, unknown>; budget?: Record<string, unknown>; now?: number; stopReason?: unknown } = {}): void {
   if (!runId) return;
   try {
-    db.prepare(
-      `UPDATE curate_run
-          SET state=?, cursor_json=?, budget_json=?, updated_ts=?, heartbeat_ts=?, lease_expires=0, stop_reason=?
-        WHERE run_id=?`,
-    ).run(state, JSON.stringify(cursor), JSON.stringify(budget), now, now, String(stopReason).slice(0, 300), runId);
+    backendOf(db).queues.finishCurateRun({
+      runId, state, cursor: JSON.stringify(cursor), budget: JSON.stringify(budget), now,
+      stopReason: String(stopReason),
+    });
   } catch {
     /* run 表坏了不影响队列本身 */
   }
@@ -245,12 +242,7 @@ function finishRun(db: DatabaseSync, runId: string | null, { state = 'done', cur
 export function reapStaleRuns(db: DatabaseSync | null | undefined, { now = Date.now(), state = 'aborted' }: { now?: number; state?: string } = {}): number {
   if (!db) return 0;
   try {
-    const got = db.prepare(
-      `UPDATE curate_run
-          SET state=?, updated_ts=?, stop_reason=?
-        WHERE state='executing' AND lease_expires>0 AND lease_expires<?`,
-    ).run(state, now, 'lease_expired', now).changes;
-    return Number(got) || 0;
+    return backendOf(db).queues.reapCurateRuns(now, state);
   } catch {
     // 表不在（老库没跑 apply-curate-schema）/ 表坏了：不拦队列本身
     return 0;

@@ -16,6 +16,7 @@ import type { MemoryView } from '../store/types.js';
 import type { SleepCfg, SleepStore } from './env.js';
 import type { LintActions, LintAsked } from './lint.js';
 import type { TranscriptConfig } from '../transcript.js';
+import { backendOf } from '../store/sqlite-backend.js';
 
 /** 入口冲突检查的汇总。 */
 export interface IngestConflictInfo {
@@ -177,7 +178,8 @@ async function prepareOneFile(filePath: string): Promise<PreparedFile> {
   const db = store.db();
   const events = readSessionEvents(filePath);
   if (!events) throw new Error('read_fail');
-  const row = db.prepare('SELECT last_acked_ts FROM ingest_files WHERE path = ?').get(filePath);
+  const lastAcked = backendOf(db).queues.ingestFileLastAcked(String(filePath));
+  const row = { last_acked_ts: lastAcked };
   const acked = Number(row?.last_acked_ts) || 0;
   const lastTs = lastEventTsOf(events);
   if (lastTs <= acked) {
@@ -289,7 +291,7 @@ async function ingestByFilePass({ dryRun, lastSleepAt }: { dryRun: boolean; last
   // ② 扫文件 + 首次 bootstrap + 算待处理清单
   const files = scanSessions(cfg.sessionsRoot);
   stats.scanned = files.length;
-  const rows = Number(db.prepare('SELECT count(*) AS n FROM ingest_files').get()?.n ?? 0);
+  const rows = backendOf(db).queues.ingestFileCount();
   if (!rows && files.length) {
     const boot = bootstrapLegacy(db, files, lastSleepAt, { dryRun, log: (line) => log(cfg, line) });
     stats.legacy = boot.legacy;

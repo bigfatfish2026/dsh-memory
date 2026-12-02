@@ -23,6 +23,7 @@ import { runObservationPass } from './observation-pass.js';
 import type { ObservationPassOutcome, ObservationPassStore } from './observation-pass.js';
 import type { AskObservationResult } from './model-calls.js';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from '../store/sqlite-backend.js';
 import type { ChannelPoolOptions } from '../pool.js';
 import type { ConcurrencyPick } from '../concurrency.js';
 import type { SleepCfg, SleepCtx, SleepStore } from './env.js';
@@ -365,17 +366,11 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
     // 收尾：cache 轮转归 compact（纯本地，0 次 LLM），并写一条 curate_run 让 channelStats 能报 llm/local
     try {
       const nowTs = Date.now();
-      db.prepare(
-        `INSERT INTO curate_run(run_id, channel, state, stage, cursor_json, budget_json, owner, lease_expires, started_ts, heartbeat_ts, updated_ts)
-         VALUES (?, 'compact', 'done', 'compact', '{}', ?, ?, 0, ?, ?, ?)`,
-      ).run(
-        `c_${nowTs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        JSON.stringify({ llm_calls: compactStats.llm, local_ops: compactStats.local, ops: compactStats.ops }),
-        sleepOwner,
-        nowTs,
-        nowTs,
-        nowTs,
-      );
+      backendOf(db).queues.insertCompactRun({
+        runId: `c_${nowTs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        budget: JSON.stringify({ llm_calls: compactStats.llm, local_ops: compactStats.local, ops: compactStats.ops }),
+        owner: sleepOwner, now: nowTs,
+      });
     } catch {
       /* curate_run 不在就只靠内存日志 */
     }

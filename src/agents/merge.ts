@@ -24,6 +24,7 @@ import {
   judgeSuspected, buildLintRedoFeedback, mergeReviewRejects, lintKeptMarker, lintMarksOf,
 } from '../lint-review.js';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from '../store/sqlite-backend.js';
 import type { ReviewItem, ReviewOpts } from '../lint-review.js';
 import type { LlmServiceLike } from '../llm-service.js';
 
@@ -1208,22 +1209,9 @@ export function recordInvalidOps(db: DatabaseSync, invalid: InvalidMergeOp[], { 
     try {
       // 老账本不重置 attempts；但同一 dedupe_key 上来了**不同的 payload**（quote/text 变了）
       // 就是新证据，把 dead 拉回 pending、attempts 清零，否则一条死账会把新重放永久卡住。
-      db.prepare(`INSERT INTO pending_ops
-        (kind, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts)
-        VALUES ('merge_op', ?, ?, 0, ?, ?, 'pending', ?, ?)
-        ON CONFLICT(kind, dedupe_key) DO UPDATE SET
-          payload_json = excluded.payload_json,
-          updated_ts = excluded.updated_ts,
-          attempts = CASE
-            WHEN pending_ops.status = 'dead' AND pending_ops.payload_json <> excluded.payload_json
-            THEN 0 ELSE pending_ops.attempts END,
-          status = CASE
-            WHEN pending_ops.status = 'dead' AND pending_ops.payload_json <> excluded.payload_json
-            THEN 'pending' ELSE pending_ops.status END,
-          next_try_at = CASE
-            WHEN pending_ops.status = 'dead' AND pending_ops.payload_json <> excluded.payload_json
-            THEN excluded.updated_ts ELSE pending_ops.next_try_at END`)
-        .run(key, payload, now, entry.reason, now, now);
+      backendOf(db).queues.enqueueMergeOp({
+        dedupeKey: String(key), payload: String(payload), nextTryAt: now, createdTs: now, updatedTs: now,
+      });
       written.push(key);
     } catch (error) {
       log?.(

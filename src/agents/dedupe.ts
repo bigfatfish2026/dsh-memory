@@ -17,6 +17,7 @@
  *   source='rule'  规则层直接命中（字面 hash 完全相同 / 相似度没到阈值），没花模型调用
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from '../store/sqlite-backend.js';
 import { findCandidates, judge } from '../write-gate.js';
 import type { CandidateHints, GateStore, GateVerdict, KnnFn } from '../write-gate.js';
 import { maxTokensOption } from '../llm-params.js';
@@ -177,7 +178,7 @@ function recallList(target: unknown, hints: CandidateHints): DedupeRecallEntry[]
   const meta = new Map<string, { text: unknown; status: unknown }>();
   if (db) {
     try {
-      for (const row of db.prepare('SELECT id, text, status FROM memories').all() as Array<{ id: unknown; text: unknown; status: unknown }>) {
+      for (const row of backendOf(db).memories.allIdTextStatus() as Array<{ id: unknown; text: unknown; status: unknown }>) {
         meta.set(String(row.id), { text: row.text, status: row.status || 'active' });
       }
     } catch {

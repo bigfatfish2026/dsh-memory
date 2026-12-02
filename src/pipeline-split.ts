@@ -26,6 +26,7 @@
  *     本轮失败过的 id 不再在同一轮里被重新领到（next_try_at=now 会让它们立刻又到期）。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { dueOps, enqueue, markOp, MAX_ATTEMPTS, type DueOp } from './ingest-index.js';
 import { sha1Hex } from './fingerprint.js';
 import { hasLegalCutPoint, recordSplitFailure, split } from './agents/split.js';
@@ -642,7 +643,8 @@ async function runSplitBatch(tasks: SplitTask[], concurrency: number, prepare: (
 function retryIfRunning(db: DatabaseSync, opId: string | number, reason: string, { now, dryRun, log }: { now: number; dryRun: boolean; log?: ((line: string) => void) | null }): Row | null {
   let row = null;
   try {
-    row = db.prepare('SELECT status, attempts FROM pending_ops WHERE id = ?').get(opId) as Row;
+    const p = backendOf(db).queues.pendingOpStatusAttempts(opId);
+    row = p ? { status: p.status, attempts: p.attempts } as Row : null as unknown as Row;
   } catch {
     return null;
   }
@@ -861,7 +863,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
       if (Number(op.attempts) >= MAX_ATTEMPTS) {
         let row = null;
         try {
-          row = db.prepare('SELECT last_error FROM pending_ops WHERE id = ?').get(op.id);
+          row = { last_error: backendOf(db).queues.pendingOpLastError(op.id as string | number) };
         } catch {
           row = null;
         }

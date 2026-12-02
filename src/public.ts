@@ -17,7 +17,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { createSqliteBackend } from './store/sqlite-backend.js';
+import type { DatabaseBackend } from './store/backend.js';
 import * as paths from './shared/paths.js';
 
 export const DEFAULT_DB_PATH = paths.dbPath();
@@ -117,14 +118,6 @@ export class MemoryNotMigratedError extends MemoryReaderError {
   }
 }
 
-function findVecExtension(): string | null {
-  const candidates = [
-    path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so'),
-  ];
-  for (const candidate of candidates) if (fs.existsSync(candidate)) return candidate;
-  return null;
-}
-
 function parseJsonField(value: unknown, fallback: unknown): unknown {
   if (value === null || value === undefined || value === '') return fallback;
   if (typeof value !== 'string') return value;
@@ -190,44 +183,36 @@ const SELECT_FIELDS = 'id, text, tags, source, ts, type, entities, validFrom, su
 
 export function createMemoryReader(options: MemoryReaderOptions = {}): MemoryReader {
   const dbPath = path.resolve(options.dbPath || options.db || process.env.DSH_MEMORY_DB || DEFAULT_DB_PATH);
-  let db: DatabaseSync | null = null;
-  let vecLoaded = false;
+  let backend: DatabaseBackend | null = null;
 
-  function open(): DatabaseSync {
-    if (db) return db;
+  function open(): DatabaseBackend {
+    if (backend) return backend;
     if (!fs.existsSync(dbPath)) {
       throw new MemoryReaderError(`记忆库不存在：${dbPath}`, 'ENOENT');
     }
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true, allowExtension: true });
-      db.exec('PRAGMA busy_timeout = 5000;');
+      backend = createSqliteBackend({ dbPath, readOnly: true, allowExtension: true });
+      backend.connect();
     } catch (error) {
       throw new MemoryReaderError(`打不开记忆库 ${dbPath}（只读）：${(error as Error).message}`, 'EOPEN');
     }
-    return db;
+    return backend;
   }
 
   function hasMemories(): boolean {
-    return Boolean(open().prepare(
-      "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='memories'",
-    ).get());
+    try {
+      return open().tableExists('memories');
+    } catch (error) {
+      if (error instanceof MemoryReaderError) throw error;
+      return false;
+    }
   }
 
   function ensureMigrated() {
     if (!hasMemories()) throw new MemoryNotMigratedError(dbPath);
   }
 
-  function ensureVec() {
-    if (vecLoaded) return;
-    const ext = findVecExtension();
-    if (!ext) throw new MemoryReaderError('找不到 sqlite-vec 的 vec0.so，读不了向量', 'ENOVEC');
-    try {
-      open().loadExtension(ext);
-      vecLoaded = true;
-    } catch (error) {
-      throw new MemoryReaderError(`加载 vec0 扩展失败：${(error as Error).message}`, 'ENOVEC');
-    }
-  }
+  const COLUMNS = SELECT_FIELDS.split(',').map((c) => c.trim());
 
   return {
     dbPath,
@@ -240,48 +225,19 @@ export function createMemoryReader(options: MemoryReaderOptions = {}): MemoryRea
     /** 按 status/type 过滤；默认不设上限，按原 jsonl 行序（rowSeq）返回。 */
     list({ status, type, limit = null }: MemoryListOptions = {}): MemoryRowView[] {
       ensureMigrated();
-      const where = [];
-      const params = [];
-      if (status !== undefined && status !== null && status !== '') {
-        where.push("COALESCE(NULLIF(status, ''), 'active') = ?");
-        params.push(status);
-      }
-      if (type !== undefined && type !== null && type !== '') {
-        where.push('type = ?');
-        params.push(type);
-      }
-      let sql = `SELECT ${SELECT_FIELDS} FROM memories`;
-      if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
-      sql += ' ORDER BY rowSeq ASC';
-      if (Number.isFinite(limit) && (limit as number) >= 0) {
-        sql += ' LIMIT ?';
-        params.push(Math.trunc(limit as number));
-      }
-      return open().prepare(sql).all(...params).map(mapRow);
+      return open().memories.listFiltered({ status, type, limit, columns: COLUMNS }).map(mapRow);
     },
 
     /** 计数（过滤条件同 list），不把整表拉出来。 */
     count({ status, type }: MemoryCountOptions = {}): number {
       ensureMigrated();
-      const where = [];
-      const params = [];
-      if (status !== undefined && status !== null && status !== '') {
-        where.push("COALESCE(NULLIF(status, ''), 'active') = ?");
-        params.push(status);
-      }
-      if (type !== undefined && type !== null && type !== '') {
-        where.push('type = ?');
-        params.push(type);
-      }
-      let sql = 'SELECT count(*) AS c FROM memories';
-      if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
-      return open().prepare(sql).get(...params)!.c as number;
+      return open().memories.countFiltered({ status, type });
     },
 
     /** 单条；没有返回 null。 */
     get(id: string): MemoryRowView | null {
       ensureMigrated();
-      const row = open().prepare(`SELECT ${SELECT_FIELDS} FROM memories WHERE id = ?`).get(id);
+      const row = open().memories.findById(id, COLUMNS);
       return row ? mapRow(row) : null;
     },
 
@@ -309,39 +265,12 @@ export function createMemoryReader(options: MemoryReaderOptions = {}): MemoryRea
         });
       };
 
-      let hasVecMap = false;
-      try {
-        hasVecMap = Boolean(read.prepare(
-          "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='vec_map'",
-        ).get());
-      } catch (err) {
-        console.warn('[dsh-memory] 读 vec_map 失败，按无向量处理：', (err as Error)?.message || String(err));
-      }
-      if (hasVecMap) {
-        ensureVec();
-        const rows = read.prepare(
-          `SELECT m.id, m.text, m.tags, m.type, m.ts, m.status, m.rowSeq,
-                  i.embedding
-             FROM memories m
-             JOIN vec_map v ON v.id = m.id
-             JOIN vec_items i ON i.rowid = v.rowid
-            ORDER BY m.rowSeq ASC`,
-        ).all();
-        for (const row of rows) add(row, null, toFloat32(row.embedding));
+      if (read.tableExists('vec_map')) {
+        const vecRows = read.vectors.memoryRowsWithVectors(COLUMNS);
+        for (const row of vecRows) add(row, null, toFloat32(row.embedding));
         if (includeMissing) {
-          const noVec = read.prepare(
-            `SELECT m.id, m.text, m.tags, m.type, m.ts, m.status, m.rowSeq
-               FROM memories m LEFT JOIN vec_map v ON v.id = m.id
-              WHERE v.id IS NULL ORDER BY m.rowSeq ASC`,
-          ).all();
-          for (const row of noVec) add(row, 'no-vector', null);
-          const orphan = read.prepare(
-            `SELECT v.id, i.embedding, v.rowid AS vecRowid
-               FROM vec_map v JOIN vec_items i ON i.rowid = v.rowid
-               LEFT JOIN memories m ON m.id = v.id
-              WHERE m.id IS NULL ORDER BY v.rowid ASC`,
-          ).all();
-          for (const row of orphan) {
+          for (const row of read.vectors.memoryRowsWithoutVectors(COLUMNS)) add(row, 'no-vector', null);
+          for (const row of read.vectors.orphanVectors()) {
             add({ id: row.id, text: null, tags: null, type: null, ts: null, status: null },
               'missing-memory', toFloat32(row.embedding));
           }
@@ -350,18 +279,15 @@ export function createMemoryReader(options: MemoryReaderOptions = {}): MemoryRea
       }
 
       if (includeMissing) {
-        for (const row of read.prepare(`SELECT ${SELECT_FIELDS} FROM memories ORDER BY rowSeq ASC`).all()) {
-          add(row, 'no-vector', null);
-        }
+        for (const row of read.memories.listFiltered({ columns: COLUMNS })) add(row, 'no-vector', null);
         return mapped;
       }
       throw new MemoryReaderError(`库 ${dbPath} 里没有 vec_map（没有向量表），拿不到向量`, 'ENOVEC');
     },
 
     close(): void {
-      try { db?.close(); } catch {}
-      db = null;
-      vecLoaded = false;
+      try { backend?.close(); } catch {}
+      backend = null;
     },
   };
 }
