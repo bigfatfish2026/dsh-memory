@@ -12,6 +12,7 @@ import path from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
 import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import { withTransaction } from '../shared/tx.js';
+import { createTidyRepository } from './sqlite-tidy.js';
 import type {
   DatabaseBackend, DiscardRepository, EntityRepository, LinkRepository, MemoryRepository, MetaRepository, PersonRepository, QueueRepository,
   VectorRepository,
@@ -1739,6 +1740,7 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
     links,
     entities,
     people,
+    tidy: createTidyRepository(open),
     queues,
     discards,
     vectors,

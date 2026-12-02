@@ -16,6 +16,7 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import type { Row, VectorHit } from './types.js';
 import type { LedgerOps } from '../ledger.js';
+import type { TidyStmts } from '../entity-tidy.js';
 
 /** 写库参数只认 node:sqlite 的标量/二进制。 */
 export type SqlValue = SQLInputValue;
@@ -58,6 +59,7 @@ export interface DatabaseBackend {
   readonly entities: EntityRepository;
   readonly people: PersonRepository;
   readonly queues: QueueRepository;
+  readonly tidy: TidyRepository;
   readonly discards: DiscardRepository;
   readonly vectors: VectorRepository;
 
@@ -340,6 +342,26 @@ export interface QueueRepository {
   pendingOpsOps(input: {
     channel?: string; kinds?: string[]; leaseMs?: number; ensure?: (() => boolean) | null;
   }): LedgerOps;
+}
+
+/** entity_tidy 的批量语句与读数（维护路径专用，不进入日常写链路）。 */
+export interface TidyRepository {
+  hasPersonTables(): boolean;
+  bumpSurfaceEpoch(): void;
+  surfaceRowsFull(): Row[];
+  personDomainRows(): { names: Row[]; plays: Row[]; identifiers: Row[] };
+  personDomainOfEntity(id: number): { scopes: string[]; camps: string[]; keys: string[] } | null;
+  activeEntityRows(): Row[];
+  /** 一把准备好 apply/undo 需要的全部语句；缺表返回 error。 */
+  applyStatements(hasOrigin: boolean): { stmts: TidyStmts | null; error: string };
+  mergePairsAll(): Array<{ src: number; dst: number }>;
+  entityMergeRows(): Array<{ src_entity: number; dst_entity: number }>;
+  recalcMemCount(id: number): void;
+  mergeRowById(id?: number | null): Row | undefined;
+  newerMerge(id: number, src: number, dst: number): { id: number } | undefined;
+  mergeRowsByRun(runId: string): Array<{ id: number }>;
+  setEntityStatus(id: number, status: string, lastSeen: string): void;
+  markMergeUndone(id: number, at: string): number;
 }
 
 /** discards 表：被写入闸/复核丢掉的那条留证。 */

@@ -341,7 +341,7 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   const roles = roleNormSet(db);
   const roleActorsOf = (() => {
     try {
-      db.prepare('SELECT 1 FROM person_plays LIMIT 1');
+      if (!backendOf(db).tableExists('person_plays')) throw new Error('no person_plays');
       const people = backendOf(db).people;
       return { all: (roleNorm: string) => people.playActorsOfRole(roleNorm) };
     } catch {
