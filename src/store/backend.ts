@@ -15,6 +15,7 @@
  */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import type { Row, VectorHit } from './types.js';
+import type { LedgerOps } from '../ledger.js';
 
 /** 写库参数只认 node:sqlite 的标量/二进制。 */
 export type SqlValue = SQLInputValue;
@@ -36,6 +37,8 @@ export interface DatabaseBackend {
   tableSql(name: string): string | undefined;
   /** 表的列名；表不存在返回空数组。 */
   columnNames(table: string): string[];
+  /** 低层 DDL / 动态 SQL 原语：只在迁移与自愈路径用。 */
+  exec(sql: string): void;
 
   /** 写事务：BEGIN IMMEDIATE / COMMIT / ROLLBACK。fn 拿到的连接就是本后端连接。 */
   transaction<T>(fn: (db: DatabaseSync) => T): T;
@@ -309,6 +312,23 @@ export interface QueueRepository {
   finishCurateRun(input: { runId: string; state: string; cursor: string; budget: string; now: number; stopReason: string }): void;
   reapCurateRuns(now: number, state: string): number;
   insertCompactRun(input: { runId: string; budget: string; owner: string; now: number }): void;
+
+  /** curate_queue：表存在性与 ledger 适配器。 */
+  hasCurateTables(): boolean;
+  curateOps(input: { channel: string; kind: string; leaseMs: number }): LedgerOps;
+  curateQueueRow(channel: string, kind: string, dedupeKey: string): { id: number; state: string } | undefined;
+  enqueueCurate(input: {
+    channel: string; kind: string; dedupeKey: string; payload: string; priority: number; now: number;
+  }): number;
+
+  /** pending_ops：表存在性、kind CHECK 自愈、ledger 适配器。 */
+  hasIngestTables(): boolean;
+  ensureChannelColumn(): boolean;
+  updateChannel(kind: string, channel: string): number;
+  ensurePendingKinds(wanted: string[]): boolean;
+  pendingOpsOps(input: {
+    channel?: string; kinds?: string[]; leaseMs?: number; ensure?: (() => boolean) | null;
+  }): LedgerOps;
 }
 
 /** discards 表：被写入闸/复核丢掉的那条留证。 */

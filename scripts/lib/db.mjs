@@ -14,8 +14,13 @@
  *
  * 读脚本的护栏（rehearse / migrate-jsonl / split-path）要拿「默认真库」做比较时，
  * 用 DEFAULT_DB_PATH，不要用 resolveDbPath()——环境变量可以把它指到别处。
+ *
+ * 2026-12-02（t-mx5l0t0n-o5si）：开库改走 src/store/sqlite-backend.ts 的 sqlite 后端，
+ * 脚本仍拿到裸 DatabaseSync（自己的 SQL 不动）。scripts/ 下除 scripts/lib/ 外全部是
+ * sqlite-only 的一次性维护/回放脚本：它们直接写着 memory.db 的列名与 SQL，不承诺跟着
+ * 未来后端切换；要换库时优先改运行时 src/，这些脚本按 README「scripts」一节的口径处理。
  */
-import { DatabaseSync } from 'node:sqlite';
+import { createSqliteBackend } from '../../lib/store/sqlite-backend.js';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -68,5 +73,10 @@ export function resolveDbPath(p = null) {
 
 /** 开库：opts 原样透传（readOnly / allowExtension / timeout）。 */
 export function openDb(p = null, opts = {}) {
-  return new DatabaseSync(resolveDbPath(p), opts);
+  return createSqliteBackend({
+    dbPath: resolveDbPath(p),
+    readOnly: Boolean(opts.readOnly),
+    allowExtension: Boolean(opts.allowExtension),
+    pragmas: false,
+  }).connect();
 }

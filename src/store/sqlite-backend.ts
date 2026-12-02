@@ -17,6 +17,7 @@ import type {
   VectorRepository,
 } from './backend.js';
 import type { Row } from './types.js';
+import type { LedgerCounts, LedgerId, LedgerRow } from '../ledger.js';
 
 /** createSqliteBackend 的注入面。 */
 export interface CreateSqliteBackendOptions {
@@ -767,6 +768,235 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
                                    started_ts, heartbeat_ts, updated_ts)
             VALUES (?, 'compact', 'done', 'compact', '{}', ?, ?, 0, ?, ?, ?)`)
         .run(String(runId), String(budget), String(owner), Number(now), Number(now), Number(now));
+    },    hasCurateTables() {
+      return tableExists('curate_queue') && tableExists('curate_run');
+    },
+    curateOps({ channel, kind, leaseMs }) {
+      const channelName = String(channel);
+      const kindName = String(kind);
+      return {
+        ready: () => this.hasCurateTables(),
+        select: ({ limit, exclude = [], now }) => {
+          const skip = (Array.isArray(exclude) ? exclude : []).map((x) => Number(x)).filter((x) => Number.isFinite(x));
+          const skipSql = skip.length ? ` AND id NOT IN (${skip.map(() => '?').join(',')})` : '';
+          return stmt(`SELECT id, dedupe_key, payload_json, attempts, next_try_at
+                         FROM curate_queue
+                        WHERE state='ready' AND channel=? AND kind=? AND next_try_at<=?${skipSql}
+                        ORDER BY priority, next_try_at, id LIMIT ?`)
+            .all(channelName, kindName, Number(now), ...skip, Math.max(1, Number(limit) || 1)) as LedgerRow[];
+        },
+        markRunning: (row, { now, owner, leaseMs: lease }) => stmt(
+          `UPDATE curate_queue
+              SET state='leased', lease_owner=?, leased_ts=?, lease_expires=?, updated_ts=?, attempts=attempts+1
+            WHERE id=? AND state='ready'`,
+        ).run(String(owner || ''), Number(now), Number(now) + Math.max(1000, Number(lease) || Number(leaseMs) || 180000),
+          Number(now), row.id as LedgerId).changes,
+        mapClaimed: (row, attempts) => ({ ...row, attempts } as never),
+        backState: 'ready',
+        setDone: (id, { now }) => stmt(
+          `UPDATE curate_queue SET state='done', lease_owner='', lease_expires=0, updated_ts=?, last_error=''
+            WHERE id=? AND state='leased'`,
+        ).run(Number(now), id as LedgerId).changes,
+        setBack: (id, { message, attempts, nextTryAt, now }) => {
+          if (attempts === null) {
+            return stmt(`UPDATE curate_queue SET state='ready', lease_owner='', lease_expires=0, next_try_at=?, updated_ts=?, last_error=?
+                          WHERE id=?`).run(Number(nextTryAt), Number(now), message, id as LedgerId).changes;
+          }
+          return stmt(`UPDATE curate_queue SET state='ready', lease_owner='', lease_expires=0, next_try_at=?, updated_ts=?, last_error=?, attempts=?
+                        WHERE id=?`).run(Number(nextTryAt), Number(now), message, Number(attempts), id as LedgerId).changes;
+        },
+        setDead: (id, { message, attempts, now }) => {
+          if (attempts === null) {
+            return stmt(`UPDATE curate_queue SET state='dead', lease_owner='', lease_expires=0, updated_ts=?, last_error=?
+                          WHERE id=?`).run(Number(now), message || 'attempts exhausted', id as LedgerId).changes;
+          }
+          return stmt(`UPDATE curate_queue SET state='dead', lease_owner='', lease_expires=0, updated_ts=?, last_error=?, attempts=?
+                        WHERE id=?`).run(Number(now), message || 'attempts exhausted', Number(attempts), id as LedgerId).changes;
+        },
+        setSkipped: (id, { message, now }) => stmt(
+          `UPDATE curate_queue SET state='skipped', lease_owner='', lease_expires=0, updated_ts=?, last_error=?
+            WHERE id=? AND state='leased'`,
+        ).run(Number(now), String(message ?? '').slice(0, 500), id as LedgerId).changes,
+        reap: ({ now }) => stmt(
+          `UPDATE curate_queue
+              SET state='ready', lease_owner='', leased_ts=0, lease_expires=0, updated_ts=?
+            WHERE state='leased' AND channel=? AND kind=? AND lease_expires>0 AND lease_expires<?`,
+        ).run(Number(now), channelName, kindName, Number(now)).changes,
+        counts: () => {
+          const out: Record<string, number> = { total: 0 };
+          for (const r of stmt('SELECT state, count(*) AS n FROM curate_queue WHERE channel=? AND kind=? GROUP BY state')
+            .all(channelName, kindName) as Row[]) {
+            out[String(r.state)] = Number(r.n) || 0;
+            out.total += Number(r.n) || 0;
+          }
+          for (const s of ['ready', 'leased', 'done', 'dead', 'skipped']) if (!(s in out)) out[s] = 0;
+          out.pending = out.ready;
+          out.running = out.leased;
+          return out as unknown as LedgerCounts;
+        },
+      };
+    },
+    curateQueueRow(channel, kind, dedupeKey) {
+      const row = stmt('SELECT id, state FROM curate_queue WHERE channel=? AND kind=? AND dedupe_key=?')
+        .get(String(channel), String(kind), String(dedupeKey)) as Row | undefined;
+      return row ? { id: Number(row.id), state: String(row.state) } : undefined;
+    },
+    enqueueCurate({ channel, kind, dedupeKey, payload, priority, now }) {
+      stmt(`INSERT INTO curate_queue(channel, kind, dedupe_key, payload_json, priority, entity_id,
+                                     state, attempts, next_try_at, created_ts, updated_ts)
+            VALUES (?, ?, ?, ?, ?, 0, 'ready', 0, ?, ?, ?)
+            ON CONFLICT(channel, kind, dedupe_key) DO UPDATE
+              SET payload_json = excluded.payload_json, priority = excluded.priority, updated_ts = excluded.updated_ts`)
+        .run(String(channel), String(kind), String(dedupeKey), String(payload), Number(priority), Number(now), Number(now), Number(now));
+      const row = stmt('SELECT id FROM curate_queue WHERE channel=? AND kind=? AND dedupe_key=?')
+        .get(String(channel), String(kind), String(dedupeKey)) as Row | undefined;
+      return row ? Number(row.id) : 0;
+    },
+    updateChannel(kind, channel) {
+      try {
+        return Number(stmt('UPDATE pending_ops SET channel = ? WHERE kind = ? AND channel <> ?')
+          .run(String(channel), String(kind), String(channel)).changes) || 0;
+      } catch {
+        return 0;
+      }
+    },
+    hasIngestTables() {
+      return tableExists('ingest_files') && tableExists('pending_ops');
+    },
+    ensureChannelColumn() {
+      if (!this.hasIngestTables()) return false;
+      if (columnNames('pending_ops').includes('channel')) return true;
+      try {
+        stmt("ALTER TABLE pending_ops ADD COLUMN channel TEXT NOT NULL DEFAULT ''").run();
+        stmt('CREATE INDEX IF NOT EXISTS idx_pending_channel ON pending_ops(channel, status, next_try_at, attempts)').run();
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    ensurePendingKinds(wanted) {
+      let sql = '';
+      try { sql = String(tableSql('pending_ops') || ''); } catch { return false; }
+      const missing = wanted.map(String).filter((k) => !sql.includes(`'${k}'`));
+      if (!sql || !missing.length) return true;
+      let nextSql = sql.replace('CHECK (kind IN (', `CHECK (kind IN (${missing.map((k) => `'${k}'`).join(',')},`);
+      if (nextSql === sql) return false;
+      const cols = columnNames('pending_ops');
+      const hasChannel = cols.includes('channel');
+      if (!hasChannel) {
+        nextSql = nextSql.replace(/(\bkind\s+TEXT\s+NOT NULL)/i, "$1,\n  channel TEXT NOT NULL DEFAULT ''");
+        if (!nextSql.includes('channel TEXT')) return false;
+      }
+      try {
+        transaction(() => {
+          const d = open();
+          d.exec('ALTER TABLE pending_ops RENAME TO pending_ops_old');
+          d.exec(nextSql);
+          const target = 'id, kind, channel, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts';
+          const source = hasChannel
+            ? 'id, kind, channel, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts'
+            : "id, kind, '', dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts";
+          d.exec(`INSERT INTO pending_ops(${target}) SELECT ${source} FROM pending_ops_old`);
+          d.exec('DROP TABLE pending_ops_old');
+          d.exec('CREATE INDEX IF NOT EXISTS idx_pending_due ON pending_ops(status, next_try_at, attempts)');
+          d.exec('CREATE INDEX IF NOT EXISTS idx_pending_channel ON pending_ops(channel, status, next_try_at, attempts)');
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    pendingOpsOps({ channel = '', kinds = [], leaseMs = 600000, ensure = null }) {
+      const list = () => (Array.isArray(kinds) && kinds.length ? kinds : []);
+      const ready = () => (typeof ensure === 'function' ? ensure() : this.ensureChannelColumn());
+      const chan = String(channel || '');
+      return {
+        ready: () => this.hasIngestTables(),
+        select: ({ limit, exclude = [], now, kinds: only }) => {
+          const ks = Array.isArray(only) && only.length ? only : list();
+          if (!ks.length) return [];
+          ready();
+          const skip = (Array.isArray(exclude) ? exclude : []).map((x) => Number(x)).filter((x) => Number.isFinite(x));
+          const skipSql = skip.length ? ` AND id NOT IN (${skip.map(() => '?').join(',')})` : '';
+          return stmt(`SELECT * FROM pending_ops
+                        WHERE status = 'pending' AND next_try_at <= ?
+                          AND kind IN (${ks.map(() => '?').join(',')})
+                          AND (channel = ? OR channel = '')${skipSql}
+                        ORDER BY attempts ASC, next_try_at ASC, id ASC LIMIT ?`)
+            .all(Number(now), ...ks, chan, ...skip, Math.max(1, Number(limit) || 1)) as LedgerRow[];
+        },
+        markRunning: (row, { now }) => stmt(
+          "UPDATE pending_ops SET status = 'running', channel = ?, updated_ts = ? WHERE id = ? AND status = 'pending'",
+        ).run(chan, Number(now), row.id as LedgerId).changes,
+        mapClaimed: (row, attempts) => {
+          let payload = null;
+          try { payload = JSON.parse(String(row.payload_json)); } catch { payload = null; }
+          return {
+            id: row.id as LedgerId,
+            kind: String(row.kind),
+            channel: chan,
+            dedupeKey: String(row.dedupe_key),
+            payload,
+            payloadJson: String(row.payload_json),
+            attempts,
+            nextTryAt: Number(row.next_try_at) || 0,
+            lastError: String(row.last_error || ''),
+          };
+        },
+        setDone: (id, { now, message }) => stmt(
+          "UPDATE pending_ops SET status = 'done', last_error = ?, updated_ts = ? WHERE id = ?",
+        ).run(message, Number(now), id as LedgerId).changes,
+        setBack: (id, { message, attempts, nextTryAt, now }) => {
+          if (attempts === null) {
+            return stmt("UPDATE pending_ops SET status = 'pending', last_error = ?, updated_ts = ? WHERE id = ?")
+              .run(message, Number(now), id as LedgerId).changes;
+          }
+          return stmt("UPDATE pending_ops SET status = 'pending', attempts = ?, next_try_at = ?, last_error = ?, updated_ts = ? WHERE id = ?")
+            .run(Number(attempts), Number(nextTryAt), message, Number(now), id as LedgerId).changes;
+        },
+        setDead: (id, { message, attempts, now }) => {
+          if (attempts === null) {
+            return stmt("UPDATE pending_ops SET status = 'dead', last_error = ?, updated_ts = ? WHERE id = ?")
+              .run(message || 'dead', Number(now), id as LedgerId).changes;
+          }
+          return stmt("UPDATE pending_ops SET status = 'dead', attempts = ?, last_error = ?, updated_ts = ? WHERE id = ?")
+            .run(Number(attempts), message || 'dead', Number(now), id as LedgerId).changes;
+        },
+        reap: ({ now, maxAttempts }) => {
+          const lease = Math.max(1000, Number(leaseMs) || 600000);
+          const cap = Math.max(1, Math.floor(Number(maxAttempts) || 5));
+          const chSql = chan ? ' AND channel = ?' : '';
+          const args: SQLInputValue[] = [cap, cap, Number(now), Number(now) - lease];
+          if (chan) args.push(chan);
+          return stmt(`UPDATE pending_ops
+                         SET attempts = attempts + 1,
+                             status = CASE WHEN attempts + 1 >= ? THEN 'dead' ELSE 'pending' END,
+                             last_error = CASE WHEN attempts + 1 >= ?
+                                               THEN 'lease_expired: ' || COALESCE(NULLIF(last_error, ''), '租约过期，没留原因')
+                                               ELSE 'lease_expired' END,
+                             updated_ts = ?
+                       WHERE status = 'running' AND updated_ts < ?${chSql}`).run(...args).changes;
+        },
+        counts: ({ kinds: only }) => {
+          const ks = Array.isArray(only) && only.length ? only : list();
+          const out: Record<string, number> & { total: number } = { total: 0 };
+          if (!ks.length) return out as unknown as LedgerCounts;
+          ready();
+          try {
+            const rows = stmt(`SELECT state, count(*) AS n FROM (
+                                 SELECT CASE WHEN status = 'running' THEN 'running' ELSE status END AS state
+                                   FROM pending_ops WHERE kind IN (${ks.map(() => '?').join(',')})
+                                    AND (channel = ? OR channel = '')
+                               ) GROUP BY state`).all(...ks, chan) as Row[];
+            for (const r of rows) {
+              out[String(r.state)] = Number(r.n) || 0;
+              out.total += Number(r.n) || 0;
+            }
+            for (const s of ['pending', 'running', 'done', 'dead']) if (!(s in out)) out[s] = 0;
+          } catch { /* 表不在/列没加：按空队列报 */ }
+          return out as unknown as LedgerCounts;
+        },
+      };
     },
   };
 
@@ -1433,6 +1663,7 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
     tableExists,
     tableSql,
     columnNames,
+    exec(sql) { open().exec(String(sql)); },
     transaction,
     readTransaction,
     checkpoint,
