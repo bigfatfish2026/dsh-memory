@@ -5,6 +5,7 @@
  * state（StoreState）、写入闸结果与粗实体命中，别在各自文件里另造一套。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseBackend } from './backend.js';
 
 /** SQL 行：列名 → 值。store 层只有这一份行类型，读库先落到这里再收窄。 */
 export type Row = Record<string, unknown>;
@@ -266,7 +267,7 @@ export interface StoreConfig {
 }
 
 /** 构造期还没装方法的那部分 state（installDb / installRuntime 之后才是完整 StoreState）。 */
-export type StoreStateBase = Omit<StoreState, 'connect' | 'tableExists' | 'writeTx' | 'currentLlm' | 'embedTexts' | 'enqueueEntityLater' | 'attachLlm' | 'flushEntityQueue'>;
+export type StoreStateBase = Omit<StoreState, 'backend' | 'connect' | 'tableExists' | 'writeTx' | 'currentLlm' | 'embedTexts' | 'enqueueEntityLater' | 'attachLlm' | 'flushEntityQueue'>;
 
 /** store 的共享状态：各模块只拿这个对象，不另开库、不另存副本。 */
 export interface StoreState {
@@ -275,6 +276,8 @@ export interface StoreState {
   dbPath: string;
   jsonlSource: string;
   rrfK: number;
+  /** 唯一的数据库后端：SQL / PRAGMA / 事务都从这里走。 */
+  backend: DatabaseBackend;
   db: DatabaseSync | null;
   metas: MemoryRecord[];
   snapshotVersion: number;

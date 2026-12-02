@@ -15,11 +15,10 @@
  * vecDb 与 coarseMatcher 的创建留在 store.js：它们必须在 ensureSchema 之后开，
  * 顺序写在一处比藏在 state 构造函数里好查。
  */
-import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { ensureDir } from '../shared/fs.js';
-import { withTransaction } from '../shared/tx.js';
+import { createSqliteBackend } from './sqlite-backend.js';
 import { enqueueEntityExtract } from '../entity-queue.js';
 import { logStore } from './log.js';
 import type { MemoryRecord, StoreConfig, StoreLlm, StoreState, StoreStateBase } from './types.js';
@@ -86,33 +85,23 @@ function createInitialState(cfg: StoreConfig): StoreStateBase {
 
 /** 连接、取表、写事务：全部落在 state 上，任何模块拿到的都是同一条连接。 */
 function installDb(state: StoreState): void {
-  const { cfg, dbPath } = state;
+  const { cfg } = state;
 
   function connect(): DatabaseSync {
-    if (state.db) return state.db;
-    if (!fs.existsSync(dbPath)) {
-      const message = `记忆库不存在：${dbPath}（先跑 scripts/migrate-jsonl-to-sqlite.mjs）`;
-      logStore(cfg, 'ERROR', '打不开记忆库', message);
-      throw new Error(message);
-    }
-    state.db = new DatabaseSync(dbPath, { allowExtension: true });
-    state.db.exec('PRAGMA journal_mode = WAL;');
-    state.db.exec('PRAGMA busy_timeout = 5000;');
-    state.db.exec('PRAGMA synchronous = NORMAL;');
-    return state.db;
+    const d = state.backend.connect();
+    state.db = d;
+    return d;
   }
 
   function tableExists(name: string): boolean {
-    return Boolean(
-      connect().prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?").get(name),
-    );
+    return state.backend.tableExists(name);
   }
 
   /** 写事务：正文与向量同一条连接，同一事务；失败整笔回滚 */
   function writeTx<T>(label: string, fn: (d: DatabaseSync) => T): T {
-    const d = connect();
+    connect();
     try {
-      const out = withTransaction(d, fn);
+      const out = state.backend.transaction(fn);
       state.snapshotVersion += 1;
       return out;
     } catch (error) {
@@ -189,6 +178,15 @@ function installRuntime(state: StoreState): void {
 
 export function createStoreState(cfg: StoreConfig): StoreState {
   const state = createInitialState(cfg) as StoreState;
+  state.backend = createSqliteBackend({
+    dbPath: state.dbPath,
+    allowExtension: true,
+    missingMessage: (missing: string) => {
+      const message = `记忆库不存在：${missing}（先跑 scripts/migrate-jsonl-to-sqlite.mjs）`;
+      logStore(cfg, 'ERROR', '打不开记忆库', message);
+      return message;
+    },
+  });
   installDb(state);
   installRuntime(state);
   return state;
