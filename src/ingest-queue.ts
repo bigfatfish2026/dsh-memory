@@ -255,9 +255,7 @@ export class IngestQueue {
     // 这两项来自最近一条 channel='compact' 的 curate_run（由 sleep 的 compact 池收尾写入）。
     if (channel === 'compact') {
       try {
-        const row = db.prepare(
-          "SELECT budget_json FROM curate_run WHERE channel='compact' ORDER BY started_ts DESC LIMIT 1",
-        ).get();
+        const row = backendOf(db).queues.latestCompactBudget();
         const b = row ? JSON.parse(row.budget_json as string || '{}') : {};
         out.llm_calls = Number(b.llm_calls) || 0;
         out.local_ops = Number(b.local_ops) || 0;
@@ -377,11 +375,6 @@ export class IngestQueue {
   bootstrapLegacy(files: SessionFileInfo[], lastSleepAt: number, { cache = null, now = Date.now(), dryRun = false, log = null }: { cache?: Map<string, SessionEvent[]> | null; now?: number; dryRun?: boolean; log?: ((line: string) => void) | null } = {}): BootstrapResult {
     const db = this.#db;
     const out = { scanned: 0, legacy: 0, pending: 0, skipped: 0, errors: 0, dryRun, lastSleepAt: Number(lastSleepAt) || 0 };
-    const insert = db.prepare(
-      `INSERT INTO ingest_files (path, mtime, size, last_acked_ts, status, attempts, last_error, updated_ts)
-       VALUES (?, ?, ?, ?, ?, 0, NULL, ?)
-       ON CONFLICT(path) DO NOTHING`,
-    );
     for (const file of files || []) {
       out.scanned += 1;
       if (rowOf(db, file.path)) {
@@ -400,10 +393,16 @@ export class IngestQueue {
       }
       const lastTs = file.lastEventTs !== undefined ? Number(file.lastEventTs) || 0 : lastEventTsOf(events);
       if (lastTs <= out.lastSleepAt) {
-        if (!dryRun) insert.run(file.path, st.mtime, st.size, lastTs, 'legacy_acked', now);
+        if (!dryRun) backendOf(db).queues.upsertIngestFile({
+          path: file.path, mtime: Number(st.mtime), size: Number(st.size), lastAcked: lastTs,
+          status: 'legacy_acked', attempts: 0, lastError: null, updatedTs: now, mode: 'insert',
+        });
         out.legacy += 1;
       } else {
-        if (!dryRun) insert.run(file.path, st.mtime, st.size, out.lastSleepAt, 'pending', now);
+        if (!dryRun) backendOf(db).queues.upsertIngestFile({
+          path: file.path, mtime: Number(st.mtime), size: Number(st.size), lastAcked: out.lastSleepAt,
+          status: 'pending', attempts: 0, lastError: null, updatedTs: now, mode: 'insert',
+        });
         out.pending += 1;
       }
     }
@@ -430,18 +429,10 @@ export class IngestQueue {
     if (dryRunSkip(dryRun, log, `ackFile ${filePath} ts=${ts}`)) {
       return { path: filePath, lastEventTs: ts, status, mtime: m, size: s, dryRun: true };
     }
-    db.prepare(
-      `INSERT INTO ingest_files (path, mtime, size, last_acked_ts, status, attempts, last_error, updated_ts)
-       VALUES (?, ?, ?, ?, ?, 0, NULL, ?)
-       ON CONFLICT(path) DO UPDATE SET
-         mtime = excluded.mtime,
-         size = excluded.size,
-         last_acked_ts = excluded.last_acked_ts,
-         status = excluded.status,
-         attempts = 0,
-         last_error = NULL,
-         updated_ts = excluded.updated_ts`,
-    ).run(filePath, m, s, ts, status, now);
+    backendOf(db).queues.upsertIngestFile({
+      path: filePath, mtime: m, size: s, lastAcked: ts, status,
+      attempts: 0, lastError: null, updatedTs: now, mode: 'ack',
+    });
     return { path: filePath, lastEventTs: ts, status, mtime: m, size: s };
   }
 
@@ -469,20 +460,15 @@ export class IngestQueue {
     // channel 列自愈先在事务外做：ensurePendingKinds 自己会 BEGIN/ROLLBACK，套进来会把外层滚掉。
     const hasChannel = this.ensureChannelColumn();
     withTransaction(db, () => {
-      db.prepare(
-        `INSERT INTO ingest_files (path, mtime, size, last_acked_ts, status, attempts, last_error, updated_ts)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(path) DO UPDATE SET
-           status = excluded.status,
-           attempts = excluded.attempts,
-           last_error = excluded.last_error,
-           updated_ts = excluded.updated_ts`,
-      ).run(filePath, st.mtime as number, st.size as number, Number(row?.last_acked_ts) || 0, status, attempts, message, now);
+      backendOf(db).queues.upsertIngestFile({
+        path: filePath, mtime: Number(st.mtime), size: Number(st.size), lastAcked: Number(row?.last_acked_ts) || 0,
+        status, attempts, lastError: message, updatedTs: now, mode: 'fail',
+      });
 
       const op = this.enqueue('ingest_file', filePath, { path: filePath }, { now, channelColumn: hasChannel });
-      db.prepare(
-        'UPDATE pending_ops SET attempts = ?, next_try_at = ?, last_error = ?, status = ?, updated_ts = ? WHERE id = ?',
-      ).run(attempts, nextTryAt, message, status === 'dead' ? 'dead' : 'pending', now, op.id as LedgerId);
+      backendOf(db).queues.updatePendingOp(op.id as LedgerId, {
+        attempts, nextTryAt, lastError: message, status: status === 'dead' ? 'dead' : 'pending', updatedTs: now,
+      });
     });
 
     return { path: filePath, attempts, status, nextTryAt, lastError: message };
@@ -521,8 +507,8 @@ export class IngestQueue {
     // 别在事务里再做一次 ensurePendingKinds 的 BEGIN/ROLLBACK（那会把外层那笔一起滚掉）。
     const hasChannel = channelColumn === null ? this.ensureChannelColumn() : Boolean(channelColumn);
     const channel = channelOfKind(kind);
-    const prior = db.prepare('SELECT payload_json, status FROM pending_ops WHERE kind = ? AND dedupe_key = ?')
-      .get(kind, String(dedupeKey));
+    const queues = backendOf(db).queues;
+    const prior = queues.pendingOpByKindKey(kind, String(dedupeKey));
     // reviveKeys：判「新证据」时只比这几项内容，其余字段（比如
     // 每轮都变的失败摘要 reason）不参与。不传就和以前一样整串逐字节比。
     const contentOf = (json: string): string => {
@@ -540,31 +526,15 @@ export class IngestQueue {
     const revive = Boolean(
       reviveDead && prior && prior.status === 'dead' && contentOf(prior.payload_json as string) !== contentOf(payloadJson),
     );
-    if (hasChannel) {
-      db.prepare(
-        `INSERT INTO pending_ops (kind, channel, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts)
-         VALUES (?, ?, ?, ?, 0, ?, NULL, 'pending', ?, ?)
-         ON CONFLICT(kind, dedupe_key) DO UPDATE SET
-           payload_json = excluded.payload_json,
-           channel = excluded.channel,
-           updated_ts = excluded.updated_ts`,
-      ).run(kind, channel, String(dedupeKey), payloadJson, Number(nextTryAt) || now, now, now);
-    } else {
-      db.prepare(
-        `INSERT INTO pending_ops (kind, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts)
-         VALUES (?, ?, ?, 0, ?, NULL, 'pending', ?, ?)
-         ON CONFLICT(kind, dedupe_key) DO UPDATE SET
-           payload_json = excluded.payload_json,
-           updated_ts = excluded.updated_ts`,
-      ).run(kind, String(dedupeKey), payloadJson, Number(nextTryAt) || now, now, now);
-    }
+    queues.insertPendingOp({
+      kind, dedupeKey: String(dedupeKey), payload: payloadJson,
+      nextTryAt: Number(nextTryAt) || now, now, channel: hasChannel ? channel : null,
+    });
     if (revive) {
-      db.prepare(
-        "UPDATE pending_ops SET attempts = 0, status = 'pending', next_try_at = ?, updated_ts = ? WHERE kind = ? AND dedupe_key = ?",
-      ).run(Number(nextTryAt) || now, now, kind, String(dedupeKey));
+      queues.revivePendingOp(kind, String(dedupeKey), Number(nextTryAt) || now, now);
       try { log?.(`[retry] revive kind=${kind} key=${String(dedupeKey).slice(0, 16)} reason=payload_changed`); } catch { /* 日志不许反过来影响入队 */ }
     }
-    return db.prepare('SELECT * FROM pending_ops WHERE kind = ? AND dedupe_key = ?').get(kind, String(dedupeKey)) as Row;
+    return queues.pendingOpByKindKey(kind, String(dedupeKey)) as Row;
   }
 
   /**
@@ -580,28 +550,12 @@ export class IngestQueue {
     // 先回收超租约的 running：跟 reap 一个账（attempts+1，超限 dead），不然崩在半路的毒账
     // 走这条路会被永远捞回、永远死不了。
     backendOf(db).queues.pendingOpsOps({ leaseMs }).reap({ now, channel: '', kinds: [], maxAttempts: MAX_ATTEMPTS });
-    const where = ["status = 'pending'", 'next_try_at <= ?'];
-    const args: Array<number | string> = [now];
-    if (kind) {
-      where.push('kind = ?');
-      args.push(kind);
-    }
-    // exclude：本轮刚失败过的 id（next_try_at=now 会让它们立刻又到期）。同一轮只试一次，
-    // 下一轮再领——不是时间闸，只是「这一轮别原地重试」。
-    const skip = (Array.isArray(exclude) ? exclude : []).map((x) => Number(x)).filter((x) => Number.isFinite(x));
-    if (skip.length) {
-      where.push(`id NOT IN (${skip.map(() => '?').join(',')})`);
-      args.push(...skip);
-    }
-    const sql = `SELECT * FROM pending_ops WHERE ${where.join(' AND ')} ORDER BY attempts ASC, next_try_at ASC, id ASC`;
-    const rows = unlimited ? db.prepare(sql).all(...args) : db.prepare(`${sql} LIMIT ?`).all(...args, n);
+    const rows = backendOf(db).queues.duePendingOps({ now, kind, exclude, limit: unlimited ? null : n });
     if (!rows.length) return [];
-    // 存储中-6：先占后取。UPDATE 必须带 status='pending'，changes()!==1 说明这一行被别的池
-    // 先领走了（或者刚被别人标了别的状态），跳过它，别把别人的活重复派出去。
-    const mark = db.prepare("UPDATE pending_ops SET status = 'running', updated_ts = ? WHERE id = ? AND status = 'pending'");
+    const queues = backendOf(db).queues;
     const out = [];
     for (const row of rows) {
-      if (Number(mark.run(now, row.id).changes) !== 1) continue;
+      if (queues.markRunningOp(row.id as LedgerId, now) !== 1) continue;
       let payload = null;
       try {
         payload = JSON.parse(row.payload_json as string);
@@ -634,7 +588,7 @@ export class IngestQueue {
     if (dryRunSkip(dryRun, log, `markOp id=${id} status=${status}`)) {
       return { id, status: 'dry_run', dryRun: true };
     }
-    const row = db.prepare('SELECT * FROM pending_ops WHERE id = ?').get(id);
+    const row = backendOf(db).queues.pendingOp(id);
     if (!row) return null;
     const message = err === null || err === undefined ? row.last_error as string | null : String((err as Error && ((err as Error).message || err)) || err as string).slice(0, 500);
     // 状态迁移交给 ledger：pending→fail（attempts+1，到 5 转 dead）、done→finish、dead→kill。
@@ -650,9 +604,9 @@ export class IngestQueue {
       ledger.kill(id, { error: message, now });
     } else {
       // running 这类原始状态迁移不经过状态机（重放时会直接改回 running）
-      db.prepare('UPDATE pending_ops SET status = ?, last_error = ?, updated_ts = ? WHERE id = ?').run(status, message, now, id);
+      backendOf(db).queues.updatePendingOp(id, { status, lastError: message, updatedTs: now });
     }
-    return db.prepare('SELECT * FROM pending_ops WHERE id = ?').get(id) as Row | null;
+    return backendOf(db).queues.pendingOp(id) as Row | null;
   }
 
   /**
@@ -672,9 +626,7 @@ export class IngestQueue {
       const abs = path.resolve(raw);
       const row = rowOf(db, abs);
       if (row) {
-        db.prepare(
-          "UPDATE ingest_files SET status = 'pending', last_acked_ts = 0, attempts = 0, last_error = NULL, updated_ts = ? WHERE path = ?",
-        ).run(now, abs);
+        backendOf(db).queues.updateIngestPending(abs, 0, now);
       } else {
         const st = statFile(abs);
         if (!st) {
@@ -682,10 +634,9 @@ export class IngestQueue {
           out.skipped.push({ path: abs, reason: 'not_found' });
           return out;
         }
-        db.prepare(
-          `INSERT INTO ingest_files (path, mtime, size, last_acked_ts, status, attempts, last_error, updated_ts)
-           VALUES (?, ?, ?, 0, 'pending', 0, NULL, ?)`,
-        ).run(abs, st.mtime, st.size, now);
+        backendOf(db).queues.insertIngestFileIfMissing({
+          path: abs, mtime: Number(st.mtime), size: Number(st.size), lastAcked: 0, updatedTs: now,
+        });
       }
       out.mode = 'path';
       out.changed.push(abs);
@@ -697,9 +648,7 @@ export class IngestQueue {
     out.mode = 'since';
     out.since = since;
     const list = files || scanSessions(paths.sessionsRoot());
-    const update = db.prepare(
-      "UPDATE ingest_files SET status = 'pending', last_acked_ts = ?, attempts = 0, last_error = NULL, updated_ts = ? WHERE path = ?",
-    );
+    const queues = backendOf(db).queues;
     for (const file of list || []) {
       const row = rowOf(db, file.path);
       const events = file.lastEventTs !== undefined ? null : loadEvents(file.path, cache);
@@ -713,17 +662,16 @@ export class IngestQueue {
         continue;
       }
       if (row) {
-        update.run(Math.min(Number(row.last_acked_ts) || 0, since), now, file.path);
+        queues.updateIngestPending(file.path, Math.min(Number(row.last_acked_ts) || 0, since), now);
       } else {
         const st = file.mtime !== undefined ? { mtime: file.mtime, size: file.size } : statFile(file.path);
         if (!st) {
           out.skipped.push({ path: file.path, reason: 'not_found' });
           continue;
         }
-        db.prepare(
-          `INSERT INTO ingest_files (path, mtime, size, last_acked_ts, status, attempts, last_error, updated_ts)
-           VALUES (?, ?, ?, ?, 'pending', 0, NULL, ?)`,
-        ).run(file.path, st.mtime, st.size, since, now);
+        queues.insertIngestFileIfMissing({
+          path: file.path, mtime: Number(st.mtime), size: Number(st.size), lastAcked: since, updatedTs: now,
+        });
       }
       out.changed.push(file.path);
     }

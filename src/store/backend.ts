@@ -312,6 +312,17 @@ export interface QueueRepository {
   finishCurateRun(input: { runId: string; state: string; cursor: string; budget: string; now: number; stopReason: string }): void;
   reapCurateRuns(now: number, state: string): number;
   insertCompactRun(input: { runId: string; budget: string; owner: string; now: number }): void;
+  latestCompactBudget(): Row | undefined;
+  upsertIngestFile(input: {
+    path: string; mtime: number; size: number; lastAcked: number; status: string; attempts: number;
+    lastError: string | null; updatedTs: number; mode: 'insert' | 'ack' | 'fail';
+  }): void;
+  insertIngestFileIfMissing(input: { path: string; mtime: number; size: number; lastAcked: number; updatedTs: number }): void;
+  updateIngestPending(path: string, lastAcked: number, updatedTs: number): number;
+  insertPendingOp(input: { kind: string; dedupeKey: string; payload: string; nextTryAt: number; now: number; channel?: string | null }): void;
+  revivePendingOp(kind: string, dedupeKey: string, nextTryAt: number, now: number): void;
+  duePendingOps(input: { now: number; kind?: string | null; exclude?: unknown[]; limit: number | null }): Row[];
+  markRunningOp(id: string | number, now: number): number;
 
   /** curate_queue：表存在性与 ledger 适配器。 */
   hasCurateTables(): boolean;

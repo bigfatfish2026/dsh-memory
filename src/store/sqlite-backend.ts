@@ -717,10 +717,10 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
     updatePendingOp(id, input) {
       const sets: string[] = [];
       const args: SQLInputValue[] = [];
-      if (input.status !== undefined) { sets.push('status = ?'); args.push(String(input.status)); }
       if (input.attempts !== undefined) { sets.push('attempts = ?'); args.push(Number(input.attempts)); }
-      if (input.lastError !== undefined) { sets.push('last_error = ?'); args.push(input.lastError); }
       if (input.nextTryAt !== undefined) { sets.push('next_try_at = ?'); args.push(Number(input.nextTryAt)); }
+      if (input.lastError !== undefined) { sets.push('last_error = ?'); args.push(input.lastError); }
+      if (input.status !== undefined) { sets.push('status = ?'); args.push(String(input.status)); }
       sets.push('updated_ts = ?'); args.push(Number(input.updatedTs));
       args.push(Number(id));
       return Number(stmt(`UPDATE pending_ops SET ${sets.join(', ')} WHERE id = ?`).run(...args).changes) || 0;
@@ -743,6 +743,71 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
           next_try_at = CASE WHEN pending_ops.status = 'dead' AND pending_ops.payload_json <> excluded.payload_json
                              THEN excluded.updated_ts ELSE pending_ops.next_try_at END`)
         .run(String(dedupeKey), String(payload), Number(nextTryAt), null, Number(createdTs), Number(updatedTs));
+    },
+    latestCompactBudget() {
+      try { return stmt("SELECT budget_json FROM curate_run WHERE channel='compact' ORDER BY started_ts DESC LIMIT 1").get() as Row | undefined; } catch { return undefined; }
+    },
+    upsertIngestFile({ path, mtime, size, lastAcked, status, attempts, lastError, updatedTs, mode }) {
+      if (mode === 'insert') {
+        stmt(`INSERT INTO ingest_files (path, mtime, size, last_acked_ts, status, attempts, last_error, updated_ts)
+              VALUES (?, ?, ?, ?, ?, 0, NULL, ?) ON CONFLICT(path) DO NOTHING`)
+          .run(String(path), Number(mtime), Number(size), Number(lastAcked), String(status), Number(updatedTs));
+        return;
+      }
+      if (mode === 'ack') {
+        stmt(`INSERT INTO ingest_files (path, mtime, size, last_acked_ts, status, attempts, last_error, updated_ts)
+              VALUES (?, ?, ?, ?, ?, 0, NULL, ?)
+              ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, size=excluded.size,
+                last_acked_ts=excluded.last_acked_ts, status=excluded.status, attempts=0,
+                last_error=NULL, updated_ts=excluded.updated_ts`)
+          .run(String(path), Number(mtime), Number(size), Number(lastAcked), String(status), Number(updatedTs));
+        return;
+      }
+      stmt(`INSERT INTO ingest_files (path, mtime, size, last_acked_ts, status, attempts, last_error, updated_ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET status=excluded.status, attempts=excluded.attempts,
+              last_error=excluded.last_error, updated_ts=excluded.updated_ts`)
+        .run(String(path), Number(mtime), Number(size), Number(lastAcked), String(status), Number(attempts), lastError, Number(updatedTs));
+    },
+    insertIngestFileIfMissing({ path, mtime, size, lastAcked, updatedTs }) {
+      stmt(`INSERT INTO ingest_files (path, mtime, size, last_acked_ts, status, attempts, last_error, updated_ts)
+            VALUES (?, ?, ?, ?, 'pending', 0, NULL, ?)`).run(String(path), Number(mtime), Number(size), Number(lastAcked), Number(updatedTs));
+    },
+    updateIngestPending(path, lastAcked, updatedTs) {
+      return Number(stmt("UPDATE ingest_files SET status='pending', last_acked_ts=?, attempts=0, last_error=NULL, updated_ts=? WHERE path=?")
+        .run(Number(lastAcked), Number(updatedTs), String(path)).changes) || 0;
+    },
+    insertPendingOp({ kind, dedupeKey, payload, nextTryAt, now, channel = null }) {
+      if (channel !== null && channel !== undefined) {
+        stmt(`INSERT INTO pending_ops (kind, channel, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts)
+              VALUES (?, ?, ?, ?, 0, ?, NULL, 'pending', ?, ?)
+              ON CONFLICT(kind, dedupe_key) DO UPDATE SET payload_json=excluded.payload_json,
+                channel=excluded.channel, updated_ts=excluded.updated_ts`)
+          .run(String(kind), String(channel), String(dedupeKey), String(payload), Number(nextTryAt), Number(now), Number(now));
+      } else {
+        stmt(`INSERT INTO pending_ops (kind, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts)
+              VALUES (?, ?, ?, 0, ?, NULL, 'pending', ?, ?)
+              ON CONFLICT(kind, dedupe_key) DO UPDATE SET payload_json=excluded.payload_json, updated_ts=excluded.updated_ts`)
+          .run(String(kind), String(dedupeKey), String(payload), Number(nextTryAt), Number(now), Number(now));
+      }
+    },
+    revivePendingOp(kind, dedupeKey, nextTryAt, now) {
+      stmt("UPDATE pending_ops SET attempts=0, status='pending', next_try_at=?, updated_ts=? WHERE kind=? AND dedupe_key=?")
+        .run(Number(nextTryAt), Number(now), String(kind), String(dedupeKey));
+    },
+    duePendingOps({ now, kind = null, exclude = [], limit }) {
+      const where = ["status = 'pending'", 'next_try_at <= ?'];
+      const args: SQLInputValue[] = [Number(now)];
+      if (kind) { where.push('kind = ?'); args.push(String(kind)); }
+      const skip = (Array.isArray(exclude) ? exclude : []).map((x) => Number(x)).filter((x) => Number.isFinite(x));
+      if (skip.length) { where.push(`id NOT IN (${skip.map(() => '?').join(',')})`); args.push(...skip); }
+      let sql = `SELECT * FROM pending_ops WHERE ${where.join(' AND ')} ORDER BY attempts ASC, next_try_at ASC, id ASC`;
+      if (limit !== null) { sql += ' LIMIT ?'; args.push(Number(limit)); }
+      return stmt(sql).all(...args) as Row[];
+    },
+    markRunningOp(id, now) {
+      return Number(stmt("UPDATE pending_ops SET status = 'running', updated_ts = ? WHERE id = ? AND status = 'pending'")
+        .run(Number(now), Number(id)).changes) || 0;
     },
     startCurateRun({ runId, channel, stage, owner, leaseExpires, now }) {
       stmt(`INSERT INTO curate_run(run_id, channel, state, stage, cursor_json, budget_json, owner,
