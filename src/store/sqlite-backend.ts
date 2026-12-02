@@ -13,7 +13,7 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import { withTransaction } from '../shared/tx.js';
 import type {
-  DatabaseBackend, DiscardRepository, EntityRepository, LinkRepository, MemoryRepository, MetaRepository,
+  DatabaseBackend, DiscardRepository, EntityRepository, LinkRepository, MemoryRepository, MetaRepository, PersonRepository, QueueRepository,
   VectorRepository,
 } from './backend.js';
 import type { Row } from './types.js';
@@ -231,8 +231,12 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
       return stmt(`SELECT ${columns.join(', ')} FROM memories WHERE source = ? ORDER BY rowSeq, id`)
         .all(String(source)) as Row[];
     },
+    allIdText() {
+      return (stmt('SELECT id, text FROM memories').all() as Row[])
+        .map((r) => ({ id: String(r.id), text: String(r.text ?? '') }));
+    },
     gateRows() {
-      return stmt('SELECT id, text, entities, ts, status, rowSeq FROM memories ORDER BY rowSeq, id').all() as Array<{
+      return stmt('SELECT id, text, entities, ts, status FROM memories').all() as Array<{
         id: string; text: string; entities: string | null; ts: string | null; status: string | null;
       }>;
     },
@@ -251,6 +255,34 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
     setStatusIf(id, expected, status, reason, updatedAt) {
       return Number(stmt('UPDATE memories SET status = ?, reason = ?, updatedAt = ? WHERE id = ? AND status = ?')
         .run(status, reason, updatedAt, String(id), expected).changes) || 0;
+    },
+    reviewObservation(id, input) {
+      return Number(stmt(`UPDATE memories SET status = ?, reason = ?, validTo = ?, updatedAt = ?, extra = ?
+                            WHERE id = ? AND lower(status) = 'pending_review'`)
+        .run(input.status, input.reason, input.validTo, input.updatedAt,
+          input.extra && Object.keys(input.extra).length ? JSON.stringify(input.extra) : null, String(id)).changes) || 0;
+    },
+    rowsByTypeStatus(type, statuses) {
+      const list = statuses.map((s) => s.toLowerCase());
+      if (!list.length) return [];
+      try {
+        return stmt(`SELECT * FROM memories WHERE type = ? AND lower(status) IN (${list.map(() => '?').join(',')})`)
+          .all(String(type), ...list) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    activeIdsOf(ids) {
+      const list = ids.map(String);
+      if (!list.length) return [];
+      try {
+        const rows = stmt(`SELECT id, status FROM memories WHERE id IN (${list.map(() => '?').join(',')})`)
+          .all(...list) as Row[];
+        return rows.filter((row) => String(row.status || 'active').toLowerCase() === 'active')
+          .map((row) => String(row.id));
+      } catch {
+        return [];
+      }
     },
     writeReview(record) {
       const extra = record.extra && Object.keys(record.extra).length ? JSON.stringify(record.extra) : null;
@@ -517,6 +549,18 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
         return 0;
       }
     },
+    linkCandidates(memoryId, limit) {
+      return stmt(
+        `SELECT m.id, m.text, m.ts, COUNT(DISTINCT me2.entity_id) AS shared
+           FROM memory_entity me1
+           JOIN memory_entity me2 ON me2.entity_id = me1.entity_id AND me2.memory_id <> me1.memory_id
+           JOIN memories m ON m.id = me2.memory_id
+          WHERE me1.memory_id = ?
+            AND COALESCE(NULLIF(me2.status, ''), 'active') = 'active'
+            AND COALESCE(NULLIF(m.status, ''), 'active') = 'active'
+          GROUP BY m.id ORDER BY shared DESC, m.ts DESC LIMIT ?`,
+      ).all(String(memoryId), Math.max(1, Number(limit) || 20)) as Row[];
+    },
     coarseWords() {
       return stmt(`SELECT e.id, e.norm, e.display, e.etype,
                           (SELECT count(*) FROM memory_entity me WHERE me.entity_id = e.id) AS df
@@ -535,10 +579,564 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
     },
   };
 
+  const queues: QueueRepository = {
+    hasObserveTaskTable: () => tableExists('observe_task'),
+    observeTaskPending(now, limit) {
+      try {
+        return stmt(`SELECT entity_key, entity_id, status, version, reason, tries
+                       FROM observe_task
+                      WHERE status = 'pending' OR (status = 'leased' AND lease_until < ?)
+                      ORDER BY enqueued_ts ASC, entity_key ASC LIMIT ?`)
+          .all(Number(now), Number(limit)) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    observeTaskVersion(entityKey) {
+      const row = stmt('SELECT version FROM observe_task WHERE entity_key = ?').get(String(entityKey)) as Row | undefined;
+      return Number(row?.version ?? 0);
+    },
+    enqueueObserveTask({ entityKey, entityId, reason, now }) {
+      const key = String(entityKey);
+      const before = stmt('SELECT version FROM observe_task WHERE entity_key = ?').get(key) as Row | undefined;
+      stmt(`INSERT INTO observe_task(entity_key, entity_id, status, version, lease_owner, lease_until,
+                                     enqueued_ts, updated_ts, tries, last_error, reason)
+            VALUES (?, ?, 'pending', 1, '', 0, ?, ?, 0, '', ?)
+            ON CONFLICT(entity_key) DO UPDATE SET
+              version = observe_task.version + 1, status = 'pending', lease_owner = '', lease_until = 0,
+              updated_ts = excluded.updated_ts,
+              entity_id = CASE WHEN excluded.entity_id <> '' THEN excluded.entity_id ELSE observe_task.entity_id END,
+              reason = excluded.reason`)
+        .run(key, String(entityId), Number(now), Number(now), String(reason));
+      return { version: this.observeTaskVersion(key), created: !before };
+    },
+    markObserveSkipped(entityKey, version, now, message) {
+      return Number(stmt(`UPDATE observe_task
+                            SET status = 'done', lease_owner = '', lease_until = 0, updated_ts = ?, last_error = ?
+                          WHERE entity_key = ? AND version = ?
+                            AND (status = 'pending' OR (status = 'leased' AND lease_until < ?))`)
+        .run(Number(now), String(message), String(entityKey), Number(version), Number(now)).changes) || 0;
+    },
+    leaseObserveTask({ entityKey, version, owner, leaseUntil, now }) {
+      return Number(stmt(`UPDATE observe_task
+                            SET status = 'leased', lease_owner = ?, lease_until = ?, updated_ts = ?,
+                                version = version + CASE WHEN status = 'leased' THEN 1 ELSE 0 END
+                          WHERE entity_key = ? AND version = ?
+                            AND (status = 'pending' OR (status = 'leased' AND lease_until < ?))`)
+        .run(String(owner), Number(leaseUntil), Number(now), String(entityKey), Number(version), Number(now)).changes) || 0;
+    },
+    completeObserveTask(entityKey, version, now, owner = undefined) {
+      const ownerText = owner === undefined || owner === null ? null : String(owner);
+      return Number(stmt(`UPDATE observe_task
+                            SET status = 'done', lease_owner = '', lease_until = 0, updated_ts = ?, last_error = ''
+                          WHERE entity_key = ? AND status = 'leased' AND version = ?
+                            AND (? IS NULL OR lease_owner = ?)`)
+        .run(Number(now), String(entityKey), Number(version), ownerText, ownerText).changes) || 0;
+    },
+    failObserveTask(entityKey, version, now, message, owner = undefined) {
+      const ownerText = owner === undefined || owner === null ? null : String(owner);
+      return Number(stmt(`UPDATE observe_task
+                            SET status = 'pending', tries = tries + 1, last_error = ?, lease_owner = '', lease_until = 0,
+                                updated_ts = ?
+                          WHERE entity_key = ? AND version = ?
+                            AND (? IS NULL OR lease_owner = ?)`)
+        .run(String(message), Number(now), String(entityKey), Number(version), ownerText, ownerText).changes) || 0;
+    },
+  };
+
+  const people: PersonRepository = {
+    indexVersion() {
+      try {
+        const row = stmt(
+          `SELECT
+             (SELECT value FROM meta WHERE key='person_schema_version') AS schema_version,
+             (SELECT value FROM meta WHERE key='entity_surface_epoch') AS epoch,
+             (SELECT count(*) FROM person_identifiers) AS ni,
+             (SELECT coalesce(max(id), 0) FROM person_identifiers) AS mi,
+             (SELECT count(*) FROM person_names) AS nn,
+             (SELECT coalesce(max(id), 0) FROM person_names) AS mn,
+             (SELECT count(*) FROM person_plays) AS np,
+             (SELECT coalesce(max(id), 0) FROM person_plays) AS mp`,
+        ).get() as Row | undefined;
+        if (!row) return null;
+        return [
+          String(row.schema_version ?? ''), String(row.epoch ?? ''),
+          Number(row.ni), Number(row.mi), Number(row.nn), Number(row.mn), Number(row.np), Number(row.mp),
+        ].join('|');
+      } catch {
+        return null;
+      }
+    },
+    mergePairs() {
+      try {
+        return (stmt("SELECT src_entity, dst_entity FROM entity_merge WHERE undone_at=''").all() as Row[])
+          .map((r) => ({ src: Number(r.src_entity), dst: Number(r.dst_entity) }));
+      } catch {
+        return [];
+      }
+    },
+    entityStatus(id) {
+      try {
+        const row = stmt('SELECT status FROM entities WHERE id=?').get(Number(id)) as Row | undefined;
+        return row ? String(row.status ?? '') : null;
+      } catch {
+        return null;
+      }
+    },
+    entityBrief(id) {
+      return stmt('SELECT id, norm, display, etype, status FROM entities WHERE id=?').get(Number(id)) as Row | undefined;
+    },
+    nameRows() {
+      return stmt(
+        `SELECT pn.id, pn.entity_id, pn.scope, pn.norm, pn.display, pn.kind, pn.evidence, pn.confidence,
+                e.display AS entity_display, e.status AS entity_status
+           FROM person_names pn
+           LEFT JOIN entities e ON e.id = pn.entity_id`,
+      ).all() as Row[];
+    },
+    identifierRows() {
+      return stmt(
+        `SELECT pi.entity_id, pi.namespace, pi.scope, pi.key, pi.source, pi.confidence, e.status AS entity_status
+           FROM person_identifiers pi
+           LEFT JOIN entities e ON e.id = pi.entity_id`,
+      ).all() as Row[];
+    },
+    playRows() {
+      return stmt(
+        `SELECT p.entity_id, p.camp_id, p.role_norm, p.role_disp, p.source, p.confidence, e.status AS entity_status
+           FROM person_plays p LEFT JOIN entities e ON e.id = p.entity_id ORDER BY p.id`,
+      ).all() as Row[];
+    },
+    surfaceRowsWithStatus() {
+      try {
+        return stmt(
+          `SELECT s.surface, s.norm, s.entity_id, e.status AS entity_status
+             FROM entity_surface s LEFT JOIN entities e ON e.id = s.entity_id
+            WHERE s.entity_id <> 0`,
+        ).all() as Row[];
+      } catch {
+        return [];
+      }
+    },
+    memoryIdsOfEntities(ids) {
+      const list = [...new Set(ids.map(Number).filter(Number.isFinite))];
+      if (!list.length) return [];
+      try {
+        return (stmt(`SELECT DISTINCT memory_id FROM memory_entity WHERE entity_id IN (${list.map(() => '?').join(',')})`)
+          .all(...list) as Row[]).map((r) => String(r.memory_id ?? '')).filter(Boolean);
+      } catch {
+        return [];
+      }
+    },
+    memCounts(ids) {
+      const list = [...new Set(ids.map(Number).filter(Number.isFinite))];
+      const out = new Map<number, number>();
+      if (!list.length) return out;
+      try {
+        const rows = stmt(`SELECT entity_id, count(*) AS n FROM memory_entity
+                            WHERE entity_id IN (${list.map(() => '?').join(',')}) GROUP BY entity_id`)
+          .all(...list) as Row[];
+        for (const r of rows) out.set(Number(r.entity_id), Number(r.n ?? 0));
+      } catch { /* 没 memory_entity 表就是 0 */ }
+      return out;
+    },
+    recordName({ entityId, scope, norm, display, kind, evidence = '', confidence = 0.5 }) {
+      const key = String(norm || '');
+      try {
+        const dup = stmt('SELECT 1 AS ok FROM person_names WHERE entity_id IS ? AND scope = ? AND norm = ? LIMIT 1')
+          .get(entityId === null ? null : Number(entityId), String(scope), key);
+        if (dup) {
+          stmt('UPDATE person_names SET last_seen = ? WHERE entity_id IS ? AND scope = ? AND norm = ?')
+            .run(new Date().toISOString(), entityId === null ? null : Number(entityId), String(scope), key);
+          return 'exists';
+        }
+        stmt(`INSERT INTO person_names(entity_id, scope, norm, display, kind, evidence, confidence, first_seen, last_seen)
+              VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          .run(entityId === null ? null : Number(entityId), String(scope), key, String(display), String(kind),
+            String(evidence).slice(0, 400), Number(confidence), new Date().toISOString(), new Date().toISOString());
+        return 'inserted';
+      } catch {
+        return 'skipped';
+      }
+    },
+    pendingNameRows() {
+      try {
+        return stmt('SELECT id, scope, display FROM person_names WHERE entity_id IS NULL ORDER BY id').all() as Row[];
+      } catch {
+        return [];
+      }
+    },
+    resolveName(id, entityId, confidence, evidence, lastSeen, display, scope) {
+      return Number(stmt(`UPDATE person_names SET entity_id = ?, confidence = ?, evidence = ?, last_seen = ?
+                            WHERE id = ? AND entity_id IS NULL AND display = ? AND scope = ?
+                              AND EXISTS (SELECT 1 FROM entities e WHERE e.id = ? AND e.status = 'active')`)
+        .run(Number(entityId), Number(confidence), String(evidence), String(lastSeen), Number(id),
+          String(display), String(scope), Number(entityId)).changes) || 0;
+    },
+    nameStats() {
+      const one = (sql: string): number => { try { return countOf(stmt(sql).get()); } catch { return 0; } };
+      return {
+        pending: one('SELECT count(*) AS n FROM person_names WHERE entity_id IS NULL'),
+        low: one('SELECT count(*) AS n FROM person_names WHERE entity_id IS NULL AND confidence < 0.5'),
+        conflict: one('SELECT count(*) AS n FROM (SELECT scope, norm FROM person_names WHERE entity_id IS NOT NULL GROUP BY scope, norm HAVING count(DISTINCT entity_id) > 1)'),
+        multi: one("SELECT count(*) AS n FROM (SELECT entity_id FROM person_names WHERE entity_id IS NOT NULL AND scope='global' GROUP BY entity_id HAVING count(DISTINCT norm) > 1)"),
+        merged: one("SELECT count(*) AS n FROM person_names pn JOIN entities e ON e.id = pn.entity_id WHERE e.status='merged'"),
+      };
+    },
+    pendingLowRows(limit) {
+      return stmt(`SELECT id, scope, norm, display, confidence FROM person_names
+                    WHERE entity_id IS NULL AND confidence < 0.5 ORDER BY confidence ASC, id ASC LIMIT ?`)
+        .all(Number(limit)) as Row[];
+    },
+    scopeConflictRows() {
+      return stmt(`SELECT scope, norm, count(DISTINCT entity_id) AS n, group_concat(DISTINCT entity_id) AS ids
+                     FROM person_names WHERE entity_id IS NOT NULL
+                    GROUP BY scope, norm HAVING n > 1 ORDER BY n DESC, scope, norm`).all() as Row[];
+    },
+    multiGlobalRows() {
+      return stmt(`SELECT entity_id, count(DISTINCT norm) AS n, group_concat(DISTINCT norm) AS norms
+                     FROM person_names WHERE entity_id IS NOT NULL AND scope = 'global'
+                    GROUP BY entity_id HAVING n > 1 ORDER BY n DESC, entity_id`).all() as Row[];
+    },
+    mergedNameRows() {
+      return stmt(`SELECT pn.id, pn.entity_id, pn.scope, pn.norm FROM person_names pn
+                     JOIN entities e ON e.id = pn.entity_id WHERE e.status = 'merged' ORDER BY pn.id`).all() as Row[];
+    },
+    metrics() {
+      const one = (sql: string): number => { try { return countOf(stmt(sql).get()); } catch { return 0; } };
+      return {
+        ambiguous: one("SELECT count(*) AS n FROM memory_entity WHERE json_extract(attrs, '$.resolve') = 'ambiguous'"),
+        needsConfirm: one(`SELECT count(*) AS n FROM memory_entity
+                            WHERE json_extract(attrs, '$.resolve') = 'hit_name'
+                              AND CAST(json_extract(attrs, '$.resolve_confidence') AS REAL) <= 0.5`),
+        personIssue: one("SELECT count(*) AS n FROM entity_issue WHERE reason IN ('person_unresolved', 'person_ambiguous')"),
+        resolved: one(`SELECT count(*) AS n FROM memory_entity me JOIN entities e ON e.id = me.entity_id
+                        WHERE e.etype = 'person' AND json_valid(me.attrs) AND json_extract(me.attrs, '$.resolve') IS NOT NULL`),
+        pendingNames: one('SELECT count(*) AS n FROM person_names WHERE entity_id IS NULL'),
+        persons: one("SELECT count(*) AS n FROM entities WHERE etype = 'person' AND status = 'active'"),
+      };
+    },
+    liveRelations(entityId, limit) {
+      try {
+        return stmt(
+          `SELECT r.*, coalesce(k.label, r.kind) AS kind_label
+             FROM person_relations r LEFT JOIN relation_kinds k ON k.kind = r.kind
+            WHERE (r.src_entity_id=? OR r.dst_entity_id=?) AND r.valid_to='' AND r.status IN ('active','pending')
+            ORDER BY r.updated_at DESC`,
+        ).all(Number(entityId), Number(entityId)).slice(0, Math.max(0, Number(limit) || 20)) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    playRoleVersion() {
+      const one = (sql: string): string => {
+        try { return `${countOf(stmt(sql).get() as Row)}:${Number((stmt(sql).get() as Row)?.m || 0)}`; } catch { return 'na'; }
+      };
+      return [
+        one('SELECT count(*) AS n, coalesce(max(id),0) AS m FROM person_plays'),
+        one("SELECT count(*) AS n, coalesce(max(id),0) AS m FROM person_relations WHERE kind='plays'"),
+      ].join('|');
+    },
+    playRoleNorms() {
+      try {
+        return (stmt('SELECT DISTINCT role_norm FROM person_plays').all() as Row[])
+          .map((r) => String(r.role_norm ?? '')).filter(Boolean);
+      } catch {
+        return [];
+      }
+    },
+    relationPlayNorms() {
+      try {
+        return (stmt(`SELECT DISTINCT e.norm AS norm FROM person_relations r JOIN entities e ON e.id = r.dst_entity_id
+                       WHERE r.kind='plays' AND r.dst_entity_id IS NOT NULL`).all() as Row[])
+          .map((r) => String(r.norm ?? '')).filter(Boolean);
+      } catch {
+        return [];
+      }
+    },
+    identifierExists(entityId) {
+      try {
+        return Boolean(stmt('SELECT 1 AS ok FROM person_identifiers WHERE entity_id=? LIMIT 1').get(Number(entityId)));
+      } catch {
+        return false;
+      }
+    },
+    findLiveRelation({ src, dst, dstLabel, kind, scope }) {
+      try {
+        return stmt(
+          `SELECT * FROM person_relations
+            WHERE src_entity_id=? AND coalesce(dst_entity_id,-1)=? AND coalesce(dst_label,'')=?
+              AND kind=? AND scope=? AND valid_to='' AND status IN ('active','pending')`,
+        ).get(Number(src), dst === null ? -1 : Number(dst), String(dstLabel), String(kind), String(scope)) as Row | undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    relationKind(kind) {
+      try {
+        return stmt('SELECT kind, direction FROM relation_kinds WHERE kind=?').get(String(kind)) as Row | undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    insertRelation(input) {
+      const res = stmt(
+        `INSERT INTO person_relations(src_entity_id, dst_entity_id, dst_label, kind, direction, scope, source,
+           confidence, evidence, valid_from, valid_to, status, created_at, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+      ).run(
+        Number(input.src), input.dst === null ? null : Number(input.dst),
+        input.dst === null ? String(input.dstLabel) : (String(input.dstLabel) || null),
+        String(input.kind), String(input.direction), String(input.scope), String(input.source),
+        Number(input.confidence), JSON.stringify(input.evidence), String(input.validFrom),
+        String(input.status), String(input.now), String(input.now),
+      );
+      return Number(res.lastInsertRowid);
+    },
+    supersedeRelation(id, validTo, now) {
+      return Number(stmt("UPDATE person_relations SET valid_to=?, status='superseded', updated_at=? WHERE id=?")
+        .run(String(validTo), String(now), Number(id)).changes) || 0;
+    },
+    relationEdges(entityId = null) {
+      try {
+        return entityId === null || entityId === undefined
+          ? stmt("SELECT r.id, r.kind, r.src_entity_id, r.dst_entity_id FROM person_relations r WHERE r.valid_to='' AND r.status='active' AND r.kind <> 'plays'").all() as Row[]
+          : stmt("SELECT * FROM person_relations WHERE (src_entity_id=? OR dst_entity_id=?) AND valid_to=''")
+            .all(Number(entityId), Number(entityId)) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    activePersons() {
+      try {
+        return (stmt("SELECT id, norm FROM entities WHERE etype='person' AND status='active'").all() as Row[])
+          .map((r) => ({ id: Number(r.id), norm: String(r.norm ?? '') }));
+      } catch {
+        return [];
+      }
+    },
+    nameRowsOf(entityIds) {
+      const list = [...new Set(entityIds.map(Number).filter(Number.isFinite))];
+      if (!list.length) return [];
+      try {
+        return stmt(`SELECT * FROM person_names WHERE entity_id IN (${list.map(() => '?').join(',')}) ORDER BY id`)
+          .all(...list) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    playRoleNormsOf(entityIds) {
+      const list = [...new Set(entityIds.map(Number).filter(Number.isFinite))];
+      if (!list.length) return [];
+      try {
+        return stmt(`SELECT DISTINCT role_norm FROM person_plays WHERE entity_id IN (${list.map(() => '?').join(',')})`)
+          .all(...list) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    identifierRowsOf(entityIds) {
+      const list = [...new Set(entityIds.map(Number).filter(Number.isFinite))];
+      if (!list.length) return [];
+      try {
+        return stmt(`SELECT * FROM person_identifiers WHERE entity_id IN (${list.map(() => '?').join(',')}) ORDER BY id`)
+          .all(...list) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    relationCountByKind() {
+      const out = new Map<string, number>();
+      try {
+        const rows = stmt("SELECT kind, count(*) AS n FROM person_relations WHERE valid_to='' GROUP BY kind").all() as Row[];
+        for (const r of rows) out.set(String(r.kind), countOf(r));
+      } catch { /* 表不在就是空 */ }
+      return out;
+    },
+    identifierCountByKind() {
+      const out = new Map<string, number>();
+      try {
+        const rows = stmt("SELECT source, count(*) AS n FROM person_identifiers GROUP BY source").all() as Row[];
+        for (const r of rows) out.set(String(r.source), countOf(r));
+      } catch { /* 表不在就是空 */ }
+      return out;
+    },
+    entityRowsLike(etype, status, limit = 50) {
+      try {
+        return stmt('SELECT id, norm, display FROM entities WHERE etype=? AND status=? ORDER BY mem_count DESC, id LIMIT ?')
+          .all(String(etype), String(status), Number(limit)) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    nameDisplaysOf(entityId) {
+      try {
+        return (stmt('SELECT display FROM person_names WHERE entity_id=? ORDER BY id').all(Number(entityId)) as Row[])
+          .map((r) => String(r.display ?? ''));
+      } catch {
+        return [];
+      }
+    },
+    surfacesOfEntity(entityId, limit = 50) {
+      try {
+        return (stmt('SELECT surface FROM entity_surface WHERE entity_id=? LIMIT ?').all(Number(entityId), Number(limit)) as Row[])
+          .map((r) => String(r.surface ?? ''));
+      } catch {
+        return [];
+      }
+    },
+    relationRowsTouching(entityIds) {
+      const list = [...new Set(entityIds.map(Number).filter(Number.isFinite))];
+      if (!list.length) return [];
+      try {
+        const marks = list.map(() => '?').join(',');
+        return stmt(`SELECT r.* FROM person_relations r WHERE r.valid_to='' AND r.status IN ('active','pending')
+                      AND (r.src_entity_id IN (${marks}) OR r.dst_entity_id IN (${marks}))`)
+          .all(...list, ...list) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    playActorsOfRole(roleNorm) {
+      try {
+        return stmt('SELECT entity_id, camp_id FROM person_plays WHERE role_norm=?').all(String(roleNorm)) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    playCamps() {
+      return stmt(`SELECT DISTINCT pp.entity_id AS entity_id, pp.camp_id AS camp_id
+                     FROM person_plays pp JOIN entities e ON e.id = pp.entity_id
+                    WHERE pp.camp_id <> '' AND e.status = 'active' AND e.etype IN ('person','account')`).all() as Row[];
+    },
+    entityTypeStatus(id) {
+      const row = stmt('SELECT etype, status FROM entities WHERE id=?').get(Number(id)) as Row | undefined;
+      return row ? { etype: String(row.etype ?? ''), status: String(row.status ?? '') } : undefined;
+    },
+    deleteDerivedRelations(kind, source) {
+      return Number(stmt('DELETE FROM person_relations WHERE kind=? AND source=?')
+        .run(String(kind), String(source)).changes) || 0;
+    },
+    countDerivedRelations(kind, source, liveOnly) {
+      const sql = liveOnly
+        ? "SELECT count(*) AS n FROM person_relations WHERE kind=? AND source=? AND valid_to='' AND status='active'"
+        : 'SELECT count(*) AS n FROM person_relations WHERE kind=? AND source=?';
+      try { return countOf(stmt(sql).get(String(kind), String(source))); } catch { return 0; }
+    },
+    entityIdsByNameNorm(norm) {
+      try {
+        return (stmt('SELECT DISTINCT entity_id FROM person_names WHERE norm=? AND entity_id IS NOT NULL').all(String(norm)) as Row[])
+          .map((r) => Number(r.entity_id));
+      } catch {
+        return [];
+      }
+    },
+    identifierByNamespaceKey(namespace, key) {
+      try {
+        return stmt("SELECT entity_id FROM person_identifiers WHERE namespace=? AND key=? LIMIT 1")
+          .get(String(namespace), String(key)) as Row | undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    hasActiveRelation(src, kind) {
+      try {
+        return Boolean(stmt("SELECT 1 AS ok FROM person_relations WHERE src_entity_id=? AND kind=? AND status='active' LIMIT 1")
+          .get(Number(src), String(kind)));
+      } catch {
+        return false;
+      }
+    },
+    candidateCount(personId, fishId, surfaces) {
+      const like = surfaces.length ? ` OR ${surfaces.map(() => 'm.text LIKE ?').join(' OR ')}` : '';
+      try {
+        return countOf(stmt(`SELECT count(DISTINCT m.id) AS n
+          FROM memory_entity me JOIN memories m ON m.id = me.memory_id
+          WHERE me.entity_id = ?
+            AND coalesce(nullif(m.status,''),'active') = 'active'
+            AND (EXISTS (SELECT 1 FROM memory_entity f WHERE f.memory_id = m.id AND f.entity_id = ?)${like})`)
+          .get(Number(personId), Number(fishId), ...surfaces.map((x) => `%${x}%`)));
+      } catch {
+        return 0;
+      }
+    },
+    candidateMemories(personId, fishId, surfaces, cap) {
+      const hasMeTs = columnNames('memory_entity').includes('ts');
+      const atExpr = hasMeTs
+        ? "coalesce(nullif(me.ts,''), nullif(m.ts,''), nullif(m.validFrom,''), '')"
+        : "coalesce(nullif(m.ts,''), nullif(m.validFrom,''), '')";
+      const like = surfaces.length ? ` OR ${surfaces.map(() => 'm.text LIKE ?').join(' OR ')}` : '';
+      return stmt(`SELECT DISTINCT m.id AS id, m.text AS text, ${atExpr} AS at
+        FROM memory_entity me JOIN memories m ON m.id = me.memory_id
+        WHERE me.entity_id = ?
+          AND coalesce(nullif(m.status,''),'active') = 'active'
+          AND (EXISTS (SELECT 1 FROM memory_entity f WHERE f.memory_id = m.id AND f.entity_id = ?)${like})
+        ORDER BY at DESC, m.id DESC LIMIT ?`)
+        .all(Number(personId), Number(fishId), ...surfaces.map((x) => `%${x}%`), Number(cap)) as Row[];
+    },
+    upsertAffect({ srcEntityId, dstEntityId, valence, intensity, confidence, basis, evidence, algoVersion, updatedAt }) {
+      stmt(`INSERT INTO person_affect(src_entity_id, dst_entity_id, valence, intensity, confidence, basis, evidence, algo_version, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(src_entity_id, dst_entity_id, algo_version) DO UPDATE SET
+              valence=excluded.valence, intensity=excluded.intensity, confidence=excluded.confidence,
+              basis=excluded.basis, evidence=excluded.evidence, updated_at=excluded.updated_at`)
+        .run(Number(srcEntityId), Number(dstEntityId), Number(valence), Number(intensity), String(confidence),
+          String(basis), JSON.stringify(evidence), String(algoVersion), String(updatedAt));
+    },
+    readAffect(personId, fishId, algoVersion) {
+      try {
+        return stmt(`SELECT a.*, e.display AS src_display FROM person_affect a LEFT JOIN entities e ON e.id = a.src_entity_id
+                      WHERE a.src_entity_id=? AND a.dst_entity_id=? AND a.algo_version=?`)
+          .get(Number(personId), Number(fishId), String(algoVersion)) as Row | undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    staleAttitudeEdges(fishId) {
+      try {
+        return stmt(`SELECT id, src_entity_id, evidence FROM person_relations
+                      WHERE kind='attitude' AND dst_entity_id=? AND scope='global' AND source='derived'
+                        AND valid_to='' AND status='active'`).all(Number(fishId)) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    affectTableExists() {
+      return tableExists('person_affect');
+    },
+    affectRows(dstEntityId, algoVersion) {
+      try {
+        return stmt('SELECT src_entity_id FROM person_affect WHERE dst_entity_id=? AND algo_version=?')
+          .all(Number(dstEntityId), String(algoVersion)) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    deleteAffect(srcEntityId, dstEntityId, algoVersion) {
+      return Number(stmt('DELETE FROM person_affect WHERE src_entity_id=? AND dst_entity_id=? AND algo_version=?')
+        .run(Number(srcEntityId), Number(dstEntityId), String(algoVersion)).changes) || 0;
+    },
+    affectCount(dstEntityId, algoVersion) {
+      try {
+        return countOf(stmt('SELECT count(*) AS n FROM person_affect WHERE dst_entity_id=? AND algo_version=?')
+          .get(Number(dstEntityId), String(algoVersion)));
+      } catch {
+        return 0;
+      }
+    },
+  };
+
   const discards: DiscardRepository = {
     insert({ text, sourceFile, verdict, reason }) {
       stmt('INSERT INTO discards(text, source_file, verdict, reason, ts) VALUES (?, ?, ?, ?, ?)')
         .run(text, sourceFile, verdict, reason, new Date().toISOString());
+    },
+    record({ hash, text, matchedId, verdict, reason, sourceFile }) {
+      const info = stmt(`INSERT INTO discards
+        (candidate_hash, text, matched_id, verdict, reason, source_file, created_ts)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(String(hash), String(text), matchedId, verdict, reason, sourceFile, Date.now());
+      return Number(info.lastInsertRowid);
     },
     count() {
       try { return countOf(stmt('SELECT count(*) AS n FROM discards').get()); } catch { return 0; }
@@ -696,6 +1294,8 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
     memories,
     links,
     entities,
+    people,
+    queues,
     discards,
     vectors,
     vectorSearch(query, k, opts) {

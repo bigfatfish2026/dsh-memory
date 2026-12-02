@@ -14,6 +14,7 @@
  *   - 幂等：同键同内容的 active 行已存在就 no-op（重跑 changes=0），不重复插。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 
 /** kind 字典初表 10 条（§7.2；与 scripts/apply-person-schema.mjs 的种子逐条对齐）。 */
 export const RELATION_KINDS = [
@@ -96,7 +97,7 @@ export interface RecordRelationResult {
 const nowIso = (now: number) => new Date(now).toISOString();
 
 function tableExists(db: DatabaseSync, name: string): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+  return backendOf(db).tableExists(name);
 }
 
 /** 关系两表在不在（老库允许安静跳过）。 */
@@ -121,35 +122,12 @@ const ROLE_CACHE = new WeakMap<DatabaseSync, RoleCache>();
  * 用 (count, max(id)) 做版本：表变了自动重读，没变就复用。表不在返回空集。
  */
 export function roleNormSet(db: DatabaseSync): Set<string> {
-  const parts: string[] = [];
-  const countOf = (sql: string): string => {
-    try {
-      const v = db.prepare(sql).get() as { n?: unknown; m?: unknown } | undefined;
-      return `${Number(v?.n || 0)}:${Number(v?.m || 0)}`;
-    } catch {
-      return 'na';
-    }
-  };
-  const hasPlays = tableExists(db, 'person_plays');
-  const hasRel = tableExists(db, 'person_relations');
-  parts.push(countOf('SELECT count(*) AS n, coalesce(max(id),0) AS m FROM person_plays'));
-  parts.push(countOf("SELECT count(*) AS n, coalesce(max(id),0) AS m FROM person_relations WHERE kind='plays'"));
-  const key = parts.join('|');
+  const people = backendOf(db).people;
+  const key = people.playRoleVersion();
   const cached = ROLE_CACHE.get(db);
   if (cached && cached.key === key) return cached.norms;
-  const norms = new Set<string>();
-  if (hasPlays) {
-    for (const r of db.prepare('SELECT DISTINCT role_norm FROM person_plays').all() as Array<{ role_norm?: unknown }>) {
-      if (r.role_norm) norms.add(String(r.role_norm));
-    }
-  }
-  if (hasRel) {
-    const rows = db.prepare(
-      `SELECT DISTINCT e.norm AS norm FROM person_relations r JOIN entities e ON e.id = r.dst_entity_id
-       WHERE r.kind='plays' AND r.dst_entity_id IS NOT NULL`,
-    ).all() as Array<{ norm?: unknown }>;
-    for (const r of rows) if (r.norm) norms.add(String(r.norm));
-  }
+  const norms = new Set<string>(people.playRoleNorms());
+  for (const norm of people.relationPlayNorms()) norms.add(norm);
   ROLE_CACHE.set(db, { key, norms });
   return norms;
 }
@@ -163,11 +141,9 @@ export function isRoleNorm(db: DatabaseSync, norm: string): boolean {
 /** 实体是否是「纯角色」：norm 在角色名集合里，且没有硬键（有 openid/sbi:player 的按真人算）。 */
 export function isRoleOnlyEntity(db: DatabaseSync, entityId: number, roles = roleNormSet(db)): boolean {
   if (!entityId) return false;
-  let row: { norm?: unknown; etype?: unknown; status?: unknown } | undefined;
+  let row: { norm?: unknown; status?: unknown } | undefined;
   try {
-    row = db.prepare('SELECT norm, etype, status FROM entities WHERE id=?').get(entityId) as
-      | { norm?: unknown; etype?: unknown; status?: unknown }
-      | undefined;
+    row = backendOf(db).entities.findById(Number(entityId));
   } catch {
     return false;
   }
@@ -175,8 +151,7 @@ export function isRoleOnlyEntity(db: DatabaseSync, entityId: number, roles = rol
   const norm = String(row.norm ?? '');
   if (!norm || !roles.has(norm)) return false;
   try {
-    const hard = db.prepare('SELECT 1 AS ok FROM person_identifiers WHERE entity_id=? LIMIT 1').get(entityId);
-    if (hard) return false;
+    if (backendOf(db).people.identifierExists(Number(entityId))) return false;
   } catch {
     // person_identifiers 不在的老库：只按角色名判
   }
@@ -210,10 +185,9 @@ export const KIND_EVIDENCE_KEYWORDS: Record<string, string[]> = {
 function evidenceTextOf(db: DatabaseSync, item: string): string {
   const key = String(item ?? '');
   if (!/^m_/.test(key)) return key;
-  if (!tableExists(db, 'memories')) return key;
   try {
-    const row = db.prepare('SELECT text FROM memories WHERE id=?').get(key) as { text?: unknown } | undefined;
-    return row ? String(row.text ?? '') : key;
+    const text = backendOf(db).memories.textById(key);
+    return text === null ? key : text;
   } catch {
     return key;
   }
@@ -282,20 +256,15 @@ export function recordRelation(db: DatabaseSync, input: RecordRelationInput): Re
   if (dst !== null && !label) {
     // 有实体就不要再叠写法；两者同时给时以实体为准，写法只当备注
   }
-  const kinds = db.prepare('SELECT kind, direction FROM relation_kinds WHERE kind=?').get(kind) as
-    | { kind?: unknown; direction?: unknown }
-    | undefined;
+  const people = backendOf(db).people;
+  const kinds = people.relationKind(kind);
   if (!kinds) return skip(`unknown_kind:${kind}`);
   if (!['asserted', 'derived', 'manual'].includes(source)) return skip(`bad_source:${source}`);
-  const srcRow = db.prepare("SELECT id, status FROM entities WHERE id=?").get(src) as
-    | { id?: unknown; status?: unknown }
-    | undefined;
-  if (!srcRow || String(srcRow.status) !== 'active') return skip('src_not_active');
+  const srcStatus = people.entityStatus(src);
+  if (srcStatus !== 'active') return skip('src_not_active');
   if (dst !== null) {
-    const dstRow = db.prepare("SELECT id, status FROM entities WHERE id=?").get(dst) as
-      | { id?: unknown; status?: unknown }
-      | undefined;
-    if (!dstRow || String(dstRow.status) !== 'active') return skip('dst_not_active');
+    const dstStatus = people.entityStatus(dst);
+    if (dstStatus !== 'active') return skip('dst_not_active');
   }
   // 角色与角色之间的关系归 sbi：除饰演桥外，端点落在角色名集合里就拒绝写。
   if (kind !== 'plays' && !input.allowRoleEndpoint) {
@@ -306,11 +275,7 @@ export function recordRelation(db: DatabaseSync, input: RecordRelationInput): Re
   // asserted 边：evidence 里找不到支撑该 kind 的原句 → 落 pending（whois 显示「待核」），不硬算 active。
   const status = source === 'asserted' && !evidenceSupportsKind(db, kind, evidence) ? 'pending' : 'active';
 
-  const live = db.prepare(
-    `SELECT * FROM person_relations
-     WHERE src_entity_id=? AND coalesce(dst_entity_id,-1)=? AND coalesce(dst_label,'')=?
-       AND kind=? AND scope=? AND valid_to='' AND status IN ('active','pending')`,
-  ).get(src, dst ?? -1, label, kind, scope) as
+  const live = people.findLiveRelation({ src, dst, dstLabel: label, kind, scope }) as
     | { id?: unknown; source?: unknown; confidence?: unknown; evidence?: unknown; valid_from?: unknown; status?: unknown }
     | undefined;
   const evidenceJson = JSON.stringify(evidence);
@@ -321,20 +286,14 @@ export function recordRelation(db: DatabaseSync, input: RecordRelationInput): Re
       && String(live.valid_from ?? '') === validFrom
       && String(live.status ?? '') === status;
     if (same) return { id: Number(live.id), inserted: 0, superseded: 0, skipped: '', status };
-    db.prepare("UPDATE person_relations SET valid_to=?, status='superseded', updated_at=? WHERE id=?").run(
-      validFrom || nowIso(input.now ?? Date.now()), nowIso(input.now ?? Date.now()), Number(live.id),
-    );
+    people.supersedeRelation(Number(live.id), validFrom || nowIso(input.now ?? Date.now()), nowIso(input.now ?? Date.now()));
   }
   const stamp = nowIso(input.now ?? Date.now());
-  const r = db.prepare(
-    `INSERT INTO person_relations(src_entity_id, dst_entity_id, dst_label, kind, direction, scope, source,
-       confidence, evidence, valid_from, valid_to, status, created_at, updated_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
-  ).run(
-    src, dst, dst === null ? label : (label || null), kind, String(kinds.direction ?? 'directed'),
-    scope, source, confidence, evidenceJson, validFrom, status, stamp, stamp,
-  );
-  return { id: Number(r.lastInsertRowid), inserted: Number(r.changes) || 0, superseded: live ? 1 : 0, skipped: '', status };
+  const id = people.insertRelation({
+    src, dst, dstLabel: label, kind, direction: String(kinds.direction ?? 'directed'),
+    scope, source, confidence, evidence, validFrom, status, now: stamp,
+  });
+  return { id, inserted: id ? 1 : 0, superseded: live ? 1 : 0, skipped: '', status };
 }
 
 /* ---------- 读边（whois） ---------- */
@@ -342,10 +301,7 @@ export function recordRelation(db: DatabaseSync, input: RecordRelationInput): Re
 function displayOf(db: DatabaseSync, entityId: number | null): string {
   if (!entityId) return '';
   try {
-    const row = db.prepare('SELECT display FROM entities WHERE id=?').get(Number(entityId)) as
-      | { display?: unknown }
-      | undefined;
-    return String(row?.display ?? '');
+    return String(backendOf(db).entities.findById(Number(entityId))?.display ?? '');
   } catch {
     return '';
   }
@@ -363,12 +319,7 @@ function parseEvidence(raw: unknown): string[] {
 /** 与某实体相关的活边（src 或 dst，按 §7.5 权重 × 置信降序）。whois 只读表，不实时算。 */
 export function liveRelationsOf(db: DatabaseSync, entityId: number, { limit = 20 }: { limit?: number } = {}): RelationEdge[] {
   if (!hasRelationTables(db) || !entityId) return [];
-  const rows = db.prepare(
-    `SELECT r.*, coalesce(k.label, r.kind) AS kind_label
-     FROM person_relations r LEFT JOIN relation_kinds k ON k.kind = r.kind
-     WHERE (r.src_entity_id=? OR r.dst_entity_id=?) AND r.valid_to='' AND r.status IN ('active','pending')
-     ORDER BY r.updated_at DESC`,
-  ).all(entityId, entityId) as Array<Record<string, unknown>>;
+  const rows = backendOf(db).people.liveRelations(entityId, limit) as Array<Record<string, unknown>>;
   const edges = rows.map((r) => ({
     id: Number(r.id),
     srcEntityId: Number(r.src_entity_id),
@@ -488,10 +439,7 @@ export function scanRelationSuspects(
   if (!hasRelationTables(db)) return out;
   const roles = roleNormSet(db);
   if (!roles.size) return out;
-  const edges = db.prepare(
-    `SELECT r.id, r.kind, r.src_entity_id, r.dst_entity_id FROM person_relations r
-     WHERE r.valid_to='' AND r.status='active' AND r.kind <> 'plays'`,
-  ).all() as Array<{ id?: unknown; kind?: unknown; src_entity_id?: unknown; dst_entity_id?: unknown }>;
+  const edges = backendOf(db).people.relationEdges() as Array<{ id?: unknown; kind?: unknown; src_entity_id?: unknown; dst_entity_id?: unknown }>;
   out.scanned = edges.length;
   for (const e of edges) {
     const srcRole = isRoleOnlyEntity(db, Number(e.src_entity_id), roles);
@@ -506,8 +454,7 @@ export function scanRelationSuspects(
       });
     }
   }
-  const persons = db.prepare("SELECT id, norm FROM entities WHERE etype='person' AND status='active'").all() as
-    Array<{ id?: unknown; norm?: unknown }>;
+  const persons = backendOf(db).people.activePersons() as Array<{ id?: unknown; norm?: unknown }>;
   for (const p of persons) {
     if (!roles.has(String(p.norm ?? ''))) continue;
     if (!isRoleOnlyEntity(db, Number(p.id), roles)) continue;

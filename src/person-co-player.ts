@@ -16,6 +16,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { personResolverOf } from './person-resolve.js';
 import { isRoleOnlyEntity, recordRelation, roleNormSet } from './person-relation.js';
 import { withNestedTransaction } from './shared/tx.js';
@@ -101,11 +102,7 @@ export function parseSpeakerPairs(text: string): Array<{ role: string; player: s
 
 /** 团 → 玩家实体集合（person_plays）。 */
 function playsByCamp(db: DatabaseSync): Map<string, Set<number>> {
-  const rows = db.prepare(
-    `SELECT DISTINCT pp.entity_id AS entity_id, pp.camp_id AS camp_id
-     FROM person_plays pp JOIN entities e ON e.id = pp.entity_id
-     WHERE pp.camp_id <> '' AND e.status = 'active' AND e.etype IN ('person','account')`,
-  ).all() as Array<{ entity_id?: unknown; camp_id?: unknown }>;
+  const rows = backendOf(db).people.playCamps() as Array<{ entity_id?: unknown; camp_id?: unknown }>;
   const byCamp = new Map<string, Set<number>>();
   for (const r of rows) {
     const camp = String(r.camp_id ?? '');
@@ -125,9 +122,7 @@ function playsByCamp(db: DatabaseSync): Map<string, Set<number>> {
  * 角色名/纯角色实体由 isRoleOnlyEntity 挡掉——那才是「角色名不算」这条要拦的东西。
  */
 function eligiblePerson(db: DatabaseSync, entityId: number, roles: Set<string>): boolean {
-  const row = db.prepare('SELECT etype, status FROM entities WHERE id=?').get(entityId) as
-    | { etype?: unknown; status?: unknown }
-    | undefined;
+  const row = backendOf(db).people.entityTypeStatus(entityId);
   const etype = String(row?.etype ?? '');
   if (!row || (etype !== 'person' && etype !== 'account') || String(row.status ?? '') !== 'active') return false;
   return !isRoleOnlyEntity(db, entityId, roles);
@@ -254,14 +249,12 @@ export function deriveCoPlayer(
 export function recalcCoPlayer(db: DatabaseSync, opts: CoPlayerRecalcOptions = {}): CoPlayerRecalcResult {
   const { now = Date.now(), dryRun = false, log = null } = opts;
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_relations'").get()) {
+  if (!backendOf(db).tableExists('person_relations')) {
     throw new Error('recalcCoPlayer：person_relations 表不在，先跑 scripts/apply-person-schema.mjs --apply');
   }
   const derived = deriveCoPlayer(db, opts);
   const planned = derived.pairs.reduce((n, p) => n + p.camps.length, 0);
-  const oldRows = Number((db.prepare(
-    "SELECT count(*) AS n FROM person_relations WHERE kind='co-player' AND source='derived'",
-  ).get() as { n?: unknown } | undefined)?.n || 0);
+  const oldRows = backendOf(db).people.countDerivedRelations('co-player', 'derived', false);
 
   if (dryRun) {
     emit(
@@ -276,9 +269,7 @@ export function recalcCoPlayer(db: DatabaseSync, opts: CoPlayerRecalcOptions = {
   let deleted = 0;
   let inserted = 0;
   withNestedTransaction(db, 'recalc_co_player', () => {
-    deleted = Number(db.prepare(
-      "DELETE FROM person_relations WHERE kind='co-player' AND source='derived'",
-    ).run().changes) || 0;
+    deleted = backendOf(db).people.deleteDerivedRelations('co-player', 'derived');
     for (const pair of derived.pairs) {
       const confidence = coPlayerConfidence(pair.camps.length);
       for (const camp of pair.camps) {
@@ -301,9 +292,7 @@ export function recalcCoPlayer(db: DatabaseSync, opts: CoPlayerRecalcOptions = {
       }
     }
   });
-  const rows = Number((db.prepare(
-    "SELECT count(*) AS n FROM person_relations WHERE kind='co-player' AND source='derived' AND valid_to='' AND status='active'",
-  ).get() as { n?: unknown } | undefined)?.n || 0);
+  const rows = backendOf(db).people.countDerivedRelations('co-player', 'derived', true);
   emit(
     `[co-player] 重算 对=${derived.pairs.length} 边=${planned} 团=${derived.camps} 玩家=${derived.players} `
     + `sbi团=${derived.sbiCamps} sbi玩家=${derived.sbiPlayers} 删=${deleted} 插=${inserted} 活行=${rows}`,

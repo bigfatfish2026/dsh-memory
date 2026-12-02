@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as paths from './shared/paths.js';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 
 /** 一周的指标。 */
 export interface PersonMetrics {
@@ -42,26 +43,13 @@ export function weekKeyOf(d: Date = new Date()): string {
 
 /** 读四个指标。只读；表不在的项按 0 处理（老库不该因为观测写不出去）。 */
 export function computePersonMetrics(db: DatabaseSync, now: Date = new Date()): PersonMetrics {
-  const n = (sql: string, ...args: Array<string | number>): number => {
-    try {
-      return Number((db.prepare(sql).get(...args) as { n?: unknown } | undefined)?.n || 0);
-    } catch {
-      return 0;
-    }
-  };
-  const ambiguous = n(`SELECT count(*) AS n FROM memory_entity WHERE json_extract(attrs, '$.resolve') = 'ambiguous'`);
-  const needsConfirm = n(
-    `SELECT count(*) AS n FROM memory_entity
-      WHERE json_extract(attrs, '$.resolve') = 'hit_name'
-        AND CAST(json_extract(attrs, '$.resolve_confidence') AS REAL) <= 0.5`,
-  );
-  const personIssue = n(`SELECT count(*) AS n FROM entity_issue WHERE reason IN ('person_unresolved', 'person_ambiguous')`);
-  const resolved = n(
-    `SELECT count(*) AS n FROM memory_entity me JOIN entities e ON e.id = me.entity_id
-      WHERE e.etype = 'person' AND json_valid(me.attrs) AND json_extract(me.attrs, '$.resolve') IS NOT NULL`,
-  );
-  const pendingNames = n('SELECT count(*) AS n FROM person_names WHERE entity_id IS NULL');
-  const persons = n(`SELECT count(*) AS n FROM entities WHERE etype = 'person' AND status = 'active'`);
+  const m = backendOf(db).people.metrics();
+  const ambiguous = m.ambiguous;
+  const needsConfirm = m.needsConfirm;
+  const personIssue = m.personIssue;
+  const resolved = m.resolved;
+  const pendingNames = m.pendingNames;
+  const persons = m.persons;
   const denom = resolved + personIssue;
   return {
     week: weekKeyOf(now),

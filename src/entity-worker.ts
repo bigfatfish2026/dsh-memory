@@ -20,6 +20,7 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { isWorkerSession } from './consolidate.js';
 import * as paths from './shared/paths.js';
 import { extractEntities, judgeLinks } from './agents/entity.js';
@@ -171,19 +172,7 @@ const LINK_CANDIDATES = 3;
 export function linkCandidates(db: DatabaseSync | null | undefined, memoryId: unknown, { limit = LINK_CANDIDATES }: { limit?: number } = {}): LinkCandidateRow[] {
   if (!db || !memoryId) return [];
   try {
-    return db.prepare(
-      `SELECT m.id, m.text, m.ts, COUNT(DISTINCT me2.entity_id) AS shared
-         FROM memory_entity me1
-         JOIN memory_entity me2
-           ON me2.entity_id = me1.entity_id AND me2.memory_id <> me1.memory_id
-         JOIN memories m ON m.id = me2.memory_id
-        WHERE me1.memory_id = ?
-          AND COALESCE(NULLIF(me2.status, ''), 'active') = 'active'
-          AND COALESCE(NULLIF(m.status, ''), 'active') = 'active'
-        GROUP BY m.id
-        ORDER BY shared DESC, m.ts DESC
-        LIMIT ?`,
-    ).all(String(memoryId), Math.max(1, Number(limit) || LINK_CANDIDATES))
+    return backendOf(db).entities.linkCandidates(String(memoryId), Math.max(1, Number(limit) || LINK_CANDIDATES))
       .map((r) => ({ id: String(r.id), text: String(r.text || ''), ts: String(r.ts || '') }));
   } catch {
     return [];
@@ -287,9 +276,9 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   if (!claimed.length) return null;
 
   // memories.scope 是 S4 新列：老库没跑迁移脚本时按老列读，scope 缺省按 unknown
-  const memCols = hasMemoryScopeColumn(db) ? 'id, text, ts, scope' : 'id, text, ts';
-  const getMem = db.prepare(`SELECT ${memCols} FROM memories WHERE id=?`);
-  const rows = claimed.map((c) => ({ ...c, mem: getMem.get(String(c.dedupe_key)) as LinkCandidateRow | undefined }));
+  const memCols = hasMemoryScopeColumn(db) ? ['id', 'text', 'ts', 'scope'] : ['id', 'text', 'ts'];
+  const mem = backendOf(db).memories;
+  const rows = claimed.map((c) => ({ ...c, mem: mem.findById(String(c.dedupe_key), memCols) as LinkCandidateRow | undefined }));
   const alive = rows.filter((r) => r.mem) as Array<ClaimedRow & { mem: LinkCandidateRow }>;
   for (const r of rows.filter((x) => !x.mem)) {
     // A3 的反面：记忆已经不在了（软删有行，硬删没有），不重试
@@ -360,7 +349,9 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   const roles = roleNormSet(db);
   const roleActorsOf = (() => {
     try {
-      return db.prepare('SELECT entity_id, camp_id FROM person_plays WHERE role_norm=?');
+      db.prepare('SELECT 1 FROM person_plays LIMIT 1');
+      const people = backendOf(db).people;
+      return { all: (roleNorm: string) => people.playActorsOfRole(roleNorm) };
     } catch {
       return null; // 老库没 person_plays：不拦，照旧建实体
     }

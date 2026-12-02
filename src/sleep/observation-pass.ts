@@ -38,6 +38,7 @@
  * 复核判定从库里读 pending 观察，不读 store 内存视图：本文件刚直接改过状态行，内存可能陈旧。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from '../store/sqlite-backend.js';
 import {
   buildObservationUserMessage, OBSERVATION_SYSTEM,
 } from './observation-prompt.js';
@@ -155,13 +156,7 @@ function observeCfgOf(cfg: SleepCfg): ObservationCfg {
  * 所以这些脏行本轮只是不出现，等实跑那一轮才由 claim 标 done，期间仍占候选窗口。
  */
 function peekObserveTasks(db: DatabaseSync, limit: number, now: number): ObserveTask[] {
-  const rows = db.prepare(
-    `SELECT entity_key, entity_id, version, reason, tries
-       FROM observe_task
-      WHERE status = 'pending' OR (status = 'leased' AND lease_until < ?)
-      ORDER BY enqueued_ts ASC, entity_key ASC
-      LIMIT ?`,
-  ).all(now, limit) as Array<{
+  const rows = backendOf(db).queues.observeTaskPending(now, limit) as Array<{
     entity_key?: unknown;
     entity_id?: unknown;
     version?: unknown;
@@ -184,10 +179,7 @@ function displayOf(db: DatabaseSync, entityId: string, entityKey: string): strin
   const id = Number(entityId);
   if (entityId && Number.isFinite(id)) {
     try {
-      const row = db.prepare('SELECT display FROM entities WHERE id = ?').get(id) as
-        | { display?: unknown }
-        | undefined;
-      const display = String(row?.display ?? '').trim();
+      const display = String(backendOf(db).entities.findById(id)?.display ?? '').trim();
       if (display) return display;
     } catch {
       /* entities 表不在就退回 entity_key */
@@ -204,12 +196,8 @@ function recordHasEntity(record: MemoryRecord, entityNorm: string): boolean {
 /** 证据 id 相关的边：两个方向都取（合并产物的 merged_into 是成员 → 产物）。 */
 function evidenceLinksOf(db: DatabaseSync, ids: string[]): EvidenceLink[] {
   if (!ids.length) return [];
-  const marks = ids.map(() => '?').join(',');
   try {
-    const rows = db.prepare(
-      `SELECT src, dst, rel FROM memory_link WHERE src IN (${marks}) OR dst IN (${marks})`,
-    ).all(...ids, ...ids) as Array<{ src?: unknown; dst?: unknown; rel?: unknown }>;
-    return rows.map((row) => ({
+    return backendOf(db).links.touching(ids).map((row) => ({
       src: String(row.src ?? ''),
       dst: String(row.dst ?? ''),
       rel: String(row.rel ?? ''),
@@ -256,9 +244,7 @@ function existingObservationsOf(
   const out: Array<ObservationExistingRecord & ExistingObservationForValidation> = [];
   let rows: Row[] = [];
   try {
-    rows = db.prepare(
-      `SELECT * FROM memories WHERE type = 'observation' AND lower(status) IN ('active', 'pending_review')`,
-    ).all() as Row[];
+    rows = backendOf(db).memories.rowsByTypeStatus('observation', ['active', 'pending_review']);
   } catch {
     return out; // 老库没有 memories / type 列异常：当作没有已有观察，不挡流程
   }
@@ -376,9 +362,7 @@ function pendingObservationsOf(db: DatabaseSync, entityNorm: string): ReviewTarg
   const out: ReviewTarget[] = [];
   let rows: Row[] = [];
   try {
-    rows = db.prepare(
-      `SELECT * FROM memories WHERE type = 'observation' AND lower(status) = 'pending_review'`,
-    ).all() as Row[];
+    rows = backendOf(db).memories.rowsByTypeStatus('observation', ['pending_review']);
   } catch {
     return out; // 老库没有 memories：没有待复核观察
   }
@@ -404,12 +388,8 @@ function pendingObservationsOf(db: DatabaseSync, entityNorm: string): ReviewTarg
 function activeIdsOf(db: DatabaseSync, ids: string[]): Set<string> {
   const out = new Set<string>();
   if (!ids.length) return out;
-  const marks = ids.map(() => '?').join(',');
   try {
-    const rows = db.prepare(`SELECT id, status FROM memories WHERE id IN (${marks})`).all(...ids) as Row[];
-    for (const row of rows) {
-      if (String(row.status || 'active').toLowerCase() === 'active') out.add(String(row.id));
-    }
+    for (const id of backendOf(db).memories.activeIdsOf(ids)) out.add(id);
   } catch {
     /* 查不到就当这条不算活来源 */
   }
@@ -520,7 +500,7 @@ function applyReviewDecisions(
       for (const decision of decisions) {
         const id = decision.target.id;
         if (skipIds.has(id)) continue; // 已由 saveObservation(replaces) 归档，别再写一遍
-        const row = tx.prepare('SELECT * FROM memories WHERE id = ?').get(id) as Row | undefined;
+        const row = backendOf(tx).memories.rowsByIds([id])[0];
         if (!row) continue;
         const current = rowToRecord(row);
         if (String(current.status || 'active').toLowerCase() !== 'pending_review') continue;
@@ -531,18 +511,14 @@ function applyReviewDecisions(
           ? REVIEW_ARCHIVE_REASON
           : (decision.action === 'restore-keep' ? REVIEW_KEEP_REASON : REVIEW_RESTORE_REASON);
         const validTo = archive ? today : dateOnly(current.validTo);
-        const res = tx.prepare(
-          `UPDATE memories SET status = ?, reason = ?, validTo = ?, updatedAt = ?, extra = ?
-            WHERE id = ? AND lower(status) = 'pending_review'`,
-        ).run(
-          archive ? 'archived' : 'active',
+        const changedRows = backendOf(tx).memories.reviewObservation(id, {
+          status: archive ? 'archived' : 'active',
           reason,
-          validTo || null,
-          stamp,
-          Object.keys(extra).length ? JSON.stringify(extra) : null,
-          id,
-        );
-        if (Number(res.changes) > 0) {
+          validTo: validTo || null,
+          updatedAt: stamp,
+          extra: Object.keys(extra).length ? extra : null,
+        });
+        if (changedRows > 0) {
           changed += 1;
           if (archive) out.archived += 1;
           else out.restored += 1;

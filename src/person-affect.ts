@@ -20,6 +20,7 @@
  * 写 person_affect 与 person_relations（attitude 边统一走 recordRelation）。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { collectTurnChunks } from './sleep/tool-calls.js';
 import { personResolverOf } from './person-resolve.js';
 import { isRoleOnlyEntity, recordRelation, roleNormSet } from './person-relation.js';
@@ -259,9 +260,7 @@ export function decayWeight(atMs: number, nowMs: number, halfLifeDays = AFFECT_H
 export function resolveFishEntity(db: DatabaseSync): { entityId: number; display: string; norm: string } {
   const r = personResolverOf(db).resolve('鱼鱼', 'global');
   if (!r.entityId) throw new Error(`recalcAffect：解析不到鱼鱼实体（person_names/identifiers 里没有「鱼鱼」：${r.reason}）`);
-  const row = db.prepare('SELECT id, display, norm, etype, status FROM entities WHERE id=?').get(r.entityId) as
-    | { id?: unknown; display?: unknown; norm?: unknown; etype?: unknown; status?: unknown }
-    | undefined;
+  const row = backendOf(db).people.entityBrief(r.entityId);
   if (!row) throw new Error(`recalcAffect：鱼鱼实体 ${r.entityId} 在 entities 里不存在`);
   if (String(row.status) !== 'active') throw new Error(`recalcAffect：鱼鱼实体 ${r.entityId} 不是 active（status=${row.status}）`);
   if (String(row.etype) !== 'person') throw new Error(`recalcAffect：鱼鱼实体 ${r.entityId} 的 etype=${row.etype}，不是 person`);
@@ -278,9 +277,7 @@ export function fishSelfIds(db: DatabaseSync, fish: { entityId: number; norm: st
   const ids = new Set<number>([fish.entityId]);
   if (!fish.norm) return ids;
   try {
-    for (const r of db.prepare('SELECT DISTINCT entity_id FROM person_names WHERE norm=? AND entity_id IS NOT NULL').all(fish.norm) as Array<{ entity_id?: unknown }>) {
-      ids.add(Number(r.entity_id));
-    }
+    for (const id of backendOf(db).people.entityIdsByNameNorm(fish.norm)) ids.add(id);
   } catch { /* 老库没 person_names：只有鱼鱼本体 */ }
   return ids;
 }
@@ -301,18 +298,14 @@ export function isFishSelfEntity(
   if (!id) return false;
   const fish = Number(fishId) || resolveFishEntity(db).entityId;
   if (id === fish) return true;
-  const fishRow = db.prepare('SELECT display, norm FROM entities WHERE id=?').get(fish) as
-    | { display?: unknown; norm?: unknown }
-    | undefined;
+  const fishRow = backendOf(db).people.entityBrief(fish);
   const keys = new Set<string>();
   for (const k of [fishRow?.display, fishRow?.norm]) {
     const v = String(k ?? '').trim();
     if (v) keys.add(v);
   }
   for (const key of keys) {
-    const row = db.prepare(
-      "SELECT entity_id FROM person_identifiers WHERE namespace='sbi:player' AND key=? LIMIT 1",
-    ).get(key) as { entity_id?: unknown } | undefined;
+    const row = backendOf(db).people.identifierByNamespaceKey('sbi:player', key);
     if (Number(row?.entity_id) === id) return true;
   }
   return false;
@@ -323,14 +316,14 @@ function fishSurfaces(db: DatabaseSync, fishId: number, fishDisplay: string): st
   const out = new Set<string>();
   if (fishDisplay) out.add(fishDisplay);
   try {
-    for (const r of db.prepare('SELECT display FROM person_names WHERE entity_id=?').all(fishId) as Array<{ display?: unknown }>) {
-      const s = String(r.display ?? '').trim();
+    for (const display of backendOf(db).people.nameDisplaysOf(fishId)) {
+      const s = display.trim();
       if (s) out.add(s);
     }
   } catch { /* 老库没 person_names：只认 display */ }
   try {
-    for (const r of db.prepare('SELECT surface FROM entity_surface WHERE entity_id=? LIMIT 50').all(fishId) as Array<{ surface?: unknown }>) {
-      const s = String(r.surface ?? '').trim();
+    for (const surface of backendOf(db).people.surfacesOfEntity(fishId, 50)) {
+      const s = surface.trim();
       if (s) out.add(s);
     }
   } catch { /* 老库没 entity_surface：只认 display */ }
@@ -345,17 +338,14 @@ function fishSurfaces(db: DatabaseSync, fishId: number, fishDisplay: string): st
 function actorAliases(db: DatabaseSync, entityId: number): string[] {
   const out = new Set<string>();
   try {
-    for (const r of db.prepare('SELECT display FROM person_names WHERE entity_id=? ORDER BY id LIMIT 12').all(entityId) as Array<{ display?: unknown }>) {
-      const s = String(r.display ?? '').trim();
+    for (const display of backendOf(db).people.nameDisplaysOf(entityId).slice(0, 12)) {
+      const s = display.trim();
       if (s) out.add(s);
     }
   } catch { /* 老库没 person_names：只认 display */ }
   // 「主人」是关系不是名字（稿 §11），但正文里就是用它指 Julia：master-servant 边的 src 端认这个称呼。
   try {
-    const rel = db.prepare(
-      "SELECT 1 AS ok FROM person_relations WHERE src_entity_id=? AND kind='master-servant' AND status='active' LIMIT 1",
-    ).get(entityId);
-    if (rel) out.add('主人');
+    if (backendOf(db).people.hasActiveRelation(entityId, 'master-servant')) out.add('主人');
   } catch { /* 老库没边表：跳过 */ }
   return [...out].slice(0, 13);
 }
@@ -369,9 +359,10 @@ function mentionsAny(text: string, names: string[]): boolean {
 
 /** 候选 actor：etype='person'、active、不是纯角色（复用关系表的角色判定）。 */
 function listActors(db: DatabaseSync, { entityId, limit }: { entityId?: number; limit?: number }): Array<{ entityId: number; display: string }> {
+  const people = backendOf(db).people;
   const rows = (entityId
-    ? db.prepare("SELECT id, norm, display FROM entities WHERE id=? AND etype='person' AND status='active'").all(entityId)
-    : db.prepare("SELECT id, norm, display FROM entities WHERE etype='person' AND status='active' ORDER BY mem_count DESC, id").all()
+    ? [people.entityBrief(entityId)].filter(Boolean)
+    : people.entityRowsLike('person', 'active', 100000)
   ) as Array<{ id?: unknown; norm?: unknown; display?: unknown }>;
   const roles = roleNormSet(db);
   const out: Array<{ entityId: number; display: string }> = [];
@@ -383,27 +374,8 @@ function listActors(db: DatabaseSync, { entityId, limit }: { entityId?: number; 
   return typeof limit === 'number' && limit > 0 ? out.slice(0, limit) : out;
 }
 
-/** 某人候选 SQL 的公共 where 片段（计数与取行共用同一口径）。 */
-function candidateSql(surfaces: string[]): { where: string; args: (personId: number, fishId: number) => Array<string | number> } {
-  const likeClause = surfaces.length ? ` OR ${surfaces.map(() => 'm.text LIKE ?').join(' OR ')}` : '';
-  return {
-    where: `FROM memory_entity me JOIN memories m ON m.id = me.memory_id
-      WHERE me.entity_id = ?
-        AND coalesce(nullif(m.status,''),'active') = 'active'
-        AND (EXISTS (SELECT 1 FROM memory_entity f WHERE f.memory_id = m.id AND f.entity_id = ?)${likeClause})`,
-    args: (personId, fishId) => [personId, fishId, ...surfaces.map((s) => `%${s}%`)],
-  };
-}
-
-/** 某人候选记忆的「过筛总数」（不受每人上限截断）。 */
 function countCandidates(db: DatabaseSync, { personId, fishId, surfaces }: { personId: number; fishId: number; surfaces: string[] }): number {
-  const { where, args } = candidateSql(surfaces);
-  try {
-    const r = db.prepare(`SELECT count(DISTINCT m.id) AS n ${where}`).get(...args(personId, fishId)) as { n?: unknown } | undefined;
-    return Number(r?.n || 0);
-  } catch {
-    return 0;
-  }
+  return backendOf(db).people.candidateCount(personId, fishId, surfaces);
 }
 
 /** 某人的候选记忆：与鱼鱼共挂，或正文里出现鱼鱼写法；按挂载/记忆时间倒序。 */
@@ -411,34 +383,9 @@ function candidateMemories(
   db: DatabaseSync,
   { personId, fishId, surfaces, cap }: { personId: number; fishId: number; surfaces: string[]; cap: number },
 ): CandidateMemory[] {
-  const hasMeTs = columnSet(db, 'memory_entity').has('ts');
-  const atExpr = hasMeTs
-    ? "coalesce(nullif(me.ts,''), nullif(m.ts,''), nullif(m.validFrom,''), '')"
-    : "coalesce(nullif(m.ts,''), nullif(m.validFrom,''), '')";
-  const { where, args: whereArgs } = candidateSql(surfaces);
-  const sql = `SELECT DISTINCT m.id AS id, m.text AS text, ${atExpr} AS at ${where} ORDER BY at DESC, m.id DESC LIMIT ?`;
-  const args: Array<string | number> = [...whereArgs(personId, fishId), cap];
-  try {
-    const rows = db.prepare(sql).all(...args) as Array<{ id?: unknown; text?: unknown; at?: unknown }>;
-    return rows.map((r) => ({ memoryId: String(r.id ?? ''), text: String(r.text ?? ''), at: String(r.at ?? '') })).filter((r) => r.memoryId && r.text);
-  } catch (error) {
-    throw new Error(`recalcAffect：读候选记忆失败（${String((error as Error | null)?.message || error)}）`);
-  }
-}
-
-const COLUMN_CACHE = new WeakMap<DatabaseSync, Map<string, Set<string>>>();
-
-function columnSet(db: DatabaseSync, table: string): Set<string> {
-  let m = COLUMN_CACHE.get(db);
-  if (!m) { m = new Map(); COLUMN_CACHE.set(db, m); }
-  const hit = m.get(table);
-  if (hit) return hit;
-  let cols = new Set<string>();
-  try {
-    cols = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: unknown }>).map((r) => String(r.name)));
-  } catch { /* 表不在：空集 */ }
-  m.set(table, cols);
-  return cols;
+  const rows = backendOf(db).people.candidateMemories(personId, fishId, surfaces, cap);
+  return rows.map((r) => ({ memoryId: String(r.id ?? ''), text: String(r.text ?? ''), at: String(r.at ?? '') }))
+    .filter((r) => r.memoryId && r.text);
 }
 
 /* ---------- 模型定类 ---------- */
@@ -730,16 +677,11 @@ function upsertAffect(db: DatabaseSync, { personId, fishId, row, now }: {
   row: { valence: number; intensity: number; confidence: AffectConfidence; basis: string; evidence: AffectEvidence[] };
   now: number;
 }): void {
-  db.prepare(
-    `INSERT INTO person_affect(src_entity_id, dst_entity_id, valence, intensity, confidence, basis, evidence, algo_version, updated_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(src_entity_id, dst_entity_id, algo_version) DO UPDATE SET
-       valence=excluded.valence, intensity=excluded.intensity, confidence=excluded.confidence,
-       basis=excluded.basis, evidence=excluded.evidence, updated_at=excluded.updated_at`,
-  ).run(
-    personId, fishId, row.valence, row.intensity, row.confidence, row.basis,
-    JSON.stringify(row.evidence), AFFECT_ALGO_VERSION, nowIso(now),
-  );
+  backendOf(db).people.upsertAffect({
+    srcEntityId: personId, dstEntityId: fishId, valence: row.valence, intensity: row.intensity,
+    confidence: row.confidence, basis: row.basis, evidence: row.evidence,
+    algoVersion: AFFECT_ALGO_VERSION, updatedAt: nowIso(now),
+  });
 }
 
 function parseEvidence(raw: unknown): AffectEvidence[] {
@@ -753,10 +695,7 @@ function parseEvidence(raw: unknown): AffectEvidence[] {
 
 /** 读该版本的一行（测试与 whois 用）。 */
 export function readAffect(db: DatabaseSync, personId: number, fishId: number, algoVersion = AFFECT_ALGO_VERSION): AffectRow | null {
-  const r = db.prepare(
-    `SELECT a.*, e.display AS src_display FROM person_affect a LEFT JOIN entities e ON e.id = a.src_entity_id
-     WHERE a.src_entity_id=? AND a.dst_entity_id=? AND a.algo_version=?`,
-  ).get(personId, fishId, algoVersion) as Record<string, unknown> | undefined;
+  const r = backendOf(db).people.readAffect(personId, fishId, algoVersion) as Record<string, unknown> | undefined;
   if (!r) return null;
   return {
     id: Number(r.id),
@@ -784,13 +723,9 @@ function supersedeStaleEdges(
   { fishId, keep, now }: { fishId: number; keep: Set<number>; now: number },
 ): number {
   const marker = `recalc_affect:${AFFECT_ALGO_VERSION}`;
-  const rows = db.prepare(
-    `SELECT id, src_entity_id, evidence FROM person_relations
-     WHERE kind='attitude' AND dst_entity_id=? AND scope='global' AND source='derived'
-       AND valid_to='' AND status='active'`,
-  ).all(fishId) as Array<{ id?: unknown; src_entity_id?: unknown; evidence?: unknown }>;
+  const rows = backendOf(db).people.staleAttitudeEdges(fishId) as Array<{ id?: unknown; src_entity_id?: unknown; evidence?: unknown }>;
   let n = 0;
-  const stmt = db.prepare("UPDATE person_relations SET valid_to=?, status='superseded', updated_at=? WHERE id=?");
+  const people = backendOf(db).people;
   for (const r of rows) {
     const src = Number(r.src_entity_id);
     let evidenceList: string[] = [];
@@ -801,7 +736,7 @@ function supersedeStaleEdges(
     const versionMarker = evidenceList.find((s) => s.startsWith('recalc_affect:')) || '';
     const stale = versionMarker !== marker || !keep.has(src);
     if (!stale) continue;
-    stmt.run(nowIso(now), nowIso(now), Number(r.id));
+    people.supersedeRelation(Number(r.id), nowIso(now), nowIso(now));
     n += 1;
   }
   return n;
@@ -832,7 +767,7 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
   const batchSize = Math.max(1, Math.min(AFFECT_BATCH_CAP, Number(opts.batchSize) || AFFECT_BATCH_CAP));
 
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_affect'").get()) {
+  if (!backendOf(db).people.affectTableExists()) {
     throw new Error('recalcAffect：person_affect 表不在，先跑 scripts/apply-person-schema.mjs --apply');
   }
   const fish = resolveFishEntity(db);
@@ -1042,13 +977,11 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
     out.edgesSuperseded += supersedeStaleEdges(db, { fishId: fish.entityId, keep, now });
     // 陈旧行：同版本但人已不是 actor / 本轮没有事件。只做全量刷（按 --entity 单算时不动别人）。
     if (!entityId) {
-      const all = db.prepare('SELECT src_entity_id FROM person_affect WHERE dst_entity_id=? AND algo_version=?')
-        .all(fish.entityId, AFFECT_ALGO_VERSION) as Array<{ src_entity_id?: unknown }>;
-      const del = db.prepare('DELETE FROM person_affect WHERE src_entity_id=? AND dst_entity_id=? AND algo_version=?');
-      for (const r of all) {
+      const people = backendOf(db).people;
+      for (const r of people.affectRows(fish.entityId, AFFECT_ALGO_VERSION)) {
         const id = Number(r.src_entity_id);
         if (keep.has(id)) continue;
-        out.removedRows += Number(del.run(id, fish.entityId, AFFECT_ALGO_VERSION).changes) || 0;
+        out.removedRows += people.deleteAffect(id, fish.entityId, AFFECT_ALGO_VERSION);
       }
     }
   };
@@ -1071,10 +1004,7 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
     else out.valence.neutral += 1;
     if (summary.confidence === 'low' || summary.confidence === 'unknown') out.lowConfidence += 1;
   }
-  out.rows = dryRun
-    ? scored.length
-    : Number((db.prepare('SELECT count(*) AS n FROM person_affect WHERE dst_entity_id=? AND algo_version=?')
-      .get(fish.entityId, AFFECT_ALGO_VERSION) as { n?: unknown } | undefined)?.n || 0);
+  out.rows = dryRun ? scored.length : backendOf(db).people.affectCount(fish.entityId, AFFECT_ALGO_VERSION);
 
   const top = (key: AffectScoredEvent, n = 5) => out.summaries
     .filter((s) => s.counts[key] > 0)
