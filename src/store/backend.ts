@@ -52,6 +52,7 @@ export interface DatabaseBackend {
   readonly meta: MetaRepository;
   readonly memories: MemoryRepository;
   readonly links: LinkRepository;
+  readonly entities: EntityRepository;
   readonly discards: DiscardRepository;
   readonly vectors: VectorRepository;
 
@@ -83,11 +84,21 @@ export interface MemoryRepository {
   countActive(): number;
   findById(id: string, columns: string[]): Row | undefined;
   findByIds(ids: string[], columns: string[]): Row[];
+  /** SELECT * 的整行（复核路径要 rowToRecord 摊平 extra）。 */
+  rowsByIds(ids: string[]): Row[];
+  /** 按 memories.source 取一组（拆分组视图）。 */
+  rowsBySource(source: string, columns: string[]): Row[];
   /** 写入闸召回：只取判重需要的列。 */
   gateRows(): Array<{ id: string; text: string; entities: string | null; ts: string | null; status: string | null }>;
   textById(id: string): string | null;
   statusById(id: string): string | null;
   setStatus(id: string, status: string, reason: string, updatedAt: string): number;
+  /** CAS：只有当前 status 等于 expected 才改。 */
+  setStatusIf(id: string, expected: string, status: string, reason: string | null, updatedAt: string): number;
+  /** 复核只动四列：status / reason / updatedAt / extra。 */
+  writeReview(record: { id: string; status?: unknown; reason?: unknown; updatedAt?: unknown; extra?: Record<string, unknown> | null }): void;
+  /** 按 id 读单列（正文/状态/来源），供诊断与门面用。 */
+  valueOf(id: string, column: string): unknown;
 }
 
 /** 观察证据边（memory_link 里 origin='observe' 的那部分）。 */
@@ -95,10 +106,39 @@ export interface LinkRepository {
   hasTable(): boolean;
   targetActive(id: string): boolean;
   evidenceOf(observationId: string): string[];
-  insert(observationId: string, evidenceId: string, now: number): void;
+  /** 写一条边；唯一键冲突时忽略，返回真正插入的行数。 */
+  insertEdge(input: {
+    src: string; dst: string; rel: string; origin: string;
+    attrKey?: string; ts?: string; createdTs?: number;
+  }): number;
+  delete(observationId: string, evidenceId: string, rel: string): number;
+  move(observationId: string, from: string, to: string, rel: string): number;
   deleteOf(observationId: string): number;
+  /** 引用某批证据的观察 id（derived_from 反向）。 */
+  observationsOf(evidenceIds: string[], rel: string): string[];
+  /** 和这批 id 有关的全部边（来源根要把血缘一起看到）。 */
+  touching(ids: string[]): Array<{ src: string; dst: string; rel: string }>;
   /** 某个观察引用了哪些证据（逐条查，给批量复核用）。 */
   evidenceRows(observationIds: string[]): Row[];
+}
+
+/** entities / memory_entity / entity_surface：挂载与实体行。 */
+export interface EntityRepository {
+  findByNorm(norm: string): Row | undefined;
+  findByNorms(norms: string[]): Row[];
+  findById(id: number): Row | undefined;
+  idByNorm(norm: string): number | null;
+  etypeByNorm(norm: string): string;
+  normById(id: number): string;
+  upsert(input: { norm: string; display: string; etype: string; now: number; attrs?: Record<string, unknown> }): number;
+  touch(id: number, at: number): void;
+  setStatus(id: number, status: string, at: number): number;
+  bumpMemCount(id: number, delta?: number): number;
+  /** memory_entity ⋈ entities：这条记忆挂着的实体键。 */
+  mountKeysOfMemory(memoryId: string): string[];
+  /** memory_entity：某实体的挂载记忆 id。 */
+  memoryIdsOfEntity(entityId: number): string[];
+  mountCount(entityId: number): number;
 }
 
 /** discards 表：被写入闸/复核丢掉的那条留证。 */

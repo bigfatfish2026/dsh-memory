@@ -13,7 +13,7 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import { withTransaction } from '../shared/tx.js';
 import type {
-  DatabaseBackend, DiscardRepository, LinkRepository, MemoryRepository, MetaRepository,
+  DatabaseBackend, DiscardRepository, EntityRepository, LinkRepository, MemoryRepository, MetaRepository,
   VectorRepository,
 } from './backend.js';
 import type { Row } from './types.js';
@@ -221,6 +221,16 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
       return stmt(`SELECT ${columns.join(', ')} FROM memories WHERE id IN (${list.map(() => '?').join(',')})`)
         .all(...list) as Row[];
     },
+    rowsByIds(ids) {
+      const list = ids.map(String);
+      if (!list.length) return [];
+      return stmt(`SELECT * FROM memories WHERE id IN (${list.map(() => '?').join(',')})`)
+        .all(...list) as Row[];
+    },
+    rowsBySource(source, columns) {
+      return stmt(`SELECT ${columns.join(', ')} FROM memories WHERE source = ? ORDER BY rowSeq, id`)
+        .all(String(source)) as Row[];
+    },
     gateRows() {
       return stmt('SELECT id, text, entities, ts, status, rowSeq FROM memories ORDER BY rowSeq, id').all() as Array<{
         id: string; text: string; entities: string | null; ts: string | null; status: string | null;
@@ -238,6 +248,21 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
       return Number(stmt('UPDATE memories SET status = ?, reason = ?, updatedAt = ? WHERE id = ?')
         .run(status, reason, updatedAt, String(id)).changes) || 0;
     },
+    setStatusIf(id, expected, status, reason, updatedAt) {
+      return Number(stmt('UPDATE memories SET status = ?, reason = ?, updatedAt = ? WHERE id = ? AND status = ?')
+        .run(status, reason, updatedAt, String(id), expected).changes) || 0;
+    },
+    writeReview(record) {
+      const extra = record.extra && Object.keys(record.extra).length ? JSON.stringify(record.extra) : null;
+      stmt('UPDATE memories SET status = ?, reason = ?, updatedAt = ?, extra = ? WHERE id = ?')
+        .run(String(record.status || 'active'), String(record.reason || ''),
+          String(record.updatedAt || ''), extra, String(record.id));
+    },
+    valueOf(id, column) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(column)) return undefined;
+      const row = stmt(`SELECT ${column} AS v FROM memories WHERE id = ?`).get(String(id)) as Row | undefined;
+      return row?.v;
+    },
   };
 
   const links: LinkRepository = {
@@ -248,30 +273,137 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
     },
     evidenceOf(observationId) {
       try {
-        return (stmt("SELECT dst FROM memory_link WHERE src=? AND rel='evidence' ORDER BY dst").all(String(observationId)) as Row[])
+        return (stmt("SELECT dst FROM memory_link WHERE src=? AND rel='derived_from' ORDER BY created_ts, dst").all(String(observationId)) as Row[])
           .map((r) => String(r.dst));
       } catch {
         return [];
       }
     },
-    insert(observationId, evidenceId, now) {
-      try {
-        stmt("INSERT OR IGNORE INTO memory_link(src, dst, rel, origin, created_ts) VALUES (?, ?, 'evidence', 'observe', ?)")
-          .run(String(observationId), String(evidenceId), now);
-      } catch { /* 老库没 memory_link 表：观察照写，边留待迁移后补 */ }
+    insertEdge({ src, dst, rel, origin, attrKey = '', ts = '', createdTs = Date.now() }) {
+      // 老库没 memory_link 表：边是派生数据，正文照写。表在时写失败要往上抛，事务该回滚。
+      if (!tableExists('memory_link')) return 0;
+      const res = stmt(
+        `INSERT OR IGNORE INTO memory_link(src, dst, rel, origin, attr_key, ts, created_ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(String(src), String(dst), String(rel), String(origin), String(attrKey), String(ts), Number(createdTs));
+      return Number(res.changes) || 0;
+    },
+    delete(observationId, evidenceId, rel) {
+      if (!tableExists('memory_link')) return 0;
+      return Number(stmt('DELETE FROM memory_link WHERE src = ? AND dst = ? AND rel = ?')
+        .run(String(observationId), String(evidenceId), String(rel)).changes) || 0;
+    },
+    move(observationId, from, to, rel) {
+      if (!tableExists('memory_link')) return 0;
+      return Number(stmt('UPDATE memory_link SET dst = ? WHERE src = ? AND dst = ? AND rel = ?')
+        .run(String(to), String(observationId), String(from), String(rel)).changes) || 0;
     },
     deleteOf(observationId) {
       try {
-        return Number(stmt("DELETE FROM memory_link WHERE src=? AND rel='evidence'").run(String(observationId)).changes) || 0;
+        return Number(stmt("DELETE FROM memory_link WHERE src=? AND rel='derived_from'").run(String(observationId)).changes) || 0;
       } catch {
         return 0;
+      }
+    },
+    observationsOf(evidenceIds, rel) {
+      const list = evidenceIds.map(String);
+      if (!list.length) return [];
+      try {
+        const rows = stmt(`SELECT DISTINCT src FROM memory_link WHERE rel = ? AND dst IN (${list.map(() => '?').join(',')})`)
+          .all(String(rel), ...list) as Row[];
+        return [...new Set(rows.map((row) => String(row.src)).filter(Boolean))];
+      } catch {
+        return [];
+      }
+    },
+    touching(ids) {
+      const list = ids.map(String);
+      if (!list.length) return [];
+      try {
+        const marks = list.map(() => '?').join(',');
+        const rows = stmt(`SELECT src, dst, rel FROM memory_link WHERE src IN (${marks}) OR dst IN (${marks})`)
+          .all(...list, ...list) as Row[];
+        return rows.map((row) => ({ src: String(row.src), dst: String(row.dst), rel: String(row.rel) }));
+      } catch {
+        return [];
       }
     },
     evidenceRows(observationIds) {
       const list = observationIds.map(String);
       if (!list.length) return [];
-      return stmt(`SELECT * FROM memory_link WHERE rel='evidence' AND src IN (${list.map(() => '?').join(',')})`)
+      return stmt(`SELECT * FROM memory_link WHERE rel='derived_from' AND src IN (${list.map(() => '?').join(',')})`)
         .all(...list) as Row[];
+    },
+  };
+
+  const entities: EntityRepository = {
+    findByNorm(norm) {
+      return stmt('SELECT id, norm, display, etype, status, mem_count FROM entities WHERE norm = ?')
+        .get(String(norm)) as Row | undefined;
+    },
+    findByNorms(norms) {
+      const list = norms.map(String);
+      if (!list.length) return [];
+      try {
+        return stmt(`SELECT id, norm, display, etype FROM entities WHERE norm IN (${list.map(() => '?').join(',')})`)
+          .all(...list) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    findById(id) {
+      return stmt('SELECT id, norm, display, etype, status, mem_count FROM entities WHERE id = ?')
+        .get(Number(id)) as Row | undefined;
+    },
+    idByNorm(norm) {
+      const row = stmt('SELECT id FROM entities WHERE norm = ?').get(String(norm)) as Row | undefined;
+      return row ? Number(row.id) : null;
+    },
+    etypeByNorm(norm) {
+      const row = stmt('SELECT etype FROM entities WHERE norm = ?').get(String(norm)) as Row | undefined;
+      return String(row?.etype ?? '');
+    },
+    normById(id) {
+      const row = stmt('SELECT norm FROM entities WHERE id = ?').get(Number(id)) as Row | undefined;
+      return String(row?.norm ?? '');
+    },
+    upsert({ norm, display, etype, now, attrs = {} }) {
+      stmt(`INSERT OR IGNORE INTO entities(norm, display, etype, attrs, first_seen, last_seen, mem_count, status)
+            VALUES (?, ?, ?, ?, ?, ?, 0, 'active')`)
+        .run(String(norm), String(display), String(etype), JSON.stringify(attrs), Number(now), Number(now));
+      const row = stmt('SELECT id FROM entities WHERE norm = ?').get(String(norm)) as Row | undefined;
+      return row ? Number(row.id) : 0;
+    },
+    touch(id, at) {
+      stmt('UPDATE entities SET last_seen=? WHERE id=?').run(Number(at), Number(id));
+    },
+    setStatus(id, status, at) {
+      return Number(stmt('UPDATE entities SET status=?, last_seen=? WHERE id=?')
+        .run(String(status), Number(at), Number(id)).changes) || 0;
+    },
+    bumpMemCount(id, delta = 1) {
+      return Number(stmt('UPDATE entities SET mem_count = max(0, coalesce(mem_count, 0) + ?) WHERE id = ?')
+        .run(Number(delta), Number(id)).changes) || 0;
+    },
+    mountKeysOfMemory(memoryId) {
+      try {
+        const rows = stmt(`SELECT DISTINCT e.norm AS norm FROM memory_entity me JOIN entities e ON e.id = me.entity_id
+                           WHERE me.memory_id = ?`).all(String(memoryId)) as Row[];
+        return [...new Set(rows.map((r) => String(r.norm)).filter(Boolean))];
+      } catch {
+        return [];
+      }
+    },
+    memoryIdsOfEntity(entityId) {
+      try {
+        return (stmt('SELECT DISTINCT memory_id FROM memory_entity WHERE entity_id=?').all(Number(entityId)) as Row[])
+          .map((r) => String(r.memory_id));
+      } catch {
+        return [];
+      }
+    },
+    mountCount(entityId) {
+      try { return countOf(stmt('SELECT count(*) AS n FROM memory_entity WHERE entity_id=?').get(Number(entityId))); } catch { return 0; }
     },
   };
 
@@ -435,6 +567,7 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
     meta,
     memories,
     links,
+    entities,
     discards,
     vectors,
     vectorSearch(query, k, opts) {

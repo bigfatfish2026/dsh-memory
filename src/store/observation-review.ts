@@ -20,9 +20,9 @@
  * 循环依赖。两处字符串与 observation-records.ts:30、:38 保持一致。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './sqlite-backend.js';
 import { independentSourceCount, sourceRootsOf } from '../sleep/observation-sources.js';
 import type { EvidenceLink } from '../sleep/observation-sources.js';
-import { hasMemoryLinkTable } from '../memory-link.js';
 import { enqueueObserveTask } from './observe-queue.js';
 import { entityKeysOf } from './observe-notify.js';
 import { isActive, MEMORY_COLUMNS, rowToRecord } from './rows.js';
@@ -69,10 +69,6 @@ export interface ReviewResult {
 
 const EMPTY: ReviewResult = { reviewed: 0, archived: 0, pending: 0, updated: [] };
 
-function placeholders(n: number): string {
-  return new Array(n).fill('?').join(',');
-}
-
 function idsOf(value: unknown): string[] {
   return [...new Set(entityList(value).map(String).filter(Boolean))];
 }
@@ -81,10 +77,7 @@ function idsOf(value: unknown): string[] {
 function recordsById(db: DatabaseSync, ids: string[]): Map<string, MemoryRecord> {
   const out = new Map<string, MemoryRecord>();
   if (!ids.length) return out;
-  const rows = db.prepare(
-    `SELECT * FROM memories WHERE id IN (${placeholders(ids.length)})`,
-  ).all(...ids) as Row[];
-  for (const row of rows) {
+  for (const row of backendOf(db).memories.rowsByIds(ids)) {
     const rec = rowToRecord(row);
     out.set(String(rec.id), rec);
   }
@@ -93,46 +86,29 @@ function recordsById(db: DatabaseSync, ids: string[]): Map<string, MemoryRecord>
 
 /** 一条观察的全部证据边（dst 列表，按建边顺序）。 */
 function evidenceEdges(db: DatabaseSync, observationId: string): string[] {
-  const rows = db.prepare(
-    `SELECT dst FROM memory_link WHERE src = ? AND rel = ? ORDER BY created_ts, dst`,
-  ).all(String(observationId), EVIDENCE_REL) as Array<{ dst?: unknown }>;
-  return rows.map((row) => String(row.dst)).filter(Boolean);
+  return backendOf(db).links.evidenceOf(observationId);
 }
 
 /** 和这批证据有关的全部边：来源根要把拆分/合并血缘一起看到，不能只看 derived_from。 */
 function linksTouching(db: DatabaseSync, ids: string[]): EvidenceLink[] {
-  if (!ids.length) return [];
-  const marks = placeholders(ids.length);
-  return db.prepare(
-    `SELECT src, dst, rel FROM memory_link WHERE src IN (${marks}) OR dst IN (${marks})`,
-  ).all(...ids, ...ids) as unknown as EvidenceLink[];
+  return backendOf(db).links.touching(ids) as unknown as EvidenceLink[];
 }
 
 function deleteEdge(db: DatabaseSync, observationId: string, evidenceId: string): number {
-  const res = db.prepare(
-    `DELETE FROM memory_link WHERE src = ? AND dst = ? AND rel = ?`,
-  ).run(String(observationId), String(evidenceId), EVIDENCE_REL);
-  return Number(res.changes) || 0;
+  return backendOf(db).links.delete(observationId, evidenceId, EVIDENCE_REL);
 }
 
 function moveEdge(db: DatabaseSync, observationId: string, from: string, to: string): number {
-  const res = db.prepare(
-    `UPDATE memory_link SET dst = ? WHERE src = ? AND dst = ? AND rel = ?`,
-  ).run(String(to), String(observationId), String(from), EVIDENCE_REL);
-  return Number(res.changes) || 0;
+  return backendOf(db).links.move(observationId, from, to, EVIDENCE_REL);
 }
 
 /** 观察版本号 +1；meta 缺表/写失败只吞掉（与 observation-records 的 bump 同口径）。 */
 function bumpEpoch(db: DatabaseSync): void {
   try {
-    const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(EPOCH_KEY) as
-      | { value?: unknown }
-      | undefined;
-    const next = (Number.isFinite(Number(row?.value)) ? Math.trunc(Number(row?.value)) : 0) + 1;
-    db.prepare(
-      `INSERT INTO meta(key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    ).run(EPOCH_KEY, String(next));
+    const backend = backendOf(db);
+    const value = backend.meta.value(EPOCH_KEY);
+    const next = (Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : 0) + 1;
+    backend.meta.set(EPOCH_KEY, String(next));
   } catch {
     // 没有 meta 表的老库：状态照样改，版本号下次启动从 0 起算
   }
@@ -154,16 +130,13 @@ function extraOf(record: MemoryRecord): Row {
  * 其余列保持原样，`present` 也不改。
  */
 function writeReviewRow(db: DatabaseSync, record: MemoryRecord): void {
-  const extra = extraOf(record);
-  db.prepare(
-    `UPDATE memories SET status = ?, reason = ?, updatedAt = ?, extra = ? WHERE id = ?`,
-  ).run(
-    String(record.status || 'active'),
-    String(record.reason || ''),
-    String(record.updatedAt || ''),
-    Object.keys(extra).length ? JSON.stringify(extra) : null,
-    String(record.id),
-  );
+  backendOf(db).memories.writeReview({
+    id: record.id,
+    status: record.status,
+    reason: record.reason,
+    updatedAt: record.updatedAt,
+    extra: extraOf(record),
+  });
 }
 
 /** 观察的实体登记到 observe_task；开关关着或表不在时由 enqueueObserveTask 静默跳过。 */
@@ -173,8 +146,8 @@ function enqueueReview(db: DatabaseSync, record: MemoryRecord, opts: ReviewOptio
   for (const key of entityKeysOf(entityList(record.entities))) {
     let entityId = '';
     try {
-      const row = db.prepare('SELECT id FROM entities WHERE norm = ?').get(key) as { id?: unknown } | undefined;
-      if (row) entityId = String(row.id);
+      const id = backendOf(db).entities.idByNorm(key);
+      if (id !== null) entityId = String(id);
     } catch {
       entityId = '';
     }
@@ -212,17 +185,14 @@ export function reviewObservationsOnEvidenceChange(
   opts: ReviewOptions = {},
 ): ReviewResult {
   try {
-    if (!db || !hasMemoryLinkTable(db)) return EMPTY;
+    if (!db || !backendOf(db).links.hasTable()) return EMPTY;
     const kind = change?.kind;
     if (!['archive', 'merge', 'rewrite', 'unmount'].includes(String(kind))) return EMPTY;
     const evidenceIds = idsOf(change.evidenceIds);
     if (!evidenceIds.length) return EMPTY;
 
     // a. 反查引用这些证据的观察 id（derived_from 的方向是 观察 → 证据）
-    const rows = db.prepare(
-      `SELECT DISTINCT src FROM memory_link WHERE rel = ? AND dst IN (${placeholders(evidenceIds.length)})`,
-    ).all(EVIDENCE_REL, ...evidenceIds) as Array<{ src?: unknown }>;
-    const observationIds = [...new Set(rows.map((row) => String(row.src)).filter(Boolean))];
+    const observationIds = backendOf(db).links.observationsOf(evidenceIds, EVIDENCE_REL);
     if (!observationIds.length) return EMPTY;
 
     const observationRecords = recordsById(db, observationIds);

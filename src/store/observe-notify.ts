@@ -19,6 +19,7 @@
  * 别名由 entity_surface 表达）；同一批 key 按 norm 去重。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './sqlite-backend.js';
 import { normalizeEntity } from '../shared/entity-normalize.js';
 import {
   entityEtypeOf, enqueueObserveTask, hasObserveTaskTable, SKIP_OBSERVE_ETYPES,
@@ -72,13 +73,7 @@ export function entityKeysOf(names: Iterable<unknown>): string[] {
 export function entityKeysMountedOn(db: DatabaseSync | null | undefined, memoryId: string): string[] {
   if (!db) return [];
   try {
-    const rows = db.prepare(
-      `SELECT DISTINCT e.norm AS norm
-         FROM memory_entity me
-         JOIN entities e ON e.id = me.entity_id
-        WHERE me.memory_id = ?`,
-    ).all(String(memoryId)) as Array<{ norm?: unknown }>;
-    return entityKeysOf(rows.map((r) => r.norm));
+    return entityKeysOf(backendOf(db).entities.mountKeysOfMemory(String(memoryId)));
   } catch {
     return [];
   }
@@ -89,8 +84,8 @@ export function entityKeyOfId(db: DatabaseSync | null | undefined, entityId: unk
   const id = Number(entityId);
   if (!db || !Number.isFinite(id)) return '';
   try {
-    const row = db.prepare('SELECT norm FROM entities WHERE id = ?').get(id) as { norm?: unknown } | undefined;
-    return normalizeEntity(String(row?.norm ?? '')).norm;
+    const norm = backendOf(db).entities.normById(id);
+    return normalizeEntity(norm).norm;
   } catch {
     return '';
   }
