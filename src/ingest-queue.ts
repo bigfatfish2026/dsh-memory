@@ -16,11 +16,12 @@
  */
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { lastEventTsOf } from './transcript.js';
 import * as paths from './shared/paths.js';
 import type { SessionEvent } from './transcript.js';
 import { Ledger, recordAttempt } from './ledger.js';
-import type { LedgerCounts, LedgerId, LedgerItem, LedgerOps } from './ledger.js';
+import type { LedgerId, LedgerItem, LedgerOps } from './ledger.js';
 import { withTransaction } from './shared/tx.js';
 import { kindsOfChannel, channelOfKindDef, defaultKindRegistry } from './kind-handlers.js';
 import {
@@ -61,11 +62,7 @@ export const LEASE_MS = 10 * 60000;
 export function hasIngestTables(db: DatabaseSync | null | undefined): boolean {
   if (!db) return false;
   try {
-    const names = db
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('ingest_files','pending_ops')")
-      .all()
-      .map((r) => r.name as string);
-    return names.includes('ingest_files') && names.includes('pending_ops');
+    return backendOf(db).queues.hasIngestTables();
   } catch {
     return false;
   }
@@ -101,46 +98,9 @@ export function channelOfKind(kind: unknown): string {
  */
 export function ensurePendingKinds(db: DatabaseSync | null | undefined): boolean {
   if (!db) return false;
-  let sql = '';
-  try {
-    sql = String(db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='pending_ops'").get()?.sql || '');
-  } catch {
-    return false;
-  }
-  // 缺失的 kind 一律问注册表，别再一个个手写：阶段 5 加 revocation_sweep、三期加 entity_tidy
-  // 都是「表里 CHECK 不认」，漏一个整条通道就领不到自己的活。
   const wanted = defaultKindRegistry.list().map((d) => String(d.kind));
-  const missing = wanted.filter((k) => !sql.includes(`'${k}'`));
-  if (!sql || !missing.length) return true;
-  let nextSql = sql.replace('CHECK (kind IN (', `CHECK (kind IN (${missing.map((k) => `'${k}'`).join(',')},`);
-  if (nextSql === sql) return false;
-  let cols: string[] = [];
   try {
-    cols = db.prepare('PRAGMA table_info(pending_ops)').all().map((c) => String(c.name));
-  } catch {
-    return false;
-  }
-  const hasChannel = cols.includes('channel');
-  // 老表的 CREATE 文本里没有 channel 列：重建时顺手补上，否则新表仍缺列
-  if (!hasChannel) {
-    nextSql = nextSql.replace(/(\bkind\s+TEXT\s+NOT NULL)/i, "$1,\n  channel TEXT NOT NULL DEFAULT ''");
-    if (!nextSql.includes('channel TEXT')) return false;
-  }
-  try {
-    withTransaction(db, () => {
-      db.exec('ALTER TABLE pending_ops RENAME TO pending_ops_old');
-      db.exec(nextSql);
-      // 老表可能还没 channel 列（ensureChannelColumn 在重建之后才 ALTER）：按列名显式搬，别 SELECT *
-      const target = 'id, kind, channel, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts';
-      const source = hasChannel
-        ? 'id, kind, channel, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts'
-        : "id, kind, '', dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts";
-      db.exec(`INSERT INTO pending_ops(${target}) SELECT ${source} FROM pending_ops_old`);
-      db.exec('DROP TABLE pending_ops_old');
-      db.exec('CREATE INDEX IF NOT EXISTS idx_pending_due ON pending_ops(status, next_try_at, attempts)');
-      db.exec('CREATE INDEX IF NOT EXISTS idx_pending_channel ON pending_ops(channel, status, next_try_at, attempts)');
-    });
-    return true;
+    return backendOf(db).queues.ensurePendingKinds(wanted);
   } catch {
     return false;
   }
@@ -152,124 +112,13 @@ export function ensurePendingKinds(db: DatabaseSync | null | undefined): boolean
  * 不然一条永远收不了尾的毒账每轮被捞回、又永远不会死。
  * 返回捞回（含判死）条数。
  */
-function reapExpiredOps(db: DatabaseSync, { now, leaseMs, maxAttempts, channel = '' }: { now: number; leaseMs: number; maxAttempts: number; channel?: string }): number {
-  // 整批一条 SQL：阈值由 ledger.reap 传进来（maxAttempts），判定口径与 ledger.recordAttempt 相同
-  // （+1 后 >= 阈值即 dead），这里不逐行调 JS 是为了保持「一条 UPDATE 原子回收」。
-  const lease = Math.max(1000, Number(leaseMs) || LEASE_MS);
-  const cap = Math.max(1, Math.floor(Number(maxAttempts) || MAX_ATTEMPTS));
-  const chSql = channel ? ' AND channel = ?' : '';
-  const args: Array<number | string> = [cap, cap, now, now - lease];
-  if (channel) args.push(String(channel));
-  const r = db.prepare(
-    `UPDATE pending_ops
-        SET attempts = attempts + 1,
-            status = CASE WHEN attempts + 1 >= ? THEN 'dead' ELSE 'pending' END,
-            last_error = CASE WHEN attempts + 1 >= ?
-                              THEN 'lease_expired: ' || COALESCE(NULLIF(last_error, ''), '租约过期，没留原因')
-                              ELSE 'lease_expired' END,
-            updated_ts = ?
-      WHERE status = 'running' AND updated_ts < ?${chSql}`,
-  ).run(...args);
-  return Number(r.changes) || 0;
-}
-
 /**
  * pending_ops 的表适配器（2026-11-14 阶段 2）：SQL 留在这里，状态机在 src/ledger.ts。
  * 状态名映射：pending↔待领、running↔在跑、done、dead；没有 skipped。
  * 租约语义跟这张表走：running 的 updated_ts 就是租约起点（没有单独的 lease_expires 列）。
  */
 export function pendingOpsOps(db: DatabaseSync, { channel, kinds = [], leaseMs = LEASE_MS, ensure = null }: { channel?: string; kinds?: string[]; leaseMs?: number; ensure?: (() => boolean) | null } = {}): LedgerOps {
-  const list = () => (Array.isArray(kinds) && kinds.length ? kinds : []);
-  // 自愈入口由账本持有者给（IngestQueue 实例），默认退回按 db 取同一个实例。
-  const ready = () => (typeof ensure === 'function' ? ensure() : ensureChannelColumn(db));
-  return {
-    ready: () => Boolean(db) && hasIngestTables(db),
-    select: ({ limit, exclude = [], now, kinds: only }) => {
-      const ks = Array.isArray(only) && only.length ? only : list();
-      if (!ks.length) return [];
-      ready();
-      const skip = (Array.isArray(exclude) ? exclude : []).map((x) => Number(x)).filter((x) => Number.isFinite(x));
-      const skipSql = skip.length ? ` AND id NOT IN (${skip.map(() => '?').join(',')})` : '';
-      // kind 条件必须对「已有 channel 的行」也生效：2026-11-15 12:30 那轮 merge 池按
-      // channel='curate' 把同通道的 split_item 一起领走，prepare 拿不到 ids 就当 stale_members
-      // 标 done，30 条拆分失败账全被盖成终态。channel 只用来隔离通道，kind 才是池的领活边界。
-      return db.prepare(
-        `SELECT * FROM pending_ops
-           WHERE status = 'pending' AND next_try_at <= ?
-             AND kind IN (${ks.map(() => '?').join(',')})
-             AND (channel = ? OR channel = '')${skipSql}
-           ORDER BY attempts ASC, next_try_at ASC, id ASC
-           LIMIT ?`,
-      ).all(now, ...ks, String(channel || ''), ...skip, Math.max(1, Number(limit) || 1));
-    },
-    markRunning: (row, { now }) => db.prepare(
-      "UPDATE pending_ops SET status = 'running', channel = ?, updated_ts = ? WHERE id = ? AND status = 'pending'",
-    ).run(String(channel || ''), now, row.id as LedgerId).changes,
-    mapClaimed: (row, attempts) => {
-      let payload = null;
-      try { payload = JSON.parse(row.payload_json as string); } catch { payload = null; }
-      return {
-        id: row.id as LedgerId,
-        kind: row.kind as string,
-        channel: String(channel || ''),
-        dedupeKey: row.dedupe_key as string,
-        payload,
-        payloadJson: row.payload_json as string,
-        attempts,
-        nextTryAt: Number(row.next_try_at) || 0,
-        lastError: String(row.last_error || ''),
-      };
-    },
-    setDone: (id, { now, message }) => db.prepare(
-      "UPDATE pending_ops SET status = 'done', last_error = ?, updated_ts = ? WHERE id = ?",
-    ).run(message, now, id).changes,
-    setBack: (id, { message, attempts, nextTryAt, now }) => {
-      if (attempts === null) {
-        return db.prepare(
-          "UPDATE pending_ops SET status = 'pending', last_error = ?, updated_ts = ? WHERE id = ?",
-        ).run(message, now, id).changes;
-      }
-      return db.prepare(
-        "UPDATE pending_ops SET status = 'pending', attempts = ?, next_try_at = ?, last_error = ?, updated_ts = ? WHERE id = ?",
-      ).run(attempts, nextTryAt, message, now, id).changes;
-    },
-    setDead: (id, { message, attempts, now }) => {
-      if (attempts === null) {
-        return db.prepare(
-          "UPDATE pending_ops SET status = 'dead', last_error = ?, updated_ts = ? WHERE id = ?",
-        ).run(message || 'dead', now, id).changes;
-      }
-      return db.prepare(
-        "UPDATE pending_ops SET status = 'dead', attempts = ?, last_error = ?, updated_ts = ? WHERE id = ?",
-      ).run(attempts, message || 'dead', now, id).changes;
-    },
-    reap: ({ now, maxAttempts }) => reapExpiredOps(db, { now, leaseMs, maxAttempts, channel }),
-    counts: ({ kinds: only }): LedgerCounts => {
-      const ks = Array.isArray(only) && only.length ? only : list();
-      const out: Record<string, number> & { total: number } = { total: 0 };
-      if (!ks.length) return out as unknown as LedgerCounts;
-      ready();
-      try {
-        // 与 select（上面 199-200）同一口径：kind 是池的领活边界，channel 只隔离通道。
-        // 老写法 `channel = ? OR (channel = '' AND kind IN …)` 会把同通道的其它 kind 一起数进来
-        // （curate 通道的 split_item 被算进 merge 池剩余），池因此空转。
-        const rows = db.prepare(
-          `SELECT state, count(*) AS n FROM (
-             SELECT CASE WHEN status = 'running' THEN 'running' ELSE status END AS state
-               FROM pending_ops
-              WHERE kind IN (${ks.map(() => '?').join(',')})
-                AND (channel = ? OR channel = '')
-           ) GROUP BY state`,
-        ).all(...ks, String(channel || ''));
-        for (const r of rows) {
-          out[String(r.state)] = Number(r.n) || 0;
-          out.total += Number(r.n) || 0;
-        }
-        for (const s of ['pending', 'running', 'done', 'dead']) if (!(s in out)) out[s] = 0;
-      } catch { /* 表不在/列没加：按空队列报 */ }
-      return out as unknown as LedgerCounts;
-    },
-  };
+  return backendOf(db).queues.pendingOpsOps({ channel, kinds, leaseMs, ensure });
 }
 
 /**
@@ -318,11 +167,12 @@ export class IngestQueue {
     // 老库的 pending_ops 没有 revocation_sweep 这个 kind（CHECK 约束挡着）：就地重建一次。
     ensurePendingKinds(db);
     try {
-      const cols = db.prepare('PRAGMA table_info(pending_ops)').all().map((c) => String(c.name));
+      const backend = backendOf(db);
+      const cols = backend.columnNames('pending_ops');
       if (!cols.includes('channel')) {
-        db.exec("ALTER TABLE pending_ops ADD COLUMN channel TEXT NOT NULL DEFAULT ''");
+        backend.exec("ALTER TABLE pending_ops ADD COLUMN channel TEXT NOT NULL DEFAULT ''");
       }
-      db.exec('CREATE INDEX IF NOT EXISTS idx_pending_channel ON pending_ops(channel, status, next_try_at, attempts)');
+      backend.exec('CREATE INDEX IF NOT EXISTS idx_pending_channel ON pending_ops(channel, status, next_try_at, attempts)');
       // 2026-11-14：回填 channel 一律问 kind 注册表，不许在这里另写一张表。
       // 原来写死「merge_batch/merge_op/dedupe_check/split_item → curate」，而阶段 5 起
       // merge_op / dedupe_check 归 compact：老账被改成 curate 后两个池都领不到它们，
@@ -331,7 +181,7 @@ export class IngestQueue {
       for (const kind of ['ingest_file', 'merge_batch', 'split_item', 'merge_op', 'dedupe_check', 'revocation_sweep']) {
         const ch = channelOfKindDef(kind);
         if (!ch) continue;
-        db.prepare('UPDATE pending_ops SET channel = ? WHERE kind = ? AND channel <> ?').run(ch, kind, ch);
+        backend.queues.updateChannel(kind, ch);
       }
       this.#channelReady = true;
       return true;
@@ -729,7 +579,7 @@ export class IngestQueue {
     if (!unlimited && n <= 0) return [];
     // 先回收超租约的 running：跟 reap 一个账（attempts+1，超限 dead），不然崩在半路的毒账
     // 走这条路会被永远捞回、永远死不了。
-    reapExpiredOps(db, { now, leaseMs, maxAttempts: MAX_ATTEMPTS });
+    backendOf(db).queues.pendingOpsOps({ leaseMs }).reap({ now, channel: '', kinds: [], maxAttempts: MAX_ATTEMPTS });
     const where = ["status = 'pending'", 'next_try_at <= ?'];
     const args: Array<number | string> = [now];
     if (kind) {

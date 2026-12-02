@@ -239,4 +239,20 @@ flowchart LR
 
 源码在 `src/**/*.ts`，`lib/` 是 `pnpm run build` 的产物，进 `.gitignore`，手改会被下一次构建盖掉。构建是 `tsc --noEmit && tsdown`，类型不过就出不来；`prepare` 只在 install 时自动跑，且只有 `tsdown`。切分支、回滚、拉完远端先 `pnpm run build`，否则跑的还是旧产物。
 
-`pnpm test` 跑 `node --test test/`，全量 638 条。测试直接 import `lib/`，所以先构建。
+`pnpm test` 跑 `node --test test/`，全量 1022 条（2026-12-02 实测）。测试直接 import `lib/`，所以先构建。
+
+### 数据库后端
+
+SQLite 访问分两层收在 `src/store/backend.ts`（契约）与 `src/store/sqlite-backend.ts`（实现）：
+
+- 底层原语：连接、表探测、列名、事务、PRAGMA/checkpoint、备份；
+- 按表仓储：`memories` / `entities` / `people` / `links` / `queues` / `discards` / `vectors`；
+- `vectorSearch` 收口 sqlite-vec 的 `vec_items`/`vec_map`，业务不直接 prepare vec0；
+- 全部读写同步；`backupTo` 是既有的异步边界，不进写路径。
+
+### scripts 与 sqlite-only
+
+`scripts/` 下除 `scripts/lib/` 外都是一次性维护/回放/迁移脚本：它们直接写 `memory.db`
+的列名与 SQL，统一标 **sqlite-only**，不承诺跟着未来后端切换。`scripts/lib/db.mjs` 的
+`openDb()` 已改由 sqlite 后端打开连接，但返回值仍是裸 `DatabaseSync`，脚本自己的 SQL 不动。
+换库时优先改 `src/**/*.ts`；这些脚本按需单独迁移，不在运行时链路上。

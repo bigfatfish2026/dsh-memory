@@ -13,8 +13,9 @@
  */
 import os from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { createLedger } from './ledger.js';
-import type { Ledger, LedgerCounts, LedgerId, LedgerItem, LedgerOps, LedgerRow } from './ledger.js';
+import type { Ledger, LedgerCounts, LedgerId, LedgerItem, LedgerOps } from './ledger.js';
 
 /**
  * 领到手的 curate 行：ledger 的 LedgerItem 加这张表的键列。
@@ -52,11 +53,7 @@ export const BATCH = 8;
 export function hasCurateTables(db: DatabaseSync | null | undefined): boolean {
   if (!db) return false;
   try {
-    const names = (db
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('curate_queue','curate_run')")
-      .all() as Array<{ name: string }>)
-      .map((r) => r.name);
-    return names.includes('curate_queue') && names.includes('curate_run');
+    return backendOf(db).queues.hasCurateTables();
   } catch {
     return false;
   }
@@ -75,84 +72,7 @@ export function leaseOwner(): string {
  * 字段/状态名跟表走，ledger 只认「待领 / 在跑 / 完成 / 死 / 跳过」五个语义。
  */
 export function curateQueueOps(db: DatabaseSync): LedgerOps {
-  return {
-    ready: () => hasCurateTables(db),
-    select: ({ limit, exclude = [], now }: { limit: number; exclude?: unknown[]; now: number }): LedgerRow[] => {
-      const skip = (Array.isArray(exclude) ? exclude : []).map((x) => Number(x)).filter((x) => Number.isFinite(x));
-      const skipSql = skip.length ? ` AND id NOT IN (${skip.map(() => '?').join(',')})` : '';
-      return db.prepare(
-        `SELECT id, dedupe_key, payload_json, attempts, next_try_at
-           FROM curate_queue
-          WHERE state='ready' AND channel=? AND kind=? AND next_try_at<=?${skipSql}
-          ORDER BY priority, next_try_at, id
-          LIMIT ?`,
-      ).all(CHANNEL, KIND, now, ...skip, Math.max(1, Number(limit) || BATCH)) as LedgerRow[];
-    },
-    // attempts+1 在这里落值，但「领取即计一次」是 ledger.claim 的 attemptsAt='claim' 语义
-    // （2026-11-15 收口）；别把这行改成别的时机。
-    markRunning: (row: LedgerRow, { now, owner, leaseMs }: { now: number; owner: string; leaseMs: number }): number | bigint => db.prepare(
-      `UPDATE curate_queue
-          SET state='leased', lease_owner=?, leased_ts=?, lease_expires=?, updated_ts=?, attempts=attempts+1
-        WHERE id=? AND state='ready'`,
-    ).run(
-      String(owner || leaseOwner()),
-      now,
-      now + Math.max(1000, Number(leaseMs) || LEASE_MS),
-      now,
-      row.id as LedgerId,
-    ).changes,
-    mapClaimed: (row: LedgerRow, attempts: number): CurateClaim => ({ ...row, attempts } as CurateClaim),
-    backState: 'ready',
-    setDone: (id: LedgerId, { now }: { now: number }): number | bigint => db.prepare(
-      `UPDATE curate_queue SET state='done', lease_owner='', lease_expires=0, updated_ts=?, last_error=''
-        WHERE id=? AND state='leased'`,
-    ).run(now, id).changes,
-    setBack: (id: LedgerId, { message, attempts, nextTryAt, now }: { message: string | null; attempts: number | null; nextTryAt: number; now: number }): number | bigint => {
-      if (attempts === null) {
-        return db.prepare(
-          `UPDATE curate_queue SET state='ready', lease_owner='', lease_expires=0, next_try_at=?, updated_ts=?, last_error=?
-            WHERE id=?`,
-        ).run(nextTryAt, now, message, id).changes;
-      }
-      return db.prepare(
-        `UPDATE curate_queue SET state='ready', lease_owner='', lease_expires=0, next_try_at=?, updated_ts=?, last_error=?, attempts=?
-          WHERE id=?`,
-      ).run(nextTryAt, now, message, attempts, id).changes;
-    },
-    setDead: (id: LedgerId, { message, attempts, now }: { message: string | null; attempts: number | null; now: number }): number | bigint => {
-      if (attempts === null) {
-        return db.prepare(
-          `UPDATE curate_queue SET state='dead', lease_owner='', lease_expires=0, updated_ts=?, last_error=? WHERE id=?`,
-        ).run(now, message || 'attempts exhausted', id).changes;
-      }
-      return db.prepare(
-        `UPDATE curate_queue SET state='dead', lease_owner='', lease_expires=0, updated_ts=?, last_error=?, attempts=? WHERE id=?`,
-      ).run(now, message || 'attempts exhausted', attempts, id).changes;
-    },
-    setSkipped: (id: LedgerId, { message, now }: { message: string | null; now: number }): number | bigint => db.prepare(
-      `UPDATE curate_queue SET state='skipped', lease_owner='', lease_expires=0, updated_ts=?, last_error=?
-        WHERE id=? AND state='leased'`,
-    ).run(now, String(message ?? '').slice(0, 500), id).changes,
-    reap: ({ now }: { now: number }): number | bigint => db.prepare(
-      `UPDATE curate_queue
-          SET state='ready', lease_owner='', leased_ts=0, lease_expires=0, updated_ts=?
-        WHERE state='leased' AND channel=? AND kind=? AND lease_expires>0 AND lease_expires<?`,
-    ).run(now, CHANNEL, KIND, now).changes,
-    counts: (): LedgerCounts => {
-      const out: Record<string, number> = { total: 0 };
-      for (const r of db
-        .prepare('SELECT state, count(*) AS n FROM curate_queue WHERE channel=? AND kind=? GROUP BY state')
-        .all(CHANNEL, KIND) as Array<{ state: unknown; n: unknown }>) {
-        out[String(r.state)] = Number(r.n) || 0;
-        out.total += Number(r.n) || 0;
-      }
-      for (const s of ['ready', 'leased', 'done', 'dead', 'skipped']) if (!(s in out)) out[s] = 0;
-      // 统一口径别名：ledger 的 pending/running 对应这张表的 ready/leased
-      out.pending = out.ready;
-      out.running = out.leased;
-      return out as unknown as LedgerCounts;
-    },
-  };
+  return backendOf(db).queues.curateOps({ channel: CHANNEL, kind: KIND, leaseMs: LEASE_MS });
 }
 
 /** 建这张表的账本。阈值/退避/attempts 时机都由这里传，ledger 不硬编码。 */
@@ -201,22 +121,13 @@ export function enqueueEntityExtract(db: DatabaseSync | null, item: EnqueueEntit
   }
   const now = Number(item.now) || Date.now();
   try {
-    const before = db
-      .prepare('SELECT id FROM curate_queue WHERE channel=? AND kind=? AND dedupe_key=?')
-      .get(CHANNEL, KIND, memoryId);
-    db.prepare(
-      `INSERT INTO curate_queue(channel, kind, dedupe_key, payload_json, priority, entity_id,
-                                state, attempts, next_try_at, created_ts, updated_ts)
-       VALUES (?, ?, ?, ?, ?, 0, 'ready', 0, ?, ?, ?)
-       ON CONFLICT(channel, kind, dedupe_key) DO UPDATE
-         SET payload_json = excluded.payload_json,
-             priority     = excluded.priority,
-             updated_ts   = excluded.updated_ts`,
-    ).run(CHANNEL, KIND, memoryId, payload, Number(item.priority) || 50, now, now, now);
-    const row = db
-      .prepare('SELECT id, state FROM curate_queue WHERE channel=? AND kind=? AND dedupe_key=?')
-      .get(CHANNEL, KIND, memoryId) as { id: unknown } | undefined;
-    return { key: memoryId, id: row ? Number(row.id) : null, created: !before };
+    const queues = backendOf(db).queues;
+    const before = queues.curateQueueRow(CHANNEL, KIND, memoryId);
+    const id = queues.enqueueCurate({
+      channel: CHANNEL, kind: KIND, dedupeKey: memoryId, payload,
+      priority: Number(item.priority) || 50, now,
+    });
+    return { key: memoryId, id: id || null, created: !before };
   } catch (error) {
     log?.(`[entity-queue] 入队失败 memory=${memoryId}：${String((error && (error as { message?: unknown }).message) || error)}`);
     return null;
