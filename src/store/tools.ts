@@ -18,6 +18,7 @@ import { scopeKindOf } from '../shared/scope.js';
 import { normalizeType } from './types.js';
 import { brief, logStore, recallSessionInfo } from './log.js';
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import { backendOf } from './sqlite-backend.js';
 import type { MemoryStore } from './memory-store.js';
 import type { EntityViewItem, StoreConfig } from './types.js';
 import type { RecallCtxLike, RecallExecLike } from './log.js';
@@ -856,9 +857,7 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore, cfg: Store
           const entityId = Number(resolved.entityId);
           try {
             const fishId = resolveFishEntity(db).entityId;
-            const ent = db.prepare('SELECT etype, status FROM entities WHERE id=?').get(entityId) as
-              | { etype?: unknown; status?: unknown }
-              | undefined;
+            const ent = backendOf(db).entities.findById(entityId);
             const self = isFishSelfEntity(db, entityId, fishId);
             if (!self && String(ent?.etype ?? '') === 'person' && String(ent?.status ?? '') === 'active') {
               const a = whoisAttitudeOf(db, entityId, { fishId, at: atRaw || null });

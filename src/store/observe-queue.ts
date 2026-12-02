@@ -24,6 +24,7 @@
  * 「不知道类型」不当脏键。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './sqlite-backend.js';
 
 /** 默认租约：模型一次生成 + 落库 10 分钟够用；过期由 claim 直接重领，不另跑 reap。 */
 export const OBSERVE_LEASE_MS = 10 * 60 * 1000;
@@ -98,7 +99,7 @@ export interface ObserveSettleOptions {
 export function hasObserveTaskTable(db: DatabaseSync | null | undefined): boolean {
   if (!db) return false;
   try {
-    return Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='observe_task'").get());
+    return backendOf(db).queues.hasObserveTaskTable();
   } catch {
     return false;
   }
@@ -114,10 +115,7 @@ export function entityEtypeOf(db: DatabaseSync | null | undefined, key: unknown)
   const norm = String(key ?? '').trim();
   if (!db || !norm) return '';
   try {
-    const row = db.prepare('SELECT etype FROM entities WHERE norm = ?').get(norm) as
-      | { etype?: unknown }
-      | undefined;
-    return String(row?.etype ?? '').trim().toLowerCase();
+    return backendOf(db).entities.etypeByNorm(norm).trim().toLowerCase();
   } catch {
     return '';
   }
@@ -156,24 +154,8 @@ export function enqueueObserveTask(
   const entityId = String(opts.entityId ?? '');
   const reason = String(opts.reason ?? '');
   try {
-    const before = db.prepare('SELECT version FROM observe_task WHERE entity_key = ?').get(key) as
-      | { version?: unknown }
-      | undefined;
-    db.prepare(
-      `INSERT INTO observe_task(entity_key, entity_id, status, version, lease_owner, lease_until,
-                                enqueued_ts, updated_ts, tries, last_error, reason)
-       VALUES (?, ?, 'pending', 1, '', 0, ?, ?, 0, '', ?)
-       ON CONFLICT(entity_key) DO UPDATE SET
-         version     = observe_task.version + 1,
-         status      = 'pending',
-         lease_owner = '',
-         lease_until = 0,
-         updated_ts  = excluded.updated_ts,
-         entity_id   = CASE WHEN excluded.entity_id <> '' THEN excluded.entity_id ELSE observe_task.entity_id END,
-         reason      = excluded.reason`,
-    ).run(key, entityId, now, now, reason);
-    const row = db.prepare('SELECT version FROM observe_task WHERE entity_key = ?').get(key) as { version?: unknown };
-    return { entityKey: key, version: toInt(row?.version, 0), created: !before };
+    const out = backendOf(db).queues.enqueueObserveTask({ entityKey: key, entityId, reason, now });
+    return { entityKey: key, version: out.version, created: out.created };
   } catch (error) {
     log?.(`[observe] 登记失败 key=${key}：${messageOf(error)}`);
     return null;
@@ -206,13 +188,8 @@ export function claimObserveTasks(
   const at = toInt(now, Date.now());
   const ownerText = String(owner ?? '');
   const logLine = typeof log === 'function' ? log : null;
-  const rows = db.prepare(
-    `SELECT entity_key, entity_id, status, version, reason, tries
-       FROM observe_task
-      WHERE status = 'pending' OR (status = 'leased' AND lease_until < ?)
-      ORDER BY enqueued_ts ASC, entity_key ASC
-      LIMIT ?`,
-  ).all(at, cap) as Array<{
+  const queues = backendOf(db).queues;
+  const rows = queues.observeTaskPending(at, cap) as Array<{
     entity_key?: unknown;
     entity_id?: unknown;
     status?: unknown;
@@ -221,35 +198,20 @@ export function claimObserveTasks(
     tries?: unknown;
   }>;
   if (!rows.length) return [];
-  // 跳过非实体类：就地置 done 留痕，不删行、不涨 version（后续 enqueue 仍能把它拉回 pending）
-  const skip = db.prepare(
-    `UPDATE observe_task
-        SET status = 'done', lease_owner = '', lease_until = 0, updated_ts = ?, last_error = ?
-      WHERE entity_key = ? AND version = ?
-        AND (status = 'pending' OR (status = 'leased' AND lease_until < ?))`,
-  );
-  // SET 里的表达式都按旧行求值：过期重领的 version+1，pending 首次领取保持原值
-  const update = db.prepare(
-    `UPDATE observe_task
-        SET status = 'leased', lease_owner = ?, lease_until = ?, updated_ts = ?,
-            version = version + CASE WHEN status = 'leased' THEN 1 ELSE 0 END
-      WHERE entity_key = ? AND version = ?
-        AND (status = 'pending' OR (status = 'leased' AND lease_until < ?))`,
-  );
   const out: ObserveClaim[] = [];
   for (const row of rows) {
     const entityKey = String(row.entity_key ?? '');
     const version = toInt(row.version, 0);
     const etype = entityEtypeOf(db, entityKey);
     if (SKIP_OBSERVE_ETYPES.has(etype)) {
-      const marked = skip.run(at, OBSERVE_SKIP_ERROR, entityKey, version, at);
-      if (Number(marked.changes) > 0) {
+      const marked = queues.markObserveSkipped(entityKey, version, at, OBSERVE_SKIP_ERROR);
+      if (marked > 0) {
         logLine?.(`[observe] 领活跳过非实体类 key=${entityKey} etype=${etype} version=${version}`);
       }
       continue;
     }
-    const res = update.run(ownerText, at + lease, at, entityKey, version, at);
-    if (Number(res.changes) > 0) {
+    const res = queues.leaseObserveTask({ entityKey, version, owner: ownerText, leaseUntil: at + lease, now: at });
+    if (res > 0) {
       // 候选取到的 status 与 CAS 修改的是同一行同一版本：leased 的都已涨到 version+1
       const claimedVersion = String(row.status ?? '') === 'leased' ? version + 1 : version;
       out.push({
@@ -279,13 +241,7 @@ export function completeObserveTask(
   const at = toInt(now, Date.now());
   // owner 不传时绑 NULL，条件恒真，旧调用行为不变
   const ownerText = owner === undefined ? null : String(owner);
-  const res = db.prepare(
-    `UPDATE observe_task
-        SET status = 'done', lease_owner = '', lease_until = 0, updated_ts = ?, last_error = ''
-      WHERE entity_key = ? AND status = 'leased' AND version = ?
-        AND (? IS NULL OR lease_owner = ?)`,
-  ).run(at, String(entityKey ?? '').trim(), toInt(version, -1), ownerText, ownerText);
-  return Number(res.changes) > 0;
+  return backendOf(db).queues.completeObserveTask(String(entityKey ?? '').trim(), toInt(version, -1), at, ownerText) > 0;
 }
 
 /**
@@ -304,12 +260,5 @@ export function failObserveTask(
   const at = toInt(now, Date.now());
   const message = messageOf(error).slice(0, LAST_ERROR_MAX);
   const ownerText = owner === undefined ? null : String(owner);
-  const res = db.prepare(
-    `UPDATE observe_task
-        SET status = 'pending', tries = tries + 1, last_error = ?, lease_owner = '', lease_until = 0,
-            updated_ts = ?
-      WHERE entity_key = ? AND version = ?
-        AND (? IS NULL OR lease_owner = ?)`,
-  ).run(message, at, String(entityKey ?? '').trim(), toInt(version, -1), ownerText, ownerText);
-  return Number(res.changes) > 0;
+  return backendOf(db).queues.failObserveTask(String(entityKey ?? '').trim(), toInt(version, -1), at, message, ownerText) > 0;
 }

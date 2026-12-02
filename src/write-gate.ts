@@ -8,6 +8,7 @@
  * 设计见 docs/sleep-pipeline-redesign.md 第 1(a)、2.3 节。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { sha1Hex } from './fingerprint.js';
 import { relatedEntriesScored } from './related.js';
 import type { MemoryRecord } from './store/types.js';
@@ -89,7 +90,7 @@ function parseEntities(value: unknown): string[] {
 function metasOf(target: GateStore, db: DatabaseSync): MemoryRecord[] {
   if (target && typeof target.listAll === 'function') return target.listAll();
   if (target && typeof target.metas === 'function') return target.metas();
-  return db.prepare('SELECT id, text, entities, ts, status FROM memories').all()
+  return backendOf(db).memories.gateRows()
     .map((row) => ({ ...row, entities: parseEntities(row.entities) })) as MemoryRecord[];
 }
 
@@ -121,7 +122,7 @@ export async function findCandidates(target: GateStore, text: unknown, opts: Fin
   const body = String(text ?? '').trim();
   const hashValue = hashText(body);
 
-  const hash = db.prepare('SELECT id, text FROM memories').all()
+  const hash = backendOf(db).memories.allIdText()
     .map((row) => ({ id: String(row.id), text: row.text, hash: hashText(row.text) }))
     .filter((row) => row.hash === hashValue && !exclude.has(row.id));
 
@@ -211,14 +212,11 @@ export function recordDiscard(target: GateStore, item: { text?: unknown; sourceF
   const db = dbOf(target);
   const text = String(item?.text ?? '').trim();
   const hash = hashText(text);
-  const info = db.prepare(`INSERT INTO discards
-    (candidate_hash, text, matched_id, verdict, reason, source_file, created_ts)
-    VALUES (?, ?, ?, ?, ?, ?, ?)`)
-    .run(
-      hash, text, result?.matchedId || null, result?.verdict || null,
-      result?.reason || null, item?.sourceFile || item?.source_file || null, Date.now(),
-    );
-  return { hash, id: info.lastInsertRowid };
+  const id = backendOf(db).discards.record({
+    hash, text, matchedId: result?.matchedId || null, verdict: result?.verdict || null,
+    reason: result?.reason || null, sourceFile: item?.sourceFile || item?.source_file || null,
+  });
+  return { hash, id };
 }
 
 /**
@@ -231,7 +229,7 @@ export function recordDiscard(target: GateStore, item: { text?: unknown; sourceF
  */
 export function discardCountOf(target: GateStore): number {
   try {
-    return Number(dbOf(target).prepare('SELECT count(*) AS n FROM discards').get()?.n) || 0;
+    return backendOf(dbOf(target)).discards.count();
   } catch {
     return 0;
   }

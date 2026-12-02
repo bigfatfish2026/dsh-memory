@@ -9,6 +9,7 @@
  * 与运行时同一条 resolve 链（person-resolve.ts），这边只负责「什么时候重算」和「怎么记账」。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { personResolverOf } from './person-resolve.js';
 import { withNestedTransaction } from './shared/tx.js';
 
@@ -45,9 +46,6 @@ export interface PendingNameScan {
   pending: number;
 }
 
-/** 低置信阈值：低于它才算「待审且不可信」（与 resolveAndRecord 写待审行时的 0.4 同档）。 */
-const LOW_CONFIDENCE = 0.5;
-
 /** 明细每类最多铺几条。 */
 const DETAIL_LIMIT = 20;
 
@@ -67,9 +65,7 @@ export function resolvePendingNames(
   const out: PendingResolveResult = { scanned: 0, resolved: 0, ambiguous: 0, unresolved: 0, byPath: {} };
   let rows: Array<{ id: number; scope: string; display: string }>;
   try {
-    rows = db.prepare(
-      'SELECT id, scope, display FROM person_names WHERE entity_id IS NULL ORDER BY id',
-    ).all() as Array<{ id: number; scope: string; display: string }>;
+    rows = backendOf(db).people.pendingNameRows() as unknown as Array<{ id: number; scope: string; display: string }>;
   } catch (error) {
     // 三表没建的老库：安静跳过（维护 task 每天都会入队，不是错误）。
     emit(`[person-pending] 跳过：person_names 读不到（${String((error as Error | null)?.message || error)}）`);
@@ -121,13 +117,11 @@ export function resolvePendingNames(
     // 事务包一层：外层已有事务就走 SAVEPOINT，别再 BEGIN 把调用方的事务顶掉（审计 P0-7）。
     // 条件带 display/scope → 扫描后名字被改写的不写；带 actors 状态 → 指向墓碑的不写；
     // 计数按 changes 而不是待写列表长度。
-    const stmt = db.prepare(`UPDATE person_names SET entity_id = ?, confidence = ?, evidence = ?, last_seen = ?
-      WHERE id = ? AND entity_id IS NULL AND display = ? AND scope = ?
-        AND EXISTS (SELECT 1 FROM entities e WHERE e.id = ? AND e.status = 'active')`);
     let done = 0;
+    const people = backendOf(db).people;
     withNestedTransaction(db, 'person_pending_resolve', () => {
       for (const u of updates) {
-        done += Number(stmt.run(u.entityId, u.confidence, u.evidence, stamp, u.id, u.display, u.scope, u.entityId).changes) || 0;
+        done += people.resolveName(u.id, u.entityId, u.confidence, u.evidence, stamp, u.display, u.scope);
       }
     });
     out.resolved = done;
@@ -160,34 +154,21 @@ export function scanPendingNameIssues(db: DatabaseSync, { log = null }: { log?: 
   };
   let pending = 0;
   try {
-    pending = Number((db.prepare('SELECT count(*) AS n FROM person_names WHERE entity_id IS NULL').get() as { n?: unknown } | undefined)?.n || 0);
-    const low = db.prepare(
-      `SELECT id, scope, norm, display, confidence FROM person_names
-        WHERE entity_id IS NULL AND confidence < ? ORDER BY confidence ASC, id ASC`,
-    ).all(LOW_CONFIDENCE) as Array<Record<string, unknown>>;
+    const people = backendOf(db).people;
+    pending = people.nameStats().pending;
+    const low = people.pendingLowRows(100000) as Array<Record<string, unknown>>;
     for (const r of low) {
       push('pending_low_confidence', `id=${r.id} scope=${r.scope} norm=${r.norm} display=${r.display} confidence=${r.confidence}`);
     }
-    const conflict = db.prepare(
-      `SELECT scope, norm, count(DISTINCT entity_id) AS n, group_concat(DISTINCT entity_id) AS ids
-         FROM person_names WHERE entity_id IS NOT NULL
-        GROUP BY scope, norm HAVING n > 1 ORDER BY n DESC, scope, norm`,
-    ).all() as Array<Record<string, unknown>>;
+    const conflict = people.scopeConflictRows() as Array<Record<string, unknown>>;
     for (const r of conflict) {
       push('scope_conflict', `scope=${r.scope} norm=${r.norm} 指向 ${r.n} 个 actor：${r.ids}`);
     }
-    const multi = db.prepare(
-      `SELECT entity_id, count(DISTINCT norm) AS n, group_concat(DISTINCT norm) AS norms
-         FROM person_names WHERE entity_id IS NOT NULL AND scope = 'global'
-        GROUP BY entity_id HAVING n > 1 ORDER BY n DESC, entity_id`,
-    ).all() as Array<Record<string, unknown>>;
+    const multi = people.multiGlobalRows() as Array<Record<string, unknown>>;
     for (const r of multi) {
       push('multi_global', `entity=${r.entity_id} 挂 ${r.n} 个 global 名：${r.norms}`);
     }
-    const merged = db.prepare(
-      `SELECT pn.id, pn.entity_id, pn.scope, pn.norm FROM person_names pn
-         JOIN entities e ON e.id = pn.entity_id WHERE e.status = 'merged' ORDER BY pn.id`,
-    ).all() as Array<Record<string, unknown>>;
+    const merged = people.mergedNameRows() as Array<Record<string, unknown>>;
     for (const r of merged) {
       push('points_merged', `id=${r.id} entity=${r.entity_id} scope=${r.scope} norm=${r.norm}`);
     }

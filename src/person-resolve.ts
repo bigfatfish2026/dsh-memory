@@ -15,6 +15,7 @@
  * 不做的事：不新建实体（那是 entity-worker 的 upsertEntity），不改 norm 归一化链。
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { backendOf } from './store/sqlite-backend.js';
 import { normalizeEntity } from './shared/entity-normalize.js';
 
 /** 解析路径：命中硬键 / 命中软名 / 由饰演角色反查演员 / 歧义 / 没命中。 */
@@ -131,28 +132,7 @@ export interface PersonProfile {
 
 /** 人物索引版本：任一键变了就重读三表。 */
 export function personIndexVersion(db: DatabaseSync): string | null {
-  try {
-    const row = db.prepare(
-      `SELECT
-         (SELECT value FROM meta WHERE key='person_schema_version') AS schema_version,
-         (SELECT value FROM meta WHERE key='entity_surface_epoch') AS epoch,
-         (SELECT count(*) FROM person_identifiers) AS ni,
-         (SELECT coalesce(max(id), 0) FROM person_identifiers) AS mi,
-         (SELECT count(*) FROM person_names) AS nn,
-         (SELECT coalesce(max(id), 0) FROM person_names) AS mn,
-         (SELECT count(*) FROM person_plays) AS np,
-         (SELECT coalesce(max(id), 0) FROM person_plays) AS mp`,
-    ).get() as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return [
-      String(row.schema_version ?? ''),
-      String(row.epoch ?? ''),
-      Number(row.ni), Number(row.mi), Number(row.nn), Number(row.mn), Number(row.np), Number(row.mp),
-    ].join('|');
-  } catch {
-    // 三表没建（老库还没跑 apply-person-schema.mjs）：调用方按「没有人物索引」处理
-    return null;
-  }
+  return backendOf(db).people.indexVersion();
 }
 
 /** scope 归一：空 / 非字符串一律当 global（工具无会话时的默认）。 */
@@ -191,9 +171,6 @@ export class PersonResolver {
 
   #index: PersonIndex | null = null;
 
-  /** 版本探测语句只 prepare 一次（Pi 上每次 resolve 都编译一遍要 0.1ms 量级）。 */
-  #versionStmt: ReturnType<DatabaseSync['prepare']> | null = null;
-
   constructor(db: DatabaseSync) {
     this.#db = db;
   }
@@ -225,38 +202,26 @@ export class PersonResolver {
     };
     // 合并链：名字/硬键/饰演落在 merged 实体上时沿链找活终点（审计 P0-8）。
     // 老库没有 entity_merge 就当作「墓碑一律待审」，不硬猜。
+    const people = backendOf(db).people;
     const mergeTo = new Map<number, number>();
-    try {
-      for (const r of db.prepare("SELECT src_entity, dst_entity FROM entity_merge WHERE undone_at=''").all() as Array<Record<string, unknown>>) {
-        mergeTo.set(Number(r.src_entity), Number(r.dst_entity));
-      }
-    } catch { /* 老库没有合并账本 */ }
-    const statusStmt: ReturnType<DatabaseSync['prepare']> | null = (() => {
-      try { return db.prepare('SELECT status FROM entities WHERE id=?'); } catch { return null; }
-    })();
+    for (const r of people.mergePairs()) mergeTo.set(r.src, r.dst);
     /** 实体 id + 已知状态 → 活终点；墓碑沿受验证合并链，链断/悬空返回 null（按待审处理）。 */
     const liveOf = (entityId: number, status: string | null): number | null => {
       let cur = entityId;
       let st = status;
       for (let hops = 0; hops < 16; hops += 1) {
         if (st === 'active') return cur;
-        if (st !== 'merged' || !statusStmt) return null;
+        if (st !== 'merged') return null;
         const next = mergeTo.get(cur);
         if (!next || next === cur) return null;
         cur = next;
-        const row = statusStmt.get(cur) as { status?: unknown } | undefined;
-        st = row ? String(row.status ?? '') : null;
-        if (!st) return null;
+        st = people.entityStatus(cur);
+        if (st === null) return null;
       }
       return null;
     };
     // 只收活实体；pending 名（entity_id 为空）照收，悬空非 NULL 也收但 entityId 置空按待审算。
-    const nameRows = db.prepare(
-      `SELECT pn.id, pn.entity_id, pn.scope, pn.norm, pn.display, pn.kind, pn.evidence, pn.confidence,
-              e.display AS entity_display, e.status AS entity_status
-         FROM person_names pn
-         LEFT JOIN entities e ON e.id = pn.entity_id`,
-    ).all() as Array<Record<string, unknown>>;
+    const nameRows = people.nameRows() as Array<Record<string, unknown>>;
     for (const r of nameRows) {
       const rawId = r.entity_id === null || r.entity_id === undefined ? null : Number(r.entity_id);
       const rawStatus = r.entity_status === null || r.entity_status === undefined ? null : String(r.entity_status);
@@ -282,11 +247,7 @@ export class PersonResolver {
       push(index.namesByNorm, row.norm, row);
       if (row.entityId !== null) push(index.namesByEntity, row.entityId, row);
     }
-    const identRows = db.prepare(
-      `SELECT pi.entity_id, pi.namespace, pi.scope, pi.key, pi.source, pi.confidence, e.status AS entity_status
-         FROM person_identifiers pi
-         LEFT JOIN entities e ON e.id = pi.entity_id`,
-    ).all() as Array<Record<string, unknown>>;
+    const identRows = people.identifierRows() as Array<Record<string, unknown>>;
     for (const r of identRows) {
       const status = r.entity_status === null || r.entity_status === undefined ? null : String(r.entity_status);
       if (status === null) continue; // 悬空非 NULL 的硬键不当命中
@@ -303,10 +264,7 @@ export class PersonResolver {
       index.identifiers.set(`${row.namespace}|${row.scope}|${row.key}`, row);
       push(index.identifiersByKey, String(row.key).toUpperCase(), row);
     }
-    const playRows = db.prepare(
-      `SELECT p.entity_id, p.camp_id, p.role_norm, p.role_disp, p.source, p.confidence, e.status AS entity_status
-         FROM person_plays p LEFT JOIN entities e ON e.id = p.entity_id ORDER BY p.id`,
-    ).all() as Array<Record<string, unknown>>;
+    const playRows = people.playRows() as Array<Record<string, unknown>>;
     for (const r of playRows) {
       const status = r.entity_status === null || r.entity_status === undefined ? null : String(r.entity_status);
       if (status === null) continue; // 饰演指向不存在实体：跳过
@@ -326,11 +284,7 @@ export class PersonResolver {
     // 写法池：未命中时给近似 top3（沿 person_names.display 与 entity_surface.surface 两路）。
     // 只留指向活实体的行；老库没有这张表就空着，不影响解析。
     try {
-      const surfaceRows = db.prepare(
-        `SELECT s.surface, s.norm, s.entity_id, e.status AS entity_status
-           FROM entity_surface s LEFT JOIN entities e ON e.id = s.entity_id
-          WHERE s.entity_id <> 0`,
-      ).all() as Array<Record<string, unknown>>;
+      const surfaceRows = people.surfaceRowsWithStatus() as Array<Record<string, unknown>>;
       for (const r of surfaceRows) {
         if (String(r.entity_status ?? 'active') !== 'active') continue;
         index.surfaces.push({
@@ -347,30 +301,9 @@ export class PersonResolver {
     return index;
   }
 
-  /** 版本串（复用 prepared statement；语句编译失败按「没有人物索引」处理）。 */
+  /** 版本串；三表没建按「没有人物索引」处理。 */
   #version(): string | null {
-    const sql = `SELECT
-         (SELECT value FROM meta WHERE key='person_schema_version') AS schema_version,
-         (SELECT value FROM meta WHERE key='entity_surface_epoch') AS epoch,
-         (SELECT count(*) FROM person_identifiers) AS ni,
-         (SELECT coalesce(max(id), 0) FROM person_identifiers) AS mi,
-         (SELECT count(*) FROM person_names) AS nn,
-         (SELECT coalesce(max(id), 0) FROM person_names) AS mn,
-         (SELECT count(*) FROM person_plays) AS np,
-         (SELECT coalesce(max(id), 0) FROM person_plays) AS mp`;
-    try {
-      if (!this.#versionStmt) this.#versionStmt = this.#db.prepare(sql);
-      const row = this.#versionStmt.get() as Record<string, unknown> | undefined;
-      if (!row) return null;
-      return [
-        String(row.schema_version ?? ''),
-        String(row.epoch ?? ''),
-        Number(row.ni), Number(row.mi), Number(row.nn), Number(row.mn), Number(row.np), Number(row.mp),
-      ].join('|');
-    } catch {
-      this.#versionStmt = null;
-      return null;
-    }
+    return backendOf(this.#db).people.indexVersion();
   }
 
   /** 硬键命中：群 openid → 私聊 openid → 跑团玩家名。 */
@@ -650,8 +583,7 @@ export class PersonResolver {
   /** 实体本名（entities.display），取不到就给空串。 */
   #displayOf(entityId: number): string {
     try {
-      const row = this.#db.prepare('SELECT display FROM entities WHERE id=?').get(Number(entityId)) as { display?: unknown } | undefined;
-      return String(row?.display ?? '');
+      return String(backendOf(this.#db).people.entityBrief(Number(entityId))?.display ?? '');
     } catch {
       return '';
     }
@@ -681,10 +613,7 @@ export class PersonResolver {
     const ids = [...new Set(entityIds.map(Number).filter((n) => Number.isFinite(n)))];
     if (!ids.length) return [];
     try {
-      const rows = this.#db.prepare(
-        `SELECT DISTINCT memory_id FROM memory_entity WHERE entity_id IN (${ids.map(() => '?').join(',')})`,
-      ).all(...ids) as Array<{ memory_id?: unknown }>;
-      return rows.map((r) => String(r.memory_id ?? '')).filter(Boolean);
+      return backendOf(this.#db).people.memoryIdsOfEntities(ids);
     } catch {
       return [];
     }
@@ -696,7 +625,7 @@ export class PersonResolver {
     if (!index) return null;
     let row: Record<string, unknown> | undefined;
     try {
-      row = this.#db.prepare('SELECT id, norm, display, etype, status FROM entities WHERE id=?').get(Number(entityId)) as Record<string, unknown> | undefined;
+      row = backendOf(this.#db).people.entityBrief(Number(entityId));
     } catch {
       row = undefined;
     }
@@ -711,7 +640,7 @@ export class PersonResolver {
       .map((p) => ({ campId: p.campId, role: p.roleDisp, roleNorm: p.roleNorm, source: p.source, confidence: p.confidence }));
     let memCount = 0;
     try {
-      memCount = Number((this.#db.prepare('SELECT count(*) AS n FROM memory_entity WHERE entity_id=?').get(Number(entityId)) as { n?: unknown } | undefined)?.n || 0);
+      memCount = backendOf(this.#db).people.memCounts([Number(entityId)]).get(Number(entityId)) || 0;
     } catch {
       memCount = 0;
     }
@@ -731,18 +660,7 @@ export class PersonResolver {
   /** 候选的挂载数（工具列候选时才查，不进 resolve 热路径）。 */
   memCounts(entityIds: Array<number | null>): Map<number, number> {
     const ids = [...new Set(entityIds.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)))];
-    const out = new Map<number, number>();
-    if (!ids.length) return out;
-    try {
-      const rows = this.#db.prepare(
-        `SELECT entity_id, count(*) AS n FROM memory_entity
-          WHERE entity_id IN (${ids.map(() => '?').join(',')}) GROUP BY entity_id`,
-      ).all(...ids) as Array<{ entity_id?: unknown; n?: unknown }>;
-      for (const r of rows) out.set(Number(r.entity_id), Number(r.n ?? 0));
-    } catch {
-      /* 没 memory_entity 表就是 0 */
-    }
-    return out;
+    return backendOf(this.#db).people.memCounts(ids);
   }
 
   /**
@@ -760,24 +678,10 @@ export class PersonResolver {
   }): 'inserted' | 'exists' | 'skipped' {
     const norm = normalizeEntity(display).norm;
     if (!norm) return 'skipped';
-    const sc = normalizeScope(scope);
-    try {
-      const dup = this.#db.prepare(
-        'SELECT 1 AS ok FROM person_names WHERE entity_id IS ? AND scope = ? AND norm = ? LIMIT 1',
-      ).get(entityId === null ? null : Number(entityId), sc, norm);
-      if (dup) {
-        this.#db.prepare('UPDATE person_names SET last_seen = ? WHERE entity_id IS ? AND scope = ? AND norm = ?')
-          .run(new Date().toISOString(), entityId === null ? null : Number(entityId), sc, norm);
-        return 'exists';
-      }
-      this.#db.prepare(
-        `INSERT INTO person_names(entity_id, scope, norm, display, kind, evidence, confidence, first_seen, last_seen)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(entityId === null ? null : Number(entityId), sc, norm, String(display), String(kind), String(evidence).slice(0, 400), Number(confidence), new Date().toISOString(), new Date().toISOString());
-      return 'inserted';
-    } catch {
-      return 'skipped';
-    }
+    return backendOf(this.#db).people.recordName({
+      entityId, scope: normalizeScope(scope), norm, display: String(display), kind,
+      evidence, confidence,
+    });
   }
 
   /** 解析并（可选）把这次写法记进 person_names；解析失败也落待审行（稿 §4.4-7）。 */

@@ -53,6 +53,8 @@ export interface DatabaseBackend {
   readonly memories: MemoryRepository;
   readonly links: LinkRepository;
   readonly entities: EntityRepository;
+  readonly people: PersonRepository;
+  readonly queues: QueueRepository;
   readonly discards: DiscardRepository;
   readonly vectors: VectorRepository;
 
@@ -90,6 +92,8 @@ export interface MemoryRepository {
   rowsBySource(source: string, columns: string[]): Row[];
   /** 写入闸召回：只取判重需要的列。 */
   gateRows(): Array<{ id: string; text: string; entities: string | null; ts: string | null; status: string | null }>;
+  /** 字面 hash 召回：全部 id + 正文。 */
+  allIdText(): Array<{ id: string; text: string }>;
   textById(id: string): string | null;
   statusById(id: string): string | null;
   setStatus(id: string, status: string, reason: string, updatedAt: string): number;
@@ -97,6 +101,14 @@ export interface MemoryRepository {
   setStatusIf(id: string, expected: string, status: string, reason: string | null, updatedAt: string): number;
   /** 复核只动四列：status / reason / updatedAt / extra。 */
   writeReview(record: { id: string; status?: unknown; reason?: unknown; updatedAt?: unknown; extra?: Record<string, unknown> | null }): void;
+  /** 观察复核收尾：CAS pending_review，写 status/reason/validTo/updatedAt/extra。 */
+  reviewObservation(id: string, input: {
+    status: string; reason: string; validTo: string | null; updatedAt: string; extra: Record<string, unknown> | null;
+  }): number;
+  /** 按类型 + 状态取整行（观察复核扫描）。 */
+  rowsByTypeStatus(type: string, statuses: string[]): Row[];
+  /** 一批 id 里仍然 active 的（来源根活性判定）。 */
+  activeIdsOf(ids: string[]): string[];
   /** 按 id 读单列（正文/状态/来源），供诊断与门面用。 */
   valueOf(id: string, column: string): unknown;
 }
@@ -166,11 +178,114 @@ export interface EntityRepository {
   entityIssue(input: { memoryId: string; norm?: string; raw?: string; reason?: string; detail?: string; now?: number }): void;
   /** 粗实体词典：active 实体 + memory_entity df，按 df/id 排序。 */
   coarseWords(): Row[];
+  /** 与某条记忆共挂实体的候选记忆（按共享实体数排序）。 */
+  linkCandidates(memoryId: string, limit: number): Row[];
+}
+
+/** person_names / person_identifiers / person_plays / person_relations / person_affect。 */
+export interface PersonRepository {
+  /** 人物索引版本串；三表没建返回 null。 */
+  indexVersion(): string | null;
+  mergePairs(): Array<{ src: number; dst: number }>;
+  entityStatus(id: number): string | null;
+  entityBrief(id: number): Row | undefined;
+  nameRows(): Row[];
+  identifierRows(): Row[];
+  playRows(): Row[];
+  surfaceRowsWithStatus(): Row[];
+  memoryIdsOfEntities(ids: number[]): string[];
+  memCounts(ids: number[]): Map<number, number>;
+  recordName(input: {
+    entityId: number | null; scope: string; norm: string; display: string; kind: string; evidence?: string; confidence?: number;
+  }): 'inserted' | 'exists' | 'skipped';
+  /** person-maintain：待审名字行。 */
+  pendingNameRows(): Row[];
+  /** 把一条待审名字改指实体（含证据/置信度/最后出现时间）。 */
+  resolveName(id: number, entityId: number, confidence: number, evidence: string, lastSeen: string, display: string, scope: string): number;
+  /** 待审 / 低置信 / 冲突 / 一人多名 / 已合并 五类计数。 */
+  nameStats(): { pending: number; low: number; conflict: number; multi: number; merged: number };
+  /** 扫待审清单的四类明细。 */
+  pendingLowRows(limit: number): Row[];
+  scopeConflictRows(): Row[];
+  multiGlobalRows(): Row[];
+  mergedNameRows(): Row[];
+  /** 人物周指标（只读，缺表项按 0）。 */
+  metrics(): { ambiguous: number; needsConfirm: number; personIssue: number; resolved: number; pendingNames: number; persons: number };
+  /** person-relation：某实体的活关系边（按 created_at 排序）。 */
+  liveRelations(entityId: number, limit: number): Row[];
+  /** 角色名集合的两处来源版本：person_plays 与 kind='plays' 边。 */
+  playRoleVersion(): string;
+  playRoleNorms(): string[];
+  relationPlayNorms(): string[];
+  identifierExists(entityId: number): boolean;
+  /** 同键同内容的活动关系行（写入幂等判定用）。 */
+  findLiveRelation(input: { src: number; dst: number | null; dstLabel: string; kind: string; scope: string }): Row | undefined;
+  /** person-relation：关系种类定义。 */
+  relationKind(kind: string): Row | undefined;
+  /** person-relation：写一条关系；返回新行 id。 */
+  insertRelation(input: {
+    src: number; dst: number | null; dstLabel: string; kind: string; direction: string; scope: string;
+    evidence: string[]; confidence: number; validFrom: string; source: string; status: string; now: string;
+  }): number;
+  /** person-relation：把一条关系标 superseded。 */
+  supersedeRelation(id: number, validTo: string, now: string): number;
+  /** person-relation：活关系图（全部/某实体附近）。 */
+  relationEdges(entityId?: number | null): Row[];
+  /** person-relation：active person 实体（角色反查/图谱用）。 */
+  activePersons(): Array<{ id: number; norm: string }>;
+  /** person-relation：N 个实体之间的人名行 / 饰演行 / 硬键行。 */
+  nameRowsOf(entityIds: number[]): Row[];
+  playRoleNormsOf(entityIds: number[]): Row[];
+  identifierRowsOf(entityIds: number[]): Row[];
+  relationCountByKind(): Map<string, number>;
+  identifierCountByKind(): Map<string, number>;
+  /** person-affect / relation 共用的实体类型探测。 */
+  entityRowsLike(etype: string, status: string, limit?: number): Row[];
+  nameDisplaysOf(entityId: number): string[];
+  surfacesOfEntity(entityId: number, limit?: number): string[];
+  relationRowsTouching(entityIds: number[]): Row[];
+  /** person_plays ⋈ entities：可当 co-player 端点的 (entity_id, camp_id)。 */
+  playCamps(): Row[];
+  /** person_plays 里演某角色的实体。 */
+  playActorsOfRole(roleNorm: string): Row[];
+  entityTypeStatus(id: number): { etype: string; status: string } | undefined;
+  deleteDerivedRelations(kind: string, source: string): number;
+  countDerivedRelations(kind: string, source: string, liveOnly: boolean): number;
+  entityIdsByNameNorm(norm: string): number[];
+  identifierByNamespaceKey(namespace: string, key: string): Row | undefined;
+  hasActiveRelation(src: number, kind: string): boolean;
+  /** 某人候选记忆的过筛总数与明细（person-affect 的口径）。 */
+  candidateCount(personId: number, fishId: number, surfaces: string[]): number;
+  candidateMemories(personId: number, fishId: number, surfaces: string[], cap: number): Row[];
+  upsertAffect(input: {
+    srcEntityId: number; dstEntityId: number; valence: number; intensity: number; confidence: string;
+    basis: string; evidence: unknown[]; algoVersion: string; updatedAt: string;
+  }): void;
+  readAffect(personId: number, fishId: number, algoVersion: string): Row | undefined;
+  staleAttitudeEdges(fishId: number): Row[];
+  affectTableExists(): boolean;
+  affectRows(dstEntityId: number, algoVersion: string): Row[];
+  deleteAffect(srcEntityId: number, dstEntityId: number, algoVersion: string): number;
+  affectCount(dstEntityId: number, algoVersion: string): number;
+}
+
+/** observe_task / curate_queue / curate_run / pending_ops / ingest_files。 */
+export interface QueueRepository {
+  hasObserveTaskTable(): boolean;
+  observeTaskPending(now: number, limit: number): Row[];
+  observeTaskVersion(entityKey: string): number;
+  enqueueObserveTask(input: { entityKey: string; entityId: string; reason: string; now: number }): { version: number; created: boolean };
+  markObserveSkipped(entityKey: string, version: number, now: number, message: string): number;
+  leaseObserveTask(input: { entityKey: string; version: number; owner: string; leaseUntil: number; now: number }): number;
+  completeObserveTask(entityKey: string, version: number, now: number, owner?: string | null): number;
+  failObserveTask(entityKey: string, version: number, now: number, message: string, owner?: string | null): number;
 }
 
 /** discards 表：被写入闸/复核丢掉的那条留证。 */
 export interface DiscardRepository {
   insert(input: { text: string; sourceFile: string; verdict: string; reason: string }): void;
+  /** write-gate 的落账口径：candidate_hash / matched_id / created_ts。 */
+  record(input: { hash: string; text: string; matchedId: string | null; verdict: string | null; reason: string | null; sourceFile: string | null }): number;
   count(): number;
 }
 
