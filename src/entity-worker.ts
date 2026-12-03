@@ -23,7 +23,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { BackendAsync } from './store/backend-async.js';
 import type { StoreDb } from './store/sql/types.js';
 import { backendTarget, syncDbOf } from './store/backend-target.js';
-import { backendOf } from './store/sqlite-backend.js';
 import type { BackendTarget } from './store/backend-target.js';
 import { isWorkerSession } from './consolidate.js';
 import * as paths from './shared/paths.js';
@@ -760,24 +759,28 @@ export function setupEntityQueue(ctx: unknown, store: QueueStoreLike, cfg: Entit
     }
   }
 
-  const start = (): void => {
+  const start = async (): Promise<void> => {
     if (disabled || timer) return;
-    const db = store?.db ? store.db() : null;
-    if (!db || !backendOf(db).queues.hasCurateTables()) {
+    // 挂载判断必须走异步后端：pg 下 store.db() 是同步壳（queues 守卫是桩），
+    // 拿它判表会把已建好的 curate_queue 误判成「不在」。取法与 runEntityQueueOnce 一致：
+    // 优先 state.backend（Kysely 异步），裸连接只留给测试/旧脚本。
+    const target = store?.backend ?? (store?.db ? store.db() : null);
+    if (!target || !(await hasCurateTables(target))) {
       entityLog(cfg, '[entity-queue] curate_queue 不在，调度不挂（先跑 scripts/apply-curate-schema.mjs）');
       return;
     }
+    if (disposed) return;
     timer = setInterval(() => void tick('timer'), tickMs);
     if (typeof timer.unref === 'function') timer.unref();
     firstTimer = setTimeout(() => void tick('first'), FIRST_TICK_MS);
     if (typeof firstTimer.unref === 'function') firstTimer.unref();
     // 进程启动时先收一次：上一个进程崩在中途留下的 executing 行不会有人替它 finishRun
-    const staleRuns = backendOf(db).queues.reapCurateRuns(Date.now(), 'aborted');
+    const staleRuns = await reapStaleRuns(target, { now: Date.now() });
     if (staleRuns) entityLog(cfg, `[entity-queue] curate_run 僵尸回收：${staleRuns} 条 executing→aborted（进程启动）`);
     entityLog(cfg, `[entity-queue] 调度已挂：每 ${Math.round(tickMs / 1000)}s 一 tick，批 ${Number(q.batch) || BATCH}，并发 ${Number(q.concurrency) > 0 ? Number(q.concurrency) : '自适应'}`);
   };
 
-  start();
+  void start();
 
   return {
     tick,

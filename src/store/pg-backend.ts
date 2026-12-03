@@ -774,8 +774,10 @@ export function createPgBackend(options: CreatePgBackendOptions = {}): DatabaseB
 
   const queues = stubRepo<QueueRepository>('queues', {
     hasObserveTaskTable: () => tableExists('observe_task'),
-    hasCurateTables: () => false,
-    hasIngestTables: () => false,
+    // 守卫是真值，不是恒 false：与 kysely-pg / pg-queues 的异步实现同口径。
+    // 恒 false 会让走同步壳的启动检查把已建好的表误判成「不在」（entity-queue 不挂就是这个）。
+    hasCurateTables: () => tableExists('curate_queue') && tableExists('curate_run'),
+    hasIngestTables: () => tableExists('ingest_files') && tableExists('pending_ops'),
   });
 
   const tidy = stubRepo<TidyRepository>('tidy', {

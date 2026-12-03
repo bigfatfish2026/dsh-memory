@@ -116,6 +116,27 @@ test('pg：事务中途抛错回滚干净', { skip: !hasPg }, async () => {
   }
 });
 
+test('pg：同步壳 queues 守卫与表存在性同口径（真库）', { skip: !hasPg }, async () => {
+  const backend = pg();
+  try {
+    // 守卫不许再恒 false：口径必须跟 kysely-pg / pg-queues 一样按表判。
+    assert.equal(
+      backend.queues.hasCurateTables(),
+      backend.tableExists('curate_queue') && backend.tableExists('curate_run'),
+    );
+    assert.equal(
+      backend.queues.hasIngestTables(),
+      backend.tableExists('ingest_files') && backend.tableExists('pending_ops'),
+    );
+    // 生产 schema 已建 curate 表时必须判真（entity-queue 不挂的根因）
+    if (backend.tableExists('curate_queue') && backend.tableExists('curate_run')) {
+      assert.equal(backend.queues.hasCurateTables(), true);
+    }
+  } finally {
+    backend.close();
+  }
+});
+
 test('pg：readTransaction 能读且不吞错', { skip: !hasPg }, async () => {
   const backend = pg();
   try {

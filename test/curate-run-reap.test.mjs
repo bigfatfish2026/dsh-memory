@@ -72,10 +72,18 @@ test('② 进程启动（setupEntityQueue.start）就回收一次僵尸 run', as
   };
   const handle = setupEntityQueue({}, { db: () => db }, cfg);
   try {
+    // 挂载判断与启动回收都走异步后端（2026-12-03 t-mx7hq2ro-hc0g），这里等它落地再断言。
+    const logPath = path.join(dir, 'entity.log');
+    const deadline = Date.now() + 2000;
+    let log = '';
+    while (Date.now() < deadline) {
+      try { log = fs.readFileSync(logPath, 'utf8'); } catch { log = ''; }
+      if (log.includes('僵尸回收：1 条')) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
     const row = db.prepare("SELECT state, stop_reason FROM curate_run WHERE run_id='r_stale'").get();
     assert.equal(row.state, 'aborted', '启动时收掉上一个进程留下的 executing');
     assert.equal(row.stop_reason, 'lease_expired');
-    const log = fs.readFileSync(path.join(dir, 'entity.log'), 'utf8');
     assert.match(log, /\[entity-queue\] curate_run 僵尸回收：1 条 executing→aborted（进程启动）/);
   } finally {
     handle.dispose();
