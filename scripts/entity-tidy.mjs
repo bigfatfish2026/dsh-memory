@@ -49,7 +49,7 @@ function backup(dbPath) {
   return dst;
 }
 
-function main() {
+async function main() {
   const db = openDb(DB);
   db.exec('PRAGMA busy_timeout = 15000;');
 
@@ -60,15 +60,15 @@ function main() {
       return 2;
     }
     const out = MODE === 'undo-run'
-      ? undoEntityTidyRun(db, { runId: UNDO_RUN, log: say })
-      : undoEntityMerge(db, { mergeId: UNDO_ID, log: say });
+      ? await undoEntityTidyRun(db, { runId: UNDO_RUN, log: say })
+      : await undoEntityMerge(db, { mergeId: UNDO_ID, log: say });
     if (JSON_OUT) console.log(JSON.stringify(out));
     if (!out.ok) say(`[entity-tidy] 撤回失败：${out.reason || 'unknown'}`);
     db.close();
     return out.ok ? 0 : 1;
   }
 
-  const scan = scanEntityTidy(db, { log: say });
+  const scan = await scanEntityTidy(db, { log: say });
   const { stats } = scan;
 
   if (MODE === 'dry-run') {
@@ -106,7 +106,7 @@ function main() {
   say(`[entity-tidy] 备份 ${file}`);
   const runId = `tidy_${Date.now().toString(36)}`;
   // entity_surface_epoch 由 applyEntityTidy 自己 bump（撤销也 bump），这里不再单独写。
-  const applied = applyEntityTidy(db, { plan: scan.auto, runId, log: say });
+  const applied = await applyEntityTidy(db, { plan: scan.auto, runId, log: say });
   say(`[entity-tidy] 完成 run=${runId} 合并 ${applied.merged} 次 surface ${applied.surfaceMoved} 行 mount ${applied.mountsMoved} 行 跳过 ${applied.skipped}`);
   // 报告与 nightly 共用一份格式（合了哪些对 / 跳过哪些候选 / 怎么撤），别维护两套。
   let reportFile = '';
@@ -124,4 +124,4 @@ function main() {
   return applied.skipped && !applied.merged ? 1 : 0;
 }
 
-process.exitCode = main();
+process.exitCode = await main();

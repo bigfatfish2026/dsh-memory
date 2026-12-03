@@ -250,7 +250,7 @@ test('合并事务搬关系边：src、dst 两列都改指，撞 uq_rel_live 时
 
   const dst = { id: 1, norm: 'anri', display: 'Anri', etype: 'person', memCount: 5 };
   const src = { id: 2, norm: 'anri_old', display: 'Anri Old', etype: 'person', memCount: 1 };
-  const out = applyEntityTidy(db, {
+  const out = await applyEntityTidy(db, {
     plan: [{
       key: 'manual:x', basis: ['manual'], note: '测试', entities: [dst, src], dst,
       planned: [{ src: 2, dst: 1, srcName: 'Anri Old', dstName: 'Anri' }],
@@ -269,7 +269,7 @@ test('合并事务搬关系边：src、dst 两列都改指，撞 uq_rel_live 时
   assert.equal(Number(mergedEdge.src_entity_id), 1, 'src 端改指合并后的实体');
 
   const mergeId = Number(db.prepare('SELECT max(id) AS id FROM entity_merge').get().id);
-  const undone = undoEntityMerge(db, { mergeId });
+  const undone = await undoEntityMerge(db, { mergeId });
   assert.equal(undone.ok, true);
   const back = db.prepare("SELECT src_entity_id, dst_entity_id FROM person_relations WHERE kind='master-servant'").get();
   assert.equal(Number(back.src_entity_id), 2, 'undo 把 src 端搬回');

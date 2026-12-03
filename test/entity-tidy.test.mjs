@@ -71,7 +71,7 @@ function seed(db) {
 test('扫描：折叠同名进自动合，前缀/版本只报不合并', async () => {
   const db = freshDb();
   seed(db);
-  const { auto, report, stats } = scanEntityTidy(db);
+  const { auto, report, stats } = await scanEntityTidy(db);
   const folded = auto.find((g) => g.entities.some((e) => e.id === 1));
   assert.ok(folded, 'majsoul-watch / majsoul_watch 必须进自动合组');
   assert.deepEqual(folded.entities.map((e) => e.id).sort(), [1, 2]);
@@ -89,14 +89,14 @@ test('扫描：折叠同名进自动合，前缀/版本只报不合并', async (
 test('dry-run 零写：实体状态、surface、挂载、entity_merge 一个字节不动', async () => {
   const db = freshDb();
   seed(db);
-  const { auto } = scanEntityTidy(db);
+  const { auto } = await scanEntityTidy(db);
   const before = {
     status: db.prepare('SELECT id,status,mem_count FROM entities ORDER BY id').all().map((r) => ({ ...r })),
     surface: db.prepare('SELECT surface,entity_id FROM entity_surface ORDER BY surface').all().map((r) => ({ ...r })),
     mounts: db.prepare('SELECT memory_id,entity_id FROM memory_entity ORDER BY memory_id').all().map((r) => ({ ...r })),
     merges: db.prepare('SELECT count(*) AS n FROM entity_merge').get().n,
   };
-  const out = applyEntityTidy(db, { plan: auto, dryRun: true });
+  const out = await applyEntityTidy(db, { plan: auto, dryRun: true });
   const after = {
     status: db.prepare('SELECT id,status,mem_count FROM entities ORDER BY id').all().map((r) => ({ ...r })),
     surface: db.prepare('SELECT surface,entity_id FROM entity_surface ORDER BY surface').all().map((r) => ({ ...r })),
@@ -111,8 +111,8 @@ test('dry-run 零写：实体状态、surface、挂载、entity_merge 一个字�
 test('apply：迁 surface 与挂载、src 退场、dst mem_count 重算、写 entity_merge 凭据', async () => {
   const db = freshDb();
   seed(db);
-  const { auto } = scanEntityTidy(db);
-  const out = applyEntityTidy(db, { plan: auto, runId: 't1', now: 1794700000000 });
+  const { auto } = await scanEntityTidy(db);
+  const out = await applyEntityTidy(db, { plan: auto, runId: 't1', now: 1794700000000 });
   assert.equal(out.merged, 1);
   assert.equal(out.surfaceMoved, 1);
   assert.equal(out.mountsMoved, 1);
@@ -140,9 +140,9 @@ test('apply：迁 surface 与挂载、src 退场、dst mem_count 重算、写 en
 test('undo：按 entity_merge 把 surface 与挂载搬回 src，src 回 active', async () => {
   const db = freshDb();
   seed(db);
-  const { auto } = scanEntityTidy(db);
-  applyEntityTidy(db, { plan: auto, runId: 't2' });
-  const undo = undoEntityMerge(db);
+  const { auto } = await scanEntityTidy(db);
+  await applyEntityTidy(db, { plan: auto, runId: 't2' });
+  const undo = await undoEntityMerge(db);
   assert.equal(undo.ok, true);
   const src = db.prepare('SELECT status,mem_count FROM entities WHERE id=2').get();
   assert.equal(src.status, 'active');
@@ -156,7 +156,7 @@ test('undo：按 entity_merge 把 surface 与挂载搬回 src，src 回 active',
   assert.equal(String(db.prepare("SELECT value FROM meta WHERE key='entity_surface_epoch'").get()?.value || ''), '2', 'undo 也要 bump epoch');
   const undone = db.prepare('SELECT count(*) AS n FROM entity_merge WHERE undone_at<>\'\'').get().n;
   assert.equal(Number(undone), 1);
-  assert.equal(undoEntityMerge(db).ok, false, '同一个 src 撤完就没有可撤的了');
+  assert.equal((await undoEntityMerge(db)).ok, false, '同一个 src 撤完就没有可撤的了');
   db.close();
 });
 
@@ -170,8 +170,8 @@ test('老行 status 空串：合并搬挂载时按 active 搬，evidence 里也�
   db.prepare("UPDATE memory_entity SET status='' WHERE entity_id=2").run();
   assert.equal(emptyStatusRows(db), 1, '先确认样本确实是空串');
 
-  const { auto } = scanEntityTidy(db);
-  const out = applyEntityTidy(db, { plan: auto, runId: 't-empty' });
+  const { auto } = await scanEntityTidy(db);
+  const out = await applyEntityTidy(db, { plan: auto, runId: 't-empty' });
   assert.equal(out.merged, 1);
   assert.equal(emptyStatusRows(db), 0, "搬完不许还有 status=''");
   const moved = db.prepare("SELECT status FROM memory_entity WHERE entity_id=1 AND memory_id='m_3'").get();
@@ -186,8 +186,8 @@ test('老行 status 空串：合并搬挂载时按 active 搬，evidence 里也�
 test('老 evidence 里 status 是空串：undo 写回时补成 active', async () => {
   const db = freshDb();
   seed(db);
-  const { auto } = scanEntityTidy(db);
-  applyEntityTidy(db, { plan: auto, runId: 't-legacy' });
+  const { auto } = await scanEntityTidy(db);
+  await applyEntityTidy(db, { plan: auto, runId: 't-legacy' });
 
   // 模拟修复前落下的凭据：evidence.mounts 里的 status 是空串快照
   const row = db.prepare('SELECT id, evidence FROM entity_merge').get();
@@ -195,7 +195,7 @@ test('老 evidence 里 status 是空串：undo 写回时补成 active', async ()
   ev.mounts = ev.mounts.map((m) => ({ ...m, status: '' }));
   db.prepare('UPDATE entity_merge SET evidence=? WHERE id=?').run(JSON.stringify(ev), Number(row.id));
 
-  const undo = undoEntityMerge(db);
+  const undo = await undoEntityMerge(db);
   assert.equal(undo.ok, true);
   assert.equal(emptyStatusRows(db), 0, 'undo 不许把空串搬回来');
   const back = db.prepare("SELECT status FROM memory_entity WHERE entity_id=2 AND memory_id='m_3'").get();
@@ -208,8 +208,8 @@ test('缓存失效：entity_surface_epoch 变了，surface 缓存必须重读', 
   seed(db);
   const first = await loadSurfaceCache(db, { force: true });
   assert.equal(first.byNorm.get('majsoul_watch').entityId, 2);
-  const { auto } = scanEntityTidy(db);
-  applyEntityTidy(db, { plan: auto });
+  const { auto } = await scanEntityTidy(db);
+  await applyEntityTidy(db, { plan: auto });
   // apply 自己会把 epoch +1（不用测试手工写）
   assert.equal(String(db.prepare("SELECT value FROM meta WHERE key='entity_surface_epoch'").get()?.value || ''), '1');
   const second = await loadSurfaceCache(db);
@@ -231,7 +231,7 @@ test('脏名字不进自动合：点文件/命令行开关/路径都不算「同
     VALUES (?,?,?,'gate',1,'','','')`);
   surf.run('GitHub', 'github', 5);
   surf.run('.github', '.github', 6); // Basename 折叠行：指向 repo，但不许当交叉证据
-  const { auto } = scanEntityTidy(db);
+  const { auto } = await scanEntityTidy(db);
   assert.equal(auto.length, 0, '.dsh/--apply/.github 都不能凑成自动合组');
   db.close();
 });
@@ -245,7 +245,7 @@ test('只报规则收紧：单复数要精确，前缀要有分隔或数字收�
   ent.run('timers', 'timers', 'service', 1);
   ent.run('chat', 'chat', 'tool', 1);
   ent.run('chatroom', 'chatroom', 'tool', 1);
-  const { report } = scanEntityTidy(db);
+  const { report } = await scanEntityTidy(db);
   const pair = (a, b) => report.find((r) => (r.a.display === a && r.b.display === b) || (r.a.display === b && r.b.display === a));
   assert.equal(pair('cordis', 'cordis.patch.yml'), undefined, 'cordis vs cordis.patch.yml 不是单复数');
   assert.equal(pair('timer', 'timers')?.basis, 'plural', 'timer/timers 才是精确单复数');
@@ -260,7 +260,7 @@ test('版本剥壳与相似度：version / similar 都只进候选清单', async
   ent.run('python 3.12', 'python 3.12', 'tool', 1);
   ent.run('abcdefghij', 'abcdefghij', 'concept', 1);
   ent.run('abcdefghik', 'abcdefghik', 'concept', 1);
-  const { report, auto } = scanEntityTidy(db);
+  const { report, auto } = await scanEntityTidy(db);
   assert.equal(auto.length, 0);
   assert.equal(report.find((r) => r.a.display === 'python 3.11' && r.b.display === 'python 3.12')?.basis, 'version');
   assert.equal(report.find((r) => r.a.display === 'abcdefghij' && r.b.display === 'abcdefghik')?.basis, 'similar');
@@ -274,7 +274,7 @@ test('大小写/分隔符变体：折叠同名合成一组，历史 norm 写法�
   // 后续任何规则再撞同一对都必须跳过（union.find 相等）。
   ent.run('hugging-face', 'Hugging Face', 'org', 5);
   ent.run('hugging face', 'hugging face', 'org', 1);
-  const { auto } = scanEntityTidy(db);
+  const { auto } = await scanEntityTidy(db);
   assert.equal(auto.length, 1);
   assert.deepEqual(auto[0].entities.map((e) => e.id).sort((a, b) => a - b), [1, 2]);
   assert.ok(auto[0].basis.includes('fold_same'));
@@ -290,16 +290,16 @@ test('库缺表也扫得动：没有 entity_surface / memory_entity 时按空处
     status TEXT NOT NULL DEFAULT 'active', UNIQUE (norm));`);
   db.prepare('INSERT INTO entities(norm,display) VALUES (?,?)').run('a-b', 'a-b');
   db.prepare('INSERT INTO entities(norm,display) VALUES (?,?)').run('a_b', 'a_b');
-  const scan = scanEntityTidy(db);
+  const scan = await scanEntityTidy(db);
   assert.equal(scan.stats.surfaceRows, 0);
   assert.equal(scan.stats.autoGroups, 1, '实体表自己够判折叠同名');
-  const applied = applyEntityTidy(db, { plan: scan.auto });
+  const applied = await applyEntityTidy(db, { plan: scan.auto });
   assert.equal(applied.merged, 0);
   assert.equal(applied.skipped, 1, '缺 memory_entity 表时一条都落不了，记跳过不抛');
-  const pass = runEntityTidyPass(db, { apply: true });
+  const pass = await runEntityTidyPass(db, { apply: true });
   assert.ok(pass.applied, 'apply=true 时也要返回 applied 账');
   assert.equal(pass.applied.merged, 0);
-  const pass2 = runEntityTidyPass(db, { apply: false });
+  const pass2 = await runEntityTidyPass(db, { apply: false });
   assert.equal(pass2.applied, null, '默认只报不合');
   db.close();
 });
@@ -307,19 +307,19 @@ test('库缺表也扫得动：没有 entity_surface / memory_entity 时按空处
 test('apply 遇到不存在的 dst 只跳过；undo 支持指定 mergeId，库坏了返回 ok:false', async () => {
   const db = freshDb();
   seed(db);
-  const bad = applyEntityTidy(db, {
+  const bad = await applyEntityTidy(db, {
     plan: [{ dst: { id: 999 }, basis: ['fold_same'], planned: [{ src: 2, dst: 999 }] }],
   });
   assert.equal(bad.merged, 0);
   assert.equal(bad.skipped, 1);
 
-  const { auto } = scanEntityTidy(db);
-  applyEntityTidy(db, { plan: auto });
+  const { auto } = await scanEntityTidy(db);
+  await applyEntityTidy(db, { plan: auto });
   const mergeId = db.prepare('SELECT id FROM entity_merge ORDER BY id DESC LIMIT 1').get().id;
   db.exec('DROP TABLE entity_surface');
-  const failed = undoEntityMerge(db, { mergeId });
+  const failed = await undoEntityMerge(db, { mergeId });
   assert.equal(failed.ok, false, 'surface 表没了，undo 要回滚并报失败');
-  assert.equal(undoEntityMerge(db, { mergeId: 123456 }).reason, 'no_merge');
+  assert.equal((await undoEntityMerge(db, { mergeId: 123456 })).reason, 'no_merge');
   db.close();
 });
 
@@ -328,7 +328,7 @@ test('surface 自己就是实体本名时不算交叉证据（other.id === owner
   db.prepare('INSERT INTO entities(norm,display,etype,mem_count) VALUES (?,?,?,?)').run('github', 'GitHub', 'org', 9);
   db.prepare(`INSERT INTO entity_surface(surface,norm,entity_id,source,count,first_seen,last_seen,flag)
     VALUES ('GitHub','github',1,'gate',5,'','','')`).run();
-  const { auto } = scanEntityTidy(db);
+  const { auto } = await scanEntityTidy(db);
   assert.equal(auto.length, 0, '自己的 surface 不能把自己和另一个自己连起来');
   db.close();
 });
@@ -336,10 +336,10 @@ test('surface 自己就是实体本名时不算交叉证据（other.id === owner
 test('merge 落库中途失败：事务回滚、这一组记跳过，不抛给调度器', async () => {
   const db = freshDb();
   seed(db);
-  const { auto } = scanEntityTidy(db);
+  const { auto } = await scanEntityTidy(db);
   // 用触发器让「写撤销凭据」这一步炸掉：模拟落库中途失败（比缺表更靠后，能走到 catch）
   db.exec("CREATE TRIGGER boom BEFORE INSERT ON entity_merge BEGIN SELECT RAISE(ABORT, 'boom'); END;");
-  const out = applyEntityTidy(db, { plan: auto });
+  const out = await applyEntityTidy(db, { plan: auto });
   assert.equal(out.merged, 0);
   assert.equal(out.skipped, 1);
   const src = db.prepare('SELECT status FROM entities WHERE id=2').get();
@@ -352,9 +352,9 @@ test('merge 落库中途失败：事务回滚、这一组记跳过，不抛给�
 test('entity_merge 表缺失：apply 直接按跳过返回，不抛', async () => {
   const db = freshDb();
   seed(db);
-  const { auto } = scanEntityTidy(db);
+  const { auto } = await scanEntityTidy(db);
   db.exec('DROP TABLE entity_merge');
-  const out = applyEntityTidy(db, { plan: auto });
+  const out = await applyEntityTidy(db, { plan: auto });
   assert.equal(out.merged, 0);
   assert.equal(out.skipped, 1);
   const src = db.prepare('SELECT status FROM entities WHERE id=2').get();
@@ -369,7 +369,7 @@ test('数字间分隔符保护：Python-3.15.1 不折成 python3151，只报 ver
   ent.run('python-3.15.1', 'Python-3.15.1', 'tool', 2);
   db.prepare(`INSERT INTO entity_surface(surface,norm,entity_id,source,count,first_seen,last_seen,flag)
     VALUES ('Python 3.15.1','python',1,'gate',1,'','','')`).run();
-  const { auto, report } = scanEntityTidy(db);
+  const { auto, report } = await scanEntityTidy(db);
   assert.equal(auto.length, 0, '3.15.1 是版本号，抹掉分隔符合进去就再也分不开');
   const pair = report.find((r) => ['python', 'Python-3.15.1'].includes(r.a.display)
     && ['python', 'Python-3.15.1'].includes(r.b.display));
@@ -386,7 +386,7 @@ test('字段兜底：count/flag/display 为空或 NULL 也不炸', async () => {
   db.prepare("INSERT INTO entities(norm,display,etype,mem_count) VALUES ('---','---','unknown',0)").run();
   // count/flag/first_seen/last_seen 全走列默认值（只在 INSERT 里给必填列）
   db.prepare("INSERT INTO entity_surface(surface,norm,entity_id,source) VALUES ('a b','a b',1,'gate')").run();
-  const scan = scanEntityTidy(db);
+  const scan = await scanEntityTidy(db);
   assert.equal(scan.stats.autoGroups, 1);
   assert.equal(scan.stats.surfaceRows, 1);
   db.close();
@@ -397,8 +397,8 @@ test('字段兜底：count/flag/display 为空或 NULL 也不炸', async () => {
 test('按批撤回：undo-run 只撤指定 run_id，别批原地不动，重复撤报 no_merge', async () => {
   const db = freshDb();
   seed(db);
-  const a = scanEntityTidy(db);
-  const outA = applyEntityTidy(db, { plan: a.auto, runId: 'batch-a' });
+  const a = await scanEntityTidy(db);
+  const outA = await applyEntityTidy(db, { plan: a.auto, runId: 'batch-a' });
   assert.equal(outA.merged, 1);
   assert.equal(outA.pairs.length, 1, 'apply 要把合并对报给调用方');
   assert.ok(outA.pairs[0].mergeId > 0, '每对要带 entity_merge.id，撤回靠它');
@@ -408,30 +408,30 @@ test('按批撤回：undo-run 只撤指定 run_id，别批原地不动，重复�
   // 第二批：把 3/4 的 display 折成同名，再合一次，证明撤一批不会伤到另一批
   db.prepare("UPDATE entities SET display='homeassistant' WHERE id=3").run();
   db.prepare("UPDATE entities SET display='Home-Assistant' WHERE id=4").run();
-  const b = scanEntityTidy(db);
-  const outB = applyEntityTidy(db, { plan: b.auto, runId: 'batch-b' });
+  const b = await scanEntityTidy(db);
+  const outB = await applyEntityTidy(db, { plan: b.auto, runId: 'batch-b' });
   assert.equal(outB.merged, 1);
   // dst 按 memory_entity 真数选（两边都是 1 条时取 id 小的 3），所以这批是 4 → 3
   assert.equal(outB.pairs[0].src, 4);
   assert.equal(outB.pairs[0].dst, 3);
 
-  const undoA = undoEntityTidyRun(db, { runId: 'batch-a' });
+  const undoA = await undoEntityTidyRun(db, { runId: 'batch-a' });
   assert.equal(undoA.ok, true);
   assert.equal(undoA.undone, 1);
   assert.equal(undoA.mergeIds.length, 1);
   assert.equal(db.prepare('SELECT status FROM entities WHERE id=2').get().status, 'active');
   assert.equal(db.prepare('SELECT status FROM entities WHERE id=4').get().status, 'merged', 'batch-b 的合并不许被动');
-  assert.equal(undoEntityTidyRun(db, { runId: 'batch-a' }).reason, 'no_merge', '同一批撤完再撤要老实说没有');
-  assert.equal(undoEntityTidyRun(db, { runId: '' }).reason, 'run_id_required');
-  assert.equal(undoEntityTidyRun(db, { runId: 'batch-b' }).undone, 1);
+  assert.equal((await undoEntityTidyRun(db, { runId: 'batch-a' })).reason, 'no_merge', '同一批撤完再撤要老实说没有');
+  assert.equal((await undoEntityTidyRun(db, { runId: '' })).reason, 'run_id_required');
+  assert.equal((await undoEntityTidyRun(db, { runId: 'batch-b' })).undone, 1);
   db.close();
 });
 
 test('报告：写清本轮合并对、跳过候选、按批撤回命令与「不动正文」口径', async () => {
   const db = freshDb();
   seed(db);
-  const scan = scanEntityTidy(db);
-  const applied = applyEntityTidy(db, { plan: scan.auto, runId: 'sleep_2026-11-15', now: 1794700000000 });
+  const scan = await scanEntityTidy(db);
+  const applied = await applyEntityTidy(db, { plan: scan.auto, runId: 'sleep_2026-11-15', now: 1794700000000 });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-tidy-report-'));
   const file = path.join(dir, 'entity-tidy-report.md');
   const written = writeEntityTidyReport(file, { runId: 'sleep_2026-11-15', scan, applied, now: 1794700000000 });
@@ -449,7 +449,7 @@ test('报告：写清本轮合并对、跳过候选、按批撤回命令与「�
 test('runEntityTidyPass：apply=true 但 dryRun=true 时零写库（睡觉 dry-run 不许真合）', async () => {
   const db = freshDb();
   seed(db);
-  const pass = runEntityTidyPass(db, { apply: true, dryRun: true, runId: 'dry' });
+  const pass = await runEntityTidyPass(db, { apply: true, dryRun: true, runId: 'dry' });
   assert.equal(pass.applied, null);
   assert.equal(db.prepare('SELECT status FROM entities WHERE id=2').get().status, 'active');
   assert.equal(Number(db.prepare('SELECT count(*) AS n FROM entity_merge').get().n), 0);
@@ -512,7 +512,7 @@ function personPlan() {
 test('人物三表：合并搬 names/plays/identifiers，撞键按保留 dst、并 source 取高 confidence', async () => {
   const db = freshPersonDb();
   seedPerson(db);
-  const out = applyEntityTidy(db, { plan: personPlan(), runId: 'p1' });
+  const out = await applyEntityTidy(db, { plan: personPlan(), runId: 'p1' });
   assert.equal(out.merged, 1);
   const names = db.prepare('SELECT id,entity_id,norm FROM person_names ORDER BY id').all()
     .map((r) => `${r.id}|${r.entity_id}|${r.norm}`);
@@ -535,8 +535,8 @@ test('人物三表：合并搬 names/plays/identifiers，撞键按保留 dst、�
 test('人物三表：undo 按 evidence 快照把三表原样搬回，src 恢复独立行', async () => {
   const db = freshPersonDb();
   seedPerson(db);
-  applyEntityTidy(db, { plan: personPlan(), runId: 'p2' });
-  const undo = undoEntityMerge(db);
+  await applyEntityTidy(db, { plan: personPlan(), runId: 'p2' });
+  const undo = await undoEntityMerge(db);
   assert.equal(undo.ok, true);
   // 口径：只数「合并实际动过的行」（审计 P0-2）。dst 自己的名字行 501 合并没动过，
   // 不再 DELETE + INSERT OR REPLACE 重写，所以这里从快照行数 8 变成实际还原 7。
@@ -557,7 +557,7 @@ test('人物三表：undo 按 evidence 快照把三表原样搬回，src 恢复�
 test('人物三表：老库没有 person_* 时合并照旧，不因缺表跳过', async () => {
   const db = freshDb(); // 只有基础三表
   seed(db);
-  const out = applyEntityTidy(db, { plan: personPlan(), runId: 'p3' });
+  const out = await applyEntityTidy(db, { plan: personPlan(), runId: 'p3' });
   assert.equal(out.merged, 1, '缺人物表也要能合并 surface/mount');
   assert.equal(db.prepare('SELECT status FROM entities WHERE id=2').get().status, 'merged');
   db.close();
@@ -568,9 +568,9 @@ test('外层事务裹整批合并：调用方 BEGIN 后 apply/undo 走 SAVEPOINT
   seedPerson(db);
   db.exec('BEGIN IMMEDIATE');
   try {
-    const out = applyEntityTidy(db, { plan: personPlan(), runId: 'p4' });
+    const out = await applyEntityTidy(db, { plan: personPlan(), runId: 'p4' });
     assert.equal(out.merged, 1);
-    const undo = undoEntityMerge(db);
+    const undo = await undoEntityMerge(db);
     assert.equal(undo.ok, true);
     db.exec('COMMIT');
   } catch (error) {

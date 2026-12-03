@@ -664,7 +664,7 @@ export function rebuildMapFromStats(dbPath, { statsFile = '', mapFile = '', logg
 
 /* ---------- 主流程 ---------- */
 
-export function backfillPersonS3(dbPath, {
+export async function backfillPersonS3(dbPath, {
   kb = '', dryRun = false, mapFile = '', statsFile = '', logger = console.log,
 } = {}) {
   if (!fs.existsSync(dbPath)) throw new Error(`库不存在：${dbPath}`);
@@ -672,7 +672,7 @@ export function backfillPersonS3(dbPath, {
   const db = openDb(dbPath);
   db.exec('PRAGMA busy_timeout = 15000');
   try {
-    if (!hasPersonTables(db)) throw new Error('缺 person_* 三表：先跑 apply-person-schema.mjs --apply');
+    if (!(await hasPersonTables(db))) throw new Error('缺 person_* 三表：先跑 apply-person-schema.mjs --apply');
     // kb 在写事务之前读完并关连接：写锁里不再开第二个库（审计 P1 WAL）。
     const scan = scanSpeakers(kb);
     const beforeCounts = countsSnapshot(db);
@@ -708,7 +708,7 @@ export function backfillPersonS3(dbPath, {
         // 写锁内再核一遍：锁外快照可能已经过期（别的合并 / 人工改动）
         verifyPlanIdentity(db);
         const locked = buildPlan(db);
-        const out = applyEntityTidy(db, { plan: locked.groups.map(({ stats, ...g }) => g), runId, log: (l) => logger(l) });
+        const out = await applyEntityTidy(db, { plan: locked.groups.map(({ stats, ...g }) => g), runId, log: (l) => logger(l) });
         Object.assign(applied, {
           merged: out.merged, surfaceMoved: out.surfaceMoved, mountsMoved: out.mountsMoved,
           skipped: out.skipped, stale: out.stale, rows: out.rows, pairs: out.pairs,
@@ -822,7 +822,7 @@ async function main() {
     }
     return;
   }
-  backfillPersonS3(dbPath, { kb, dryRun, mapFile, statsFile });
+  await backfillPersonS3(dbPath, { kb, dryRun, mapFile, statsFile });
 }
 
 const isCli = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;

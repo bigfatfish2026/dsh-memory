@@ -197,7 +197,7 @@ function startCompactPool({ dryRun, db, writeLock = null }: { dryRun: boolean; d
         // fold_same / surface_cross 这两类名字层面确定同义的。
         // 合库/手工兜底仍可走 scripts/entity-tidy.mjs（先 dry-run，再 --apply，带备份与撤销凭据）。
         const tidyRunId = `sleep_${dayKey(new Date())}`;
-        const tidy = await runEntityTidyPass(db, {
+        const tidy = await runEntityTidyPass(store.backend ?? db, {
           apply: !dryRun && cfg.entityTidy?.apply === true,
           dryRun,
           runId: tidyRunId,

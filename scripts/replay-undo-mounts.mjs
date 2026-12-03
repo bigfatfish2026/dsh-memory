@@ -176,7 +176,7 @@ const newer = q(
 ).map((r) => Number(r.id));
 const undo = [];
 for (const id of [...newer, ...[...rows].reverse().map((r) => r.id)]) {
-  const out = undoEntityMerge(db, { mergeId: id });
+  const out = await undoEntityMerge(db, { mergeId: id });
   undo.push({ id, ...out, inRun: rows.some((r) => r.id === id) });
 }
 

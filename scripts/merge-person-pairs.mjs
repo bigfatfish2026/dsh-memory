@@ -79,13 +79,13 @@ function buildGroup(db, pair) {
   };
 }
 
-export function mergePersonPairs(dbPath, { apply = false, undoId = 0, logger = console.log } = {}) {
+export async function mergePersonPairs(dbPath, { apply = false, undoId = 0, logger = console.log } = {}) {
   if (!fs.existsSync(dbPath)) throw new Error(`库不存在：${dbPath}`);
   const db = openDb(dbPath);
   db.exec('PRAGMA busy_timeout = 15000');
   try {
     if (undoId) {
-      const out = undoEntityMerge(db, { mergeId: Number(undoId), log: (line) => logger(line) });
+      const out = await undoEntityMerge(db, { mergeId: Number(undoId), log: (line) => logger(line) });
       logger(JSON.stringify(out));
       return out;
     }
@@ -108,11 +108,11 @@ export function mergePersonPairs(dbPath, { apply = false, undoId = 0, logger = c
       return { merged: 0, groups: 0, pairs: [] };
     }
     if (!apply) {
-      const out = applyEntityTidy(db, { plan: plans, dryRun: true, runId: 'manual-person-pairs', log: (line) => logger(line) });
+      const out = await applyEntityTidy(db, { plan: plans, dryRun: true, runId: 'manual-person-pairs', log: (line) => logger(line) });
       logger(JSON.stringify({ dryRun: true, ...out }));
       return { dryRun: true, ...out };
     }
-    const out = applyEntityTidy(db, { plan: plans, runId: `manual_${new Date().toISOString().slice(0, 10)}`, log: (line) => logger(line) });
+    const out = await applyEntityTidy(db, { plan: plans, runId: `manual_${new Date().toISOString().slice(0, 10)}`, log: (line) => logger(line) });
     for (const p of out.pairs) logger(`[merge] 已合 mergeId=${p.mergeId} ${p.src} ${p.srcName} → ${p.dst} ${p.dstName}（surface ${p.surfaces} / mount ${p.mounts}）`);
     logger(JSON.stringify(out));
     return out;
@@ -126,7 +126,7 @@ async function main() {
   const argOf = (k, d) => (argv.includes(k) ? argv[argv.indexOf(k) + 1] : d);
   const dbPath = path.resolve(argOf('--db', resolveDbPath()));
   const undoId = argv.includes('--undo') ? Number(argOf('--undo', 0)) : 0;
-  mergePersonPairs(dbPath, { apply: argv.includes('--apply') && !undoId, undoId });
+  await mergePersonPairs(dbPath, { apply: argv.includes('--apply') && !undoId, undoId });
 }
 
 const isCli = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;

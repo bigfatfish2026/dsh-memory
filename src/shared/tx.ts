@@ -60,3 +60,44 @@ export function withNestedTransaction<D extends TransactionalDb, T>(db: D, name:
   if (!db.isTransaction) return withTransaction(db, fn);
   return withSavepoint(db, name, fn);
 }
+
+/**
+ * 异步后端的同一组事务入口：语义与上面三个同步版一一对应，SQL 全走 await backend.exec。
+ * 事务粒度由 backend.transaction 决定（sqlite 是 BEGIN IMMEDIATE，pg 是 READ COMMITTED）。
+ */
+export interface AsyncTransactionalBackend {
+  exec(sql: string): Promise<unknown>;
+  // 事务句柄的形状由具体后端决定；这里只借用「开事务」这件事。
+  transaction<T>(fn: (trx: any) => Promise<T>): Promise<T>;
+}
+
+/** 自己开一笔写事务。 */
+export async function withAsyncTransaction<B extends AsyncTransactionalBackend, T>(backend: B, fn: () => Promise<T>): Promise<T> {
+  return backend.transaction(async () => fn());
+}
+
+/** 在已有事务里开一个保存点；fn 抛错只回滚到保存点。 */
+export async function withAsyncSavepoint<B extends AsyncTransactionalBackend, T>(backend: B, name: unknown, fn: () => Promise<T>): Promise<T> {
+  const sp = String(name);
+  await backend.exec(`SAVEPOINT ${sp}`);
+  try {
+    const out = await fn();
+    await backend.exec(`RELEASE ${sp}`);
+    return out;
+  } catch (error) {
+    try { await backend.exec(`ROLLBACK TO ${sp}`); } catch { /* savepoint 自己没了由外层兜底 */ }
+    try { await backend.exec(`RELEASE ${sp}`); } catch { /* 同上 */ }
+    throw error;
+  }
+}
+
+/**
+ * 调用方已在事务里就开 SAVEPOINT，否则自己开一笔。
+ * `inTransaction` 由调用方用物理连接（syncDbOf().isTransaction）判——BackendAsync 契约里没有这个标志。
+ */
+export async function withNestedAsyncTransaction<B extends AsyncTransactionalBackend, T>(
+  backend: B, name: unknown, fn: () => Promise<T>, { inTransaction = false }: { inTransaction?: boolean } = {},
+): Promise<T> {
+  if (!inTransaction) return withAsyncTransaction(backend, fn);
+  return withAsyncSavepoint(backend, name, fn);
+}

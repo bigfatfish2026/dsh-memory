@@ -18,18 +18,15 @@
  *   - SQLite 的 PRAGMA 没有查询构造器，走 better-sqlite3 的 `.pragma()` 驱动 API；
  *     `exec(text)` 是契约里的 DDL 原语，字符串由调用方给，不在本文件拼方言。
  *
- * 仍是 TODO（文件末尾 `TODO` 与 stub 处都有原因）：
- *   - vectors.*：vec0 扩展 + `MATCH ... k = ?` 语法不在本票范围，留到向量票；
- *   - tidy.*：契约返回 `TidyStmts`（node:sqlite 预编译语句），异步 Kysely 无法伪装，
- *     要等 entity-tidy 一起改异步；
- *   - ensurePendingKinds：改 CHECK 约束必须重建表，Kysely schema builder 不支持，
- *     属迁移/自愈路径，保留 exec 原语待迁移层处理。
+ * 维护路径（tidy.*）的语句面也是异步的：`TidyStmt.all/get/run` 全返回 Promise，
+ * 与 sqlite-tidy / kysely-pg 同形；ensurePendingKinds 用 backend 原语做 12-step 重建。
+ * 这些 Kysely 构造器不覆盖的路由在本文件内部直接 prepare 驱动语句，不外泄给业务层。
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { backup as nodeSqliteBackup } from 'node:sqlite';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { Kysely, SqliteDialect } from 'kysely';
 import type { Generated, SqliteDatabase, Transaction } from 'kysely';
 import type {
@@ -41,6 +38,7 @@ import type { Row, VectorHit } from './types.js';
 import type { StoreDb } from './sql/types.js';
 import type { SqlValue } from './backend.js';
 import type { LedgerCounts, LedgerId, LedgerRow } from '../ledger.js';
+import type { PersonRestoreStmts, TidyStmt, TidyStmts } from '../entity-tidy.js';
 
 /** better-sqlite3 `Database` 在 Kysely 契约之外还要用的两三个方法。 */
 interface SqliteHandle extends SqliteDatabase {
@@ -401,24 +399,6 @@ const require = createRequire(import.meta.url);
 
 /** 一个客户端：Kysely 实例或事务句柄，查询构造器两者同形。 */
 type Client = Kysely<SqliteDb> | Transaction<SqliteDb>;
-
-function notImplemented(what: string): Promise<never> {
-  return Promise.reject(new Error(`not implemented: ${what}`));
-}
-
-/**
- * 未实现仓储的占位：所有未知属性都返回一个抛 not-implemented 的异步函数。
- * 标量属性（如 vectors.dim / vectors.rows）由 seed 提供，避免被当成函数。
- */
-function stubRepository<T extends object>(name: string, seed: Record<string, unknown> = {}): T {
-  return new Proxy(seed, {
-    get(target, prop) {
-      if (typeof prop === 'symbol') return Reflect.get(target, prop);
-      if (Object.prototype.hasOwnProperty.call(target, prop)) return (target as Record<string, unknown>)[prop];
-      return (..._args: unknown[]) => notImplemented(`${name}.${prop}`);
-    },
-  }) as T;
-}
 
 function countOf(value: unknown): number {
   const row = value as { n?: unknown; c?: unknown } | undefined;
@@ -2051,10 +2031,38 @@ export function createKyselySqliteBackend(options: CreateKyselySqliteOptions = {
         return false;
       }
     },
-    async ensurePendingKinds() {
-      // TODO: 改 kind 的 CHECK 约束必须重建表（ALTER ... RENAME / CREATE / INSERT SELECT / DROP），
-      // Kysely schema builder 没有改 CHECK 的能力；这里保持 false，等迁移层统一处理。
-      return false;
+    async ensurePendingKinds(wanted) {
+      // 改 kind 的 CHECK 约束必须 12-step 重建；Kysely schema builder 没有改 CHECK 的能力，
+      // 但 backend 的 tableSql / columnNames / exec / transaction 原语足够，SQL 与 sqlite-backend 同形。
+      let sql = '';
+      try { sql = String(await tableSql('pending_ops') || ''); } catch { return false; }
+      const missing = wanted.map(String).filter((k) => !sql.includes(`'${k}'`));
+      if (!sql || !missing.length) return true;
+      let nextSql = sql.replace('CHECK (kind IN (', `CHECK (kind IN (${missing.map((k) => `'${k}'`).join(',')},`);
+      if (nextSql === sql) return false;
+      const cols = await columnNames('pending_ops');
+      const hasChannel = cols.includes('channel');
+      if (!hasChannel) {
+        nextSql = nextSql.replace(/(\bkind\s+TEXT\s+NOT NULL)/i, "$1,\n  channel TEXT NOT NULL DEFAULT ''");
+        if (!nextSql.includes('channel TEXT')) return false;
+      }
+      try {
+        await transaction(async () => {
+          await exec('ALTER TABLE pending_ops RENAME TO pending_ops_old');
+          await exec(nextSql);
+          const target = 'id, kind, channel, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts';
+          const source = hasChannel
+            ? target
+            : "id, kind, '', dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts";
+          await exec(`INSERT INTO pending_ops(${target}) SELECT ${source} FROM pending_ops_old`);
+          await exec('DROP TABLE pending_ops_old');
+          await exec('CREATE INDEX IF NOT EXISTS idx_pending_due ON pending_ops(status, next_try_at, attempts)');
+          await exec('CREATE INDEX IF NOT EXISTS idx_pending_channel ON pending_ops(channel, status, next_try_at, attempts)');
+        });
+        return true;
+      } catch {
+        return false;
+      }
     },
     async pendingOpsOps({ channel = '', kinds = [], leaseMs = 600000, ensure = null }) {
       const chan = String(channel || '');
@@ -3226,6 +3234,252 @@ export function createKyselySqliteBackend(options: CreateKyselySqliteOptions = {
     return [...out.entries()].map(([id, similarity]) => ({ id, similarity }));
   }
 
+
+  // ---------------------------------------------------------------- tidy
+
+  /** 维护路径：一条预编译语句包成 TidyStmt；SQL 与 sqlite-tidy.ts 保持同形。 */
+  function tidyStmt(sql: string): TidyStmt {
+    const stmt = rawStmt(openHandle(), sql);
+    return {
+      async all(...params) {
+        return stmt.all(params) as Array<Record<string, SQLInputValue>>;
+      },
+      async get(...params) {
+        return stmt.get(params) as Record<string, SQLInputValue> | undefined;
+      },
+      async run(...params) {
+        const out = stmt.run(params);
+        return { changes: Number(out.changes) || 0, lastInsertRowid: Number(out.lastInsertRowid) || 0 };
+      },
+    };
+  }
+
+  async function tidyHasPersonTables(): Promise<boolean> {
+    return (await tableExists('person_identifiers'))
+      && (await tableExists('person_names'))
+      && (await tableExists('person_plays'));
+  }
+
+  async function applyTidyStatements(hasOrigin: boolean): Promise<{ stmts: TidyStmts | null; error: string }> {
+    const hasPerson = await tidyHasPersonTables();
+    const stmts: TidyStmts = { hasOrigin, hasPerson } as TidyStmts;
+    try {
+      stmts.selectMounts = tidyStmt(`SELECT memory_id, role, ts,
+          COALESCE(NULLIF(status, ''), 'active') AS status,
+          attrs, version, prev_memory_id${hasOrigin ? ", COALESCE(origin, '') AS origin" : ''}
+        FROM memory_entity WHERE entity_id=?`);
+      stmts.mountRow = tidyStmt('SELECT * FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
+      stmts.insertMount = tidyStmt(hasOrigin
+        ? `INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id, origin)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        : `INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+      stmts.moveSurfaces = tidyStmt('UPDATE entity_surface SET entity_id=? WHERE surface=? AND entity_id=?');
+      stmts.surfacesOf = tidyStmt('SELECT surface, norm FROM entity_surface WHERE entity_id=?');
+      stmts.deleteMount = tidyStmt('DELETE FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
+      stmts.mountOf = tidyStmt('SELECT 1 AS ok FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
+      stmts.entityOf = tidyStmt('SELECT id, display, status FROM entities WHERE id=?');
+      stmts.setStatus = tidyStmt('UPDATE entities SET status=?, last_seen=? WHERE id=?');
+      stmts.recalc = tidyStmt('UPDATE entities SET mem_count=(SELECT count(*) FROM memory_entity WHERE entity_id=?) WHERE id=?');
+      stmts.recordMerge = tidyStmt(`INSERT INTO entity_merge(src_entity, dst_entity, reason, evidence, run_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)`);
+      stmts.restoreSurface = tidyStmt('UPDATE entity_surface SET entity_id=? WHERE surface=? AND entity_id=?');
+      stmts.dropMount = tidyStmt('DELETE FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
+      stmts.earlierMount = tidyStmt(`SELECT 1 AS ok FROM entity_merge e, json_each(e.evidence, '$.mounts') j
+        WHERE e.id < ? AND e.undone_at = '' AND e.dst_entity = ?
+          AND j.value ->> '$.memory_id' = ? AND j.value ->> '$.role' = ? LIMIT 1`);
+    } catch (error) {
+      return { stmts: null, error: `memory_entity 读不了（${String((error as { message?: unknown })?.message || error)}）` };
+    }
+    try {
+      if (hasPerson) {
+        stmts.personNamesOf = tidyStmt('SELECT * FROM person_names WHERE entity_id=?');
+        stmts.personPlaysOf = tidyStmt('SELECT * FROM person_plays WHERE entity_id=?');
+        stmts.personIdentifiersOf = tidyStmt('SELECT * FROM person_identifiers WHERE entity_id=?');
+        stmts.movePersonNames = tidyStmt('UPDATE person_names SET entity_id=? WHERE entity_id=?');
+        stmts.movePersonIdentifier = tidyStmt('UPDATE person_identifiers SET entity_id=? WHERE id=?');
+        stmts.mergePersonIdentifier = tidyStmt('UPDATE person_identifiers SET source=?, confidence=? WHERE id=?');
+        stmts.dropPersonIdentifier = tidyStmt('DELETE FROM person_identifiers WHERE id=?');
+        stmts.movePersonPlay = tidyStmt('UPDATE person_plays SET entity_id=? WHERE id=?');
+        stmts.mergePersonPlay = tidyStmt('UPDATE person_plays SET source=?, confidence=? WHERE id=?');
+        stmts.dropPersonPlay = tidyStmt('DELETE FROM person_plays WHERE id=?');
+        stmts.personLeft = tidyStmt(`SELECT
+            (SELECT count(*) FROM person_names WHERE entity_id=?)
+          + (SELECT count(*) FROM person_plays WHERE entity_id=?)
+          + (SELECT count(*) FROM person_identifiers WHERE entity_id=?) AS n`);
+        const hasRel = await tableExists('person_relations');
+        const restore: PersonRestoreStmts = {
+          byId: {
+            names: tidyStmt('SELECT * FROM person_names WHERE id=?'),
+            plays: tidyStmt('SELECT * FROM person_plays WHERE id=?'),
+            identifiers: tidyStmt('SELECT * FROM person_identifiers WHERE id=?'),
+          },
+          setEntity: {
+            names: tidyStmt('UPDATE person_names SET entity_id=? WHERE id=? AND entity_id=?'),
+            plays: tidyStmt('UPDATE person_plays SET entity_id=? WHERE id=? AND entity_id=?'),
+            identifiers: tidyStmt('UPDATE person_identifiers SET entity_id=? WHERE id=? AND entity_id=?'),
+          },
+          setMerged: {
+            plays: tidyStmt('UPDATE person_plays SET source=?, confidence=? WHERE id=?'),
+            identifiers: tidyStmt('UPDATE person_identifiers SET source=?, confidence=? WHERE id=?'),
+          },
+          insert: {
+            names: tidyStmt(`INSERT INTO person_names
+              (id, entity_id, scope, norm, display, kind, evidence, confidence, first_seen, last_seen)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+            plays: tidyStmt(`INSERT INTO person_plays
+              (id, entity_id, camp_id, role_norm, role_disp, source, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+            identifiers: tidyStmt(`INSERT INTO person_identifiers
+              (id, entity_id, namespace, scope, key, source, confidence, valid_from, valid_to)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+          },
+          relation: hasRel ? {
+            byId: tidyStmt('SELECT * FROM person_relations WHERE id=?'),
+            setSrc: tidyStmt('UPDATE person_relations SET src_entity_id=? WHERE id=? AND src_entity_id=?'),
+            setDst: tidyStmt('UPDATE person_relations SET dst_entity_id=? WHERE id=? AND dst_entity_id=?'),
+            insert: tidyStmt(`INSERT INTO person_relations
+              (id, src_entity_id, dst_entity_id, dst_label, kind, direction, scope, source, confidence, evidence,
+               valid_from, valid_to, status, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+          } : null,
+        };
+        stmts.restorePerson = restore;
+        if (hasRel) {
+          stmts.personRelationsOf = tidyStmt('SELECT * FROM person_relations WHERE src_entity_id=? OR dst_entity_id=?');
+          stmts.updateRelEnds = tidyStmt('UPDATE person_relations SET src_entity_id=?, dst_entity_id=? WHERE id=?');
+          stmts.findLiveRel = tidyStmt(`SELECT * FROM person_relations
+            WHERE src_entity_id=? AND coalesce(dst_entity_id,-1)=coalesce(?,-1)
+              AND coalesce(dst_label,'')=coalesce(?,'') AND kind=? AND scope=?
+              AND valid_to='' AND status IN ('active','pending')`);
+          stmts.mergeRel = tidyStmt('UPDATE person_relations SET evidence=?, confidence=?, valid_from=?, source=?, updated_at=? WHERE id=?');
+          stmts.dropRel = tidyStmt('DELETE FROM person_relations WHERE id=?');
+          stmts.relLeft = tidyStmt('SELECT count(*) AS n FROM person_relations WHERE src_entity_id=? OR dst_entity_id=?');
+        }
+      }
+    } catch (error) {
+      return { stmts: null, error: `账本表不全（${String((error as { message?: unknown })?.message || error)}）` };
+    }
+    return { stmts, error: '' };
+  }
+
+  const tidy: TidyRepositoryAsync = {
+    async hasPersonTables() {
+      return tidyHasPersonTables();
+    },
+    async bumpSurfaceEpoch() {
+      try {
+        const row = rawStmt(openHandle(), "SELECT value FROM meta WHERE key='entity_surface_epoch'").get([]) as Row | undefined;
+        const epoch = Number(row?.value || 0) + 1;
+        rawStmt(openHandle(), "INSERT INTO meta(key,value) VALUES ('entity_surface_epoch',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .run([String(epoch)]);
+      } catch { /* 老库没有 meta 表：跳过 */ }
+    },
+    async surfaceRowsFull() {
+      try {
+        return rawStmt(openHandle(), 'SELECT surface, norm, entity_id, count, flag FROM entity_surface').all([]) as Row[];
+      } catch {
+        return [];
+      }
+    },
+    async personDomainRows() {
+      const all = (sql: string): Row[] => {
+        try { return rawStmt(openHandle(), sql).all([]) as Row[]; } catch { return []; }
+      };
+      return {
+        names: all('SELECT entity_id, scope FROM person_names WHERE entity_id IS NOT NULL'),
+        plays: all('SELECT entity_id, camp_id FROM person_plays'),
+        identifiers: all('SELECT entity_id, namespace, scope, key FROM person_identifiers'),
+      };
+    },
+    async personDomainOfEntity(id) {
+      try {
+        const scopes = new Set<string>();
+        const camps = new Set<string>();
+        const keys = new Set<string>();
+        for (const r of rawStmt(openHandle(), 'SELECT scope FROM person_names WHERE entity_id=?').all([Number(id)]) as Row[]) {
+          const scope = String(r.scope ?? '');
+          if (scope && scope !== 'global') scopes.add(scope);
+        }
+        for (const r of rawStmt(openHandle(), 'SELECT camp_id FROM person_plays WHERE entity_id=?').all([Number(id)]) as Row[]) {
+          const camp = String(r.camp_id ?? '');
+          if (camp) camps.add(camp);
+        }
+        for (const r of rawStmt(openHandle(), 'SELECT namespace, scope, key FROM person_identifiers WHERE entity_id=?').all([Number(id)]) as Row[]) {
+          keys.add(`${String(r.namespace)}|${String(r.scope)}|${String(r.key)}`);
+        }
+        return { scopes: [...scopes], camps: [...camps], keys: [...keys] };
+      } catch {
+        return null;
+      }
+    },
+    async activeEntityRows() {
+      return rawStmt(openHandle(), "SELECT id, norm, display, etype, mem_count FROM entities WHERE status='active' ORDER BY id").all([]) as Row[];
+    },
+    applyStatements(hasOrigin) {
+      return applyTidyStatements(hasOrigin);
+    },
+    async mergePairsAll() {
+      try {
+        return (rawStmt(openHandle(), 'SELECT src_entity, dst_entity FROM entity_merge').all([]) as Row[])
+          .map((r) => ({ src: Number(r.src_entity), dst: Number(r.dst_entity) }));
+      } catch {
+        return [];
+      }
+    },
+    async entityMergeRows() {
+      try {
+        return (rawStmt(openHandle(), 'SELECT src_entity, dst_entity FROM entity_merge').all([]) as Row[])
+          .map((r) => ({ src_entity: Number(r.src_entity), dst_entity: Number(r.dst_entity) }));
+      } catch {
+        return [];
+      }
+    },
+    async recalcMemCount(id) {
+      try {
+        rawStmt(openHandle(), 'UPDATE entities SET mem_count=(SELECT count(*) FROM memory_entity WHERE entity_id=?) WHERE id=?')
+          .run([Number(id), Number(id)]);
+      } catch { /* 表不在就算了 */ }
+    },
+    async mergeRowById(id = null) {
+      try {
+        return (id !== null && id !== undefined
+          ? rawStmt(openHandle(), "SELECT * FROM entity_merge WHERE id=? AND undone_at=''").get([Number(id)])
+          : rawStmt(openHandle(), "SELECT * FROM entity_merge WHERE undone_at='' ORDER BY id DESC LIMIT 1").get([])) as Row | undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    async newerMerge(id, src, dst) {
+      try {
+        const row = rawStmt(openHandle(), `SELECT id FROM entity_merge
+            WHERE undone_at='' AND id>? AND (src_entity IN (?,?) OR dst_entity IN (?,?))
+            ORDER BY id DESC LIMIT 1`).get([Number(id), Number(src), Number(dst), Number(src), Number(dst)]) as Row | undefined;
+        return row ? { id: Number(row.id) } : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    async mergeRowsByRun(runId) {
+      try {
+        return (rawStmt(openHandle(), "SELECT id FROM entity_merge WHERE run_id=? AND undone_at='' ORDER BY id DESC")
+          .all([String(runId)]) as Row[]).map((r) => ({ id: Number(r.id) }));
+      } catch {
+        return [];
+      }
+    },
+    async setEntityStatus(id, status, lastSeen) {
+      rawStmt(openHandle(), 'UPDATE entities SET status=?, last_seen=? WHERE id=?').run([String(status), String(lastSeen), Number(id)]);
+    },
+    async markMergeUndone(id, at) {
+      try {
+        return Number(rawStmt(openHandle(), "UPDATE entity_merge SET undone_at=? WHERE id=? AND undone_at=''")
+          .run([String(at), Number(id)]).changes) || 0;
+      } catch {
+        return 0;
+      }
+    },
+  };
+
   const vectors: VectorRepositoryAsync = {
     get dim() {
       try { ensureVec(); } catch { /* 扩展没装就按配置值报 */ }
@@ -3317,7 +3571,7 @@ export function createKyselySqliteBackend(options: CreateKyselySqliteOptions = {
     entities,
     people,
     queues,
-    tidy: stubRepository<TidyRepositoryAsync>('tidy'),
+    tidy,
     discards,
     vectors,
     vectorSearch(query, k, opts) {

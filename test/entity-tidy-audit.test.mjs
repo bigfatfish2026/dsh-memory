@@ -79,9 +79,9 @@ test('高-1 链式撤销：先撤更晚的那条，撤完不留重复挂载、�
   addMount(db, 'm_1', a);
   addMount(db, 'm_2', b);
 
-  const scanA = scanEntityTidy(db);
+  const scanA = await scanEntityTidy(db);
   assert.equal(scanA.auto.length, 1, '折叠同名先进自动合组');
-  const first = applyEntityTidy(db, { plan: scanA.auto, runId: 'run-a' });
+  const first = await applyEntityTidy(db, { plan: scanA.auto, runId: 'run-a' });
   assert.equal(first.merged, 1);
   const mergeA = first.pairs[0].mergeId;
   assert.equal(first.pairs[0].src, b);
@@ -92,30 +92,30 @@ test('高-1 链式撤销：先撤更晚的那条，撤完不留重复挂载、�
   addMount(db, 'm_3', c);
   addMount(db, 'm_4', c);
   addMount(db, 'm_5', c);
-  const scanB = scanEntityTidy(db);
+  const scanB = await scanEntityTidy(db);
   assert.equal(scanB.auto.length, 1);
-  const second = applyEntityTidy(db, { plan: scanB.auto, runId: 'run-b' });
+  const second = await applyEntityTidy(db, { plan: scanB.auto, runId: 'run-b' });
   assert.equal(second.merged, 1);
   const mergeB = second.pairs[0].mergeId;
   assert.equal(second.pairs[0].src, a);
   assert.equal(second.pairs[0].dst, c);
 
   // 先撤旧那条：拒绝，并指出挡路的是哪条
-  const blocked = undoEntityMerge(db, { mergeId: mergeA });
+  const blocked = await undoEntityMerge(db, { mergeId: mergeA });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.reason, 'undo_newer_first');
   assert.equal(blocked.blockingMergeId, mergeB);
   assert.equal(statusOf(db, b), 'merged', '拒绝时不许留半截状态');
   assert.deepEqual(surfacesOf(db, a), [], '拒绝时 surface 不许被搬走一半');
-  const runBlocked = undoEntityTidyRun(db, { runId: 'run-a' });
+  const runBlocked = await undoEntityTidyRun(db, { runId: 'run-a' });
   assert.equal(runBlocked.ok, false, '按批撤也一样先拒');
   assert.equal(runBlocked.undone, 0);
   assert.equal(runBlocked.reason, 'undo_newer_first');
 
   // 按 id DESC 撤：先撤新的，再撤旧的
-  assert.equal(undoEntityTidyRun(db, { runId: 'run-b' }).undone, 1);
+  assert.equal((await undoEntityTidyRun(db, { runId: 'run-b' })).undone, 1);
   assert.equal(statusOf(db, a), 'active');
-  const old = undoEntityMerge(db, { mergeId: mergeA });
+  const old = await undoEntityMerge(db, { mergeId: mergeA });
   assert.equal(old.ok, true);
   assert.equal(statusOf(db, b), 'active');
   assert.equal(statusOf(db, a), 'active');
@@ -134,14 +134,14 @@ test('高-2 evidence 快照进事务：实搬条数与快照不符时整步回�
   addSurface(db, 'delta_one', b);
   addMount(db, 'm_1', a);
   addMount(db, 'm_2', b);
-  const scan = scanEntityTidy(db);
+  const scan = await scanEntityTidy(db);
   assert.equal(scan.auto.length, 1);
 
   // 让 surface 那一行被静默跳过：实搬 0 行 ≠ 快照 1 行，整步回滚
   db.exec(`CREATE TRIGGER skip_surface BEFORE UPDATE ON entity_surface WHEN OLD.surface='delta_one'
     BEGIN SELECT RAISE(IGNORE); END;`);
   const logs = [];
-  const bad = applyEntityTidy(db, { plan: scan.auto, log: (l) => logs.push(String(l)) });
+  const bad = await applyEntityTidy(db, { plan: scan.auto, log: (l) => logs.push(String(l)) });
   assert.equal(bad.merged, 0);
   assert.equal(bad.skipped, 1);
   assert.ok(logs.some((l) => l.includes('surface 实搬')), '失败要留可 grep 的原因');
@@ -150,7 +150,7 @@ test('高-2 evidence 快照进事务：实搬条数与快照不符时整步回�
   assert.deepEqual(mountsOf(db, b), ['m_2'], '回滚后挂载原样留在 src');
   db.exec('DROP TRIGGER skip_surface');
 
-  const ok = applyEntityTidy(db, { plan: scan.auto, runId: 'snap' });
+  const ok = await applyEntityTidy(db, { plan: scan.auto, runId: 'snap' });
   assert.equal(ok.merged, 1);
   const evidence = JSON.parse(String(db.prepare('SELECT evidence FROM entity_merge').get().evidence));
   assert.deepEqual(evidence.surfaces.slice().sort(), surfacesOf(db, ok.pairs[0].dst).slice().sort(),
@@ -172,14 +172,14 @@ test('高-3 数字间分隔符保护：v1.2 不再被折成 v12 合掉，只报 
   const db = freshDb();
   addEntity(db, 'v1.2');
   addEntity(db, 'v12');
-  const { auto, report } = scanEntityTidy(db);
+  const { auto, report } = await scanEntityTidy(db);
   assert.equal(auto.length, 0, 'v1.2 和 v12 是两个版本，不许合成一个');
   const pair = report.find((r) => (r.a.display === 'v1.2' && r.b.display === 'v12')
     || (r.a.display === 'v12' && r.b.display === 'v1.2'));
   assert.equal(pair?.basis, 'version', '抹掉分隔符会撞名的对只进候选清单');
   // 点文件 vs 裸名（.dsh / dsh）折叠后同名，但这是「脏名字」，别混进版本候选里
   db.prepare('INSERT INTO entities(norm,display) VALUES (?,?)').run('.dsh', '.dsh');
-  const again = scanEntityTidy(db);
+  const again = await scanEntityTidy(db);
   assert.ok(!again.report.some((r) => [r.a.display, r.b.display].includes('.dsh')),
     '点文件撞名不进版本候选');
   db.close();
@@ -191,15 +191,15 @@ test('中-4 stale plan：src/dst 已不是 active 时跳过并计数，不硬合
   const b = addEntity(db, 'echo-one');
   addMount(db, 'm_1', a);
   addMount(db, 'm_2', b);
-  const scan = scanEntityTidy(db);
+  const scan = await scanEntityTidy(db);
   assert.equal(scan.auto.length, 1);
-  const first = applyEntityTidy(db, { plan: scan.auto, runId: 'r1' });
+  const first = await applyEntityTidy(db, { plan: scan.auto, runId: 'r1' });
   assert.equal(first.merged, 1);
   assert.equal(first.stale, 0);
 
   // 同一份计划再跑一遍：src 已经是 merged，必须记 stale 跳过
   const logs = [];
-  const again = applyEntityTidy(db, { plan: scan.auto, runId: 'r1', log: (l) => logs.push(String(l)) });
+  const again = await applyEntityTidy(db, { plan: scan.auto, runId: 'r1', log: (l) => logs.push(String(l)) });
   assert.equal(again.merged, 0);
   assert.equal(again.skipped, 1);
   assert.equal(again.stale, 1, 'stale_plan 要单独计数');
@@ -212,9 +212,9 @@ test('中-4 stale plan：src/dst 已不是 active 时跳过并计数，不硬合
   const q = addEntity(db2, 'foxtrot-one');
   addMount(db2, 'm_1', p);
   addMount(db2, 'm_2', q);
-  const plan2 = scanEntityTidy(db2).auto;
+  const plan2 = (await scanEntityTidy(db2)).auto;
   db2.prepare("UPDATE entities SET status='merged' WHERE id=?").run(p);
-  const staleDst = applyEntityTidy(db2, { plan: plan2 });
+  const staleDst = await applyEntityTidy(db2, { plan: plan2 });
   assert.equal(staleDst.merged, 0);
   assert.equal(staleDst.stale, 1);
   assert.equal(statusOf(db2, q), 'active', 'src 不许被半合');
@@ -229,14 +229,14 @@ test('中-5 撤销读写在同一个事务：undone_at 条件更新失手就回�
   addSurface(db, 'golf_one', b);
   addMount(db, 'm_1', a);
   addMount(db, 'm_2', b);
-  const scan = scanEntityTidy(db);
-  const applied = applyEntityTidy(db, { plan: scan.auto, runId: 'r' });
+  const scan = await scanEntityTidy(db);
+  const applied = await applyEntityTidy(db, { plan: scan.auto, runId: 'r' });
   const mergeId = applied.pairs[0].mergeId;
 
   // 模拟另一路在同一个事务窗口里先把这条撤了：触发器把 undone_at 抢着写掉
   db.exec(`CREATE TRIGGER rival BEFORE UPDATE ON entity_surface BEGIN
     UPDATE entity_merge SET undone_at='rival' WHERE undone_at=''; END;`);
-  const out = undoEntityMerge(db, { mergeId });
+  const out = await undoEntityMerge(db, { mergeId });
   assert.equal(out.ok, false);
   assert.equal(out.reason, 'already_undone');
   assert.equal(statusOf(db, b), 'merged', '整步回滚：src 还是 merged');
@@ -245,7 +245,7 @@ test('中-5 撤销读写在同一个事务：undone_at 条件更新失手就回�
     '回滚后凭据还是未撤销状态');
   db.exec('DROP TRIGGER rival');
 
-  const ok = undoEntityMerge(db, { mergeId });
+  const ok = await undoEntityMerge(db, { mergeId });
   assert.equal(ok.ok, true, '回滚之后还能正常撤');
   assert.equal(statusOf(db, b), 'active');
   db.close();
@@ -258,8 +258,8 @@ test('中-6 撤销回执报真实条数：已经不在 dst 上的行算 skipped'
   addSurface(db, 'hotel_one', b);
   addMount(db, 'm_1', a);
   addMount(db, 'm_2', b);
-  const scan = scanEntityTidy(db);
-  const applied = applyEntityTidy(db, { plan: scan.auto, runId: 'r' });
+  const scan = await scanEntityTidy(db);
+  const applied = await applyEntityTidy(db, { plan: scan.auto, runId: 'r' });
   const { src, dst } = applied.pairs[0];
 
   // 手工先把 evidence 里那两行挪回 src：undo 时它们已经不在 dst 上了
@@ -267,7 +267,7 @@ test('中-6 撤销回执报真实条数：已经不在 dst 上的行算 skipped'
   addMount(db, 'm_2', src);
   db.prepare('DELETE FROM memory_entity WHERE entity_id=? AND memory_id=?').run(dst, 'm_2');
 
-  const undo = undoEntityMerge(db);
+  const undo = await undoEntityMerge(db);
   assert.equal(undo.ok, true);
   assert.equal(undo.restored, 0, '一行都没搬回来');
   assert.equal(undo.skipped, 2, '两行都在别处，记 skipped，不许拿 evidence 条数充数');
@@ -286,7 +286,7 @@ test('中-11 surface_cross 必须双向成立：单链不传递，双向才合',
   const z = addEntity(db, 'Mike');
   addSurface(db, 'Lima', x); // x 的写法行叫 y 的名字（单向）
   addSurface(db, 'Mike', y); // y 的写法行叫 z 的名字（单向）
-  const oneWay = scanEntityTidy(db);
+  const oneWay = await scanEntityTidy(db);
   assert.equal(oneWay.auto.length, 0, '顺着单链会把 Kilo/Lima/Mike 串成一组合掉');
   assert.ok(oneWay.report.some((r) => r.basis === 'surface_cross'), '单向交叉要进候选清单给人看');
 
@@ -298,7 +298,7 @@ test('中-11 surface_cross 必须双向成立：单链不传递，双向才合',
   addMount(db2, 'm_3', q);
   addSurface(db2, 'Papa', p); // p 的写法行是 q 的名字
   addSurface(db2, 'Oscar', q); // q 的写法行是 p 的名字
-  const mutual = scanEntityTidy(db2);
+  const mutual = await scanEntityTidy(db2);
   assert.equal(mutual.auto.length, 1, '双向交叉才允许自动合');
   assert.deepEqual(mutual.auto[0].basis, ['surface_cross']);
   assert.equal(mutual.auto[0].dst.id, p, 'dst 按挂载真数选');
@@ -370,13 +370,13 @@ test('P0-1 撤回只撤本步差量：dst 原有挂载不丢、合后被删的�
   addMount(db, 'm_a_own', a);
   addMount(db, 'm_shared', b);
   addMount(db, 'm_only_src', b);
-  const scan = scanEntityTidy(db);
+  const scan = await scanEntityTidy(db);
   assert.equal(scan.auto.length, 1);
-  const applied = applyEntityTidy(db, { plan: scan.auto, runId: 'p01' });
+  const applied = await applyEntityTidy(db, { plan: scan.auto, runId: 'p01' });
   assert.equal(applied.merged, 1);
   assert.equal(applied.pairs[0].dst, a, 'dst 按挂载真数选 a');
   assert.deepEqual(mountsOf(db, a), ['m_a_own', 'm_only_src', 'm_shared'], '合后 dst 三条：原有两条 + 本步搬来的');
-  const undo = undoEntityMerge(db);
+  const undo = await undoEntityMerge(db);
   assert.equal(undo.ok, true);
   assert.deepEqual(mountsOf(db, a), ['m_a_own', 'm_shared'], 'dst 原有挂载不许被撤走');
   assert.deepEqual(mountsOf(db, b), ['m_only_src', 'm_shared'], 'src 侧合前两条都要回来');
@@ -388,11 +388,11 @@ test('P0-1 撤回只撤本步差量：dst 原有挂载不丢、合后被删的�
   addMount(db2, 'm_keep', p);
   addMount(db2, 'm_p_own', p);
   addMount(db2, 'm_del', q);
-  const applied2 = applyEntityTidy(db2, { plan: scanEntityTidy(db2).auto, runId: 'p01b' });
+  const applied2 = await applyEntityTidy(db2, { plan: (await scanEntityTidy(db2)).auto, runId: 'p01b' });
   assert.equal(applied2.merged, 1);
   const { mergeId } = applied2.pairs[0];
   db2.prepare("DELETE FROM memory_entity WHERE entity_id=? AND memory_id='m_del'").run(p);
-  const undo2 = undoEntityMerge(db2, { mergeId });
+  const undo2 = await undoEntityMerge(db2, { mergeId });
   assert.equal(undo2.ok, false, '证据漂移不许报成功');
   assert.match(String(undo2.reason), /mount/, '冲突原因要能看出是挂载');
   assert.deepEqual(mountsOf(db2, q), [], '已删的挂载不许复活到 src');
@@ -404,12 +404,12 @@ test('P0-1 撤回只撤本步差量：dst 原有挂载不丢、合后被删的�
 test('P0-2 撤回只还原合并动过的列：人工编辑保留；坏 evidence 拒撤不记已撤', async () => {
   const db = freshPersonDb();
   seedPersonPair(db);
-  applyEntityTidy(db, { plan: personPlan(), runId: 'p02' });
+  await applyEntityTidy(db, { plan: personPlan(), runId: 'p02' });
   const confOf = (id) => Number(db.prepare('SELECT confidence FROM person_names WHERE id=?').get(id).confidence);
   // 合后人工改：dst 行 501 的 confidence；src 行 502 的 confidence（合并只动过 entity_id）
   db.prepare('UPDATE person_names SET confidence=0.12 WHERE id=501').run();
   db.prepare('UPDATE person_names SET confidence=0.33 WHERE id=502').run();
-  const undo = undoEntityMerge(db);
+  const undo = await undoEntityMerge(db);
   assert.equal(undo.ok, true);
   assert.equal(confOf(501), 0.12, 'dst 行合后被人工改的 confidence 不许被快照覆盖');
   assert.equal(confOf(502), 0.33, 'src 行只还原 entity_id，不动人工改过的 confidence');
@@ -418,10 +418,10 @@ test('P0-2 撤回只还原合并动过的列：人工编辑保留；坏 evidence
   // 坏 evidence：结构读不出来时必须拒撤，不能报 ok 并记已撤
   const db2 = freshPersonDb();
   seedPersonPair(db2);
-  const ap = applyEntityTidy(db2, { plan: personPlan(), runId: 'p02b' });
+  const ap = await applyEntityTidy(db2, { plan: personPlan(), runId: 'p02b' });
   const mid = ap.pairs[0].mergeId;
   db2.prepare("UPDATE entity_merge SET evidence='{bad json' WHERE id=?").run(mid);
-  const bad = undoEntityMerge(db2, { mergeId: mid });
+  const bad = await undoEntityMerge(db2, { mergeId: mid });
   assert.equal(bad.ok, false, '坏 evidence 不能报成功');
   assert.match(String(bad.reason), /evidence/);
   assert.equal(String(db2.prepare('SELECT undone_at FROM entity_merge WHERE id=?').get(mid).undone_at), '', '拒撤不许记已撤');
@@ -442,18 +442,18 @@ test('P0-5 人物跨 scope 同名只报不合，同域证据才自动合（事�
   db.prepare(`INSERT INTO memory_entity(memory_id,entity_id,role,ts,status,origin)
     VALUES ('m_11',11,'about','','active','rule'),('m_12',12,'about','','active','rule')`).run();
 
-  const cross = scanEntityTidy(db);
+  const cross = await scanEntityTidy(db);
   assert.equal(cross.auto.length, 0, '两个人物只有各自团的名字，跨 scope 同名不许自动合');
   assert.ok(cross.report.some((r) => r.basis === 'person_scope'), '要进只报清单，不能凭空消失');
 
   // 同域证据（同一个团的名字）才允许自动合
   name.run(12, 'c:red', 'ab_c', 'ab_c', 'nickname', 0.8);
-  const same = scanEntityTidy(db);
+  const same = await scanEntityTidy(db);
   assert.equal(same.auto.length, 1, '共享 c:red 名字行，才允许合');
 
   // 事务内复核：scan 之后 c:red 证据被删，apply 要跳过而不是照旧合
   db.prepare("DELETE FROM person_names WHERE entity_id=12 AND scope='c:red'").run();
-  const stale = applyEntityTidy(db, { plan: same.auto, runId: 'p05' });
+  const stale = await applyEntityTidy(db, { plan: same.auto, runId: 'p05' });
   assert.equal(stale.merged, 0, '事务内 scope 证据变了要跳过');
   assert.equal(stale.stale, 1);
   db.close();

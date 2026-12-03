@@ -100,7 +100,7 @@ test('P0-4 错库：dst 的 norm 与清单期望不符就拒绝，库不动', as
   d.prepare("UPDATE entities SET norm='别人', display='别人' WHERE id=99").run();
   d.close();
   const before = Number(q(dbPath, 'SELECT count(*) AS n FROM entities WHERE status=?', 'active').n);
-  assert.throws(() => run(dbPath), /库不匹配|期望 norm/);
+  await assert.rejects(async () => run(dbPath), /库不匹配|期望 norm/);
   assert.equal(Number(q(dbPath, 'SELECT count(*) AS n FROM entities WHERE status=?', 'active').n), before);
   assert.equal(Number(q(dbPath, 'SELECT count(*) AS n FROM entity_merge').n), 0);
 });
@@ -111,7 +111,7 @@ test('P0-4 单步失败：整批回滚，不留半截', async () => {
   d.exec(`CREATE TRIGGER boom BEFORE UPDATE OF status ON entities WHEN OLD.id=138
           BEGIN SELECT RAISE(ABORT, 'injected'); END;`);
   d.close();
-  assert.throws(() => run(dbPath), /合并步|injected|失败/);
+  await assert.rejects(async () => run(dbPath), /合并步|injected|失败/);
   assert.equal(Number(q(dbPath, 'SELECT count(*) AS n FROM entity_merge').n), 0);
   assert.equal(Number(q(dbPath, 'SELECT count(*) AS n FROM entities WHERE status=?', 'merged').n), 0);
 });
@@ -124,7 +124,7 @@ test('P0-9 同团合法短名不被后缀规则硬删', async () => {
     (141, 'camp-x', '明', '明', 'speaker', 0.8);`);
   d.close();
   const kb = tmpKb(dir, [['camp-x', '小明|鱼鱼: 走。'], ['camp-x', '明|鱼鱼: 来。']]);
-  run(dbPath, { kb });
+  await run(dbPath, { kb });
   const roles = all(dbPath, "SELECT role_norm FROM person_plays WHERE entity_id=141 AND camp_id='camp-x' ORDER BY role_norm")
     .map((r) => String(r.role_norm));
   assert.deepEqual(roles, ['小明', '明']);
@@ -138,7 +138,7 @@ test('P0-9 只在 kb 里作为后缀出现的碎片仍删', async () => {
     (141, 'camp-y', '尔薇娅', '尔薇娅', 'speaker', 0.8);`);
   d.close();
   const kb = tmpKb(dir, [['camp-y', '西尔薇娅|鱼鱼: 走。']]);
-  const out = run(dbPath, { kb });
+  const out = await run(dbPath, { kb });
   assert.equal(Number(q(dbPath, "SELECT count(*) AS n FROM person_plays WHERE entity_id=141 AND camp_id='camp-y'").n), 1);
   assert.equal(out.extra.collapsed.removed, 1);
 });
@@ -147,7 +147,7 @@ test('P1 dry-run 不写默认 stats/map', async () => {
   const { dir, dbPath } = makeDb();
   const mapFile = path.join(dir, 'map.md');
   const statsFile = path.join(dir, 'stats.json');
-  run(dbPath, { dryRun: true, mapFile, statsFile });
+  await run(dbPath, { dryRun: true, mapFile, statsFile });
   assert.equal(fs.existsSync(mapFile), false);
   assert.equal(fs.existsSync(statsFile), false);
 });
@@ -156,7 +156,7 @@ test('P1 输出路径与库重合就拒绝', async () => {
   const { dbPath } = makeDb();
   const copy = `${dbPath}.copy`;
   fs.copyFileSync(dbPath, copy);
-  assert.throws(() => run(copy, { mapFile: copy }), /输出路径|库/);
+  await assert.rejects(async () => run(copy, { mapFile: copy }), /输出路径|库/);
   const d = new DatabaseSync(copy, { readOnly: true });
   assert.ok(d.prepare('PRAGMA integrity_check').get()?.integrity_check === 'ok');
   d.close();
@@ -164,10 +164,10 @@ test('P1 输出路径与库重合就拒绝', async () => {
 
 test('幂等：第二跑识别已执行，不报错也不重复合', async () => {
   const { dbPath } = makeDb();
-  const first = run(dbPath);
+  const first = await run(dbPath);
   assert.equal(first.applied.merged, 33);
   const counts1 = Number(q(dbPath, 'SELECT count(*) AS n FROM person_plays').n);
-  const second = run(dbPath);
+  const second = await run(dbPath);
   assert.equal(second.applied.merged, 0);
   assert.equal(second.applied.stale, 0, JSON.stringify(second.applied));
   assert.equal(Number(q(dbPath, 'SELECT count(*) AS n FROM person_plays').n), counts1);
@@ -175,7 +175,7 @@ test('幂等：第二跑识别已执行，不报错也不重复合', async () =>
 
 test('P1 备份可打开且行数与备份时刻一致', async () => {
   const { dbPath } = makeDb();
-  const out = run(dbPath);
+  const out = await run(dbPath);
   assert.ok(fs.existsSync(out.backup.path));
   const b = new DatabaseSync(out.backup.path, { readOnly: true });
   try {

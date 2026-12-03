@@ -7,7 +7,30 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Row } from './types.js';
 import type { TidyRepository } from './backend.js';
-import type { PersonRestoreStmts, TidyStmts } from '../entity-tidy.js';
+import type { PersonRestoreStmts, TidyStmt, TidyStmts } from '../entity-tidy.js';
+
+/** node:sqlite prepare 结果的最小结构；只在这里出现，业务层认 TidyStmt。 */
+type SyncStmt = {
+  all(...params: never[]): unknown[];
+  get(...params: never[]): unknown;
+  run(...params: never[]): { changes?: unknown; lastInsertRowid?: unknown };
+};
+
+/** 同步预编译语句包成 TidyStmt：同步桥把仓储方法 Promise 化后，语句面也必须是异步的。 */
+function asyncStmt(stmt: SyncStmt): TidyStmt {
+  return {
+    async all(...params) {
+      return stmt.all(...(params as never[])) as unknown as Array<Record<string, never>>;
+    },
+    async get(...params) {
+      return stmt.get(...(params as never[])) as unknown as Record<string, never> | undefined;
+    },
+    async run(...params) {
+      const out = stmt.run(...(params as never[]));
+      return { changes: Number(out.changes) || 0, lastInsertRowid: Number(out.lastInsertRowid) || 0 };
+    },
+  };
+}
 
 function tableExists(db: DatabaseSync, name: string): boolean {
   try {
@@ -18,38 +41,39 @@ function tableExists(db: DatabaseSync, name: string): boolean {
 }
 
 function personRestoreStatements(db: DatabaseSync): PersonRestoreStmts | null {
+  const st = (sql: string): TidyStmt => asyncStmt(db.prepare(sql));
   try {
     const hasRel = tableExists(db, 'person_relations');
     return {
       byId: {
-        names: db.prepare('SELECT * FROM person_names WHERE id=?'),
-        plays: db.prepare('SELECT * FROM person_plays WHERE id=?'),
-        identifiers: db.prepare('SELECT * FROM person_identifiers WHERE id=?'),
+        names: st('SELECT * FROM person_names WHERE id=?'),
+        plays: st('SELECT * FROM person_plays WHERE id=?'),
+        identifiers: st('SELECT * FROM person_identifiers WHERE id=?'),
       },
       setEntity: {
-        names: db.prepare('UPDATE person_names SET entity_id=? WHERE id=? AND entity_id=?'),
-        plays: db.prepare('UPDATE person_plays SET entity_id=? WHERE id=? AND entity_id=?'),
-        identifiers: db.prepare('UPDATE person_identifiers SET entity_id=? WHERE id=? AND entity_id=?'),
+        names: st('UPDATE person_names SET entity_id=? WHERE id=? AND entity_id=?'),
+        plays: st('UPDATE person_plays SET entity_id=? WHERE id=? AND entity_id=?'),
+        identifiers: st('UPDATE person_identifiers SET entity_id=? WHERE id=? AND entity_id=?'),
       },
       setMerged: {
-        plays: db.prepare('UPDATE person_plays SET source=?, confidence=? WHERE id=?'),
-        identifiers: db.prepare('UPDATE person_identifiers SET source=?, confidence=? WHERE id=?'),
+        plays: st('UPDATE person_plays SET source=?, confidence=? WHERE id=?'),
+        identifiers: st('UPDATE person_identifiers SET source=?, confidence=? WHERE id=?'),
       },
       insert: {
-        names: db.prepare(`INSERT INTO person_names
+        names: st(`INSERT INTO person_names
           (id, entity_id, scope, norm, display, kind, evidence, confidence, first_seen, last_seen)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-        plays: db.prepare(`INSERT INTO person_plays
+        plays: st(`INSERT INTO person_plays
           (id, entity_id, camp_id, role_norm, role_disp, source, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)`),
-        identifiers: db.prepare(`INSERT INTO person_identifiers
+        identifiers: st(`INSERT INTO person_identifiers
           (id, entity_id, namespace, scope, key, source, confidence, valid_from, valid_to)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       },
       relation: hasRel ? {
-        byId: db.prepare('SELECT * FROM person_relations WHERE id=?'),
-        setSrc: db.prepare('UPDATE person_relations SET src_entity_id=? WHERE id=? AND src_entity_id=?'),
-        setDst: db.prepare('UPDATE person_relations SET dst_entity_id=? WHERE id=? AND dst_entity_id=?'),
-        insert: db.prepare(`INSERT INTO person_relations
+        byId: st('SELECT * FROM person_relations WHERE id=?'),
+        setSrc: st('UPDATE person_relations SET src_entity_id=? WHERE id=? AND src_entity_id=?'),
+        setDst: st('UPDATE person_relations SET dst_entity_id=? WHERE id=? AND dst_entity_id=?'),
+        insert: st(`INSERT INTO person_relations
           (id, src_entity_id, dst_entity_id, dst_label, kind, direction, scope, source, confidence, evidence,
            valid_from, valid_to, status, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
@@ -120,63 +144,64 @@ export function createTidyRepository(connect: () => DatabaseSync): TidyRepositor
     },
     applyStatements(hasOrigin) {
       const d = db();
+      const st = (sql: string): TidyStmt => asyncStmt(d.prepare(sql));
       const hasPerson = this.hasPersonTables();
       const stmts: TidyStmts = { hasOrigin, hasPerson } as TidyStmts;
       try {
-        stmts.selectMounts = d.prepare(`SELECT memory_id, role, ts,
+        stmts.selectMounts = st(`SELECT memory_id, role, ts,
             COALESCE(NULLIF(status, ''), 'active') AS status,
             attrs, version, prev_memory_id${hasOrigin ? ", COALESCE(origin, '') AS origin" : ''}
           FROM memory_entity WHERE entity_id=?`);
-        stmts.mountRow = d.prepare('SELECT * FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
+        stmts.mountRow = st('SELECT * FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
       } catch (error) {
         return { stmts: null, error: `memory_entity 读不了（${String((error as { message?: unknown })?.message || error)}）` };
       }
       try {
         stmts.insertMount = hasOrigin
-          ? d.prepare(`INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id, origin)
+          ? st(`INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id, origin)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-          : d.prepare(`INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id)
+          : st(`INSERT OR IGNORE INTO memory_entity(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-        stmts.moveSurfaces = d.prepare('UPDATE entity_surface SET entity_id=? WHERE surface=? AND entity_id=?');
-        stmts.surfacesOf = d.prepare('SELECT surface, norm FROM entity_surface WHERE entity_id=?');
-        stmts.deleteMount = d.prepare('DELETE FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
-        stmts.mountOf = d.prepare('SELECT 1 AS ok FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
-        stmts.entityOf = d.prepare('SELECT id, display, status FROM entities WHERE id=?');
-        stmts.setStatus = d.prepare('UPDATE entities SET status=?, last_seen=? WHERE id=?');
-        stmts.recalc = d.prepare('UPDATE entities SET mem_count=(SELECT count(*) FROM memory_entity WHERE entity_id=?) WHERE id=?');
-        stmts.recordMerge = d.prepare(`INSERT INTO entity_merge(src_entity, dst_entity, reason, evidence, run_id, created_at)
+        stmts.moveSurfaces = st('UPDATE entity_surface SET entity_id=? WHERE surface=? AND entity_id=?');
+        stmts.surfacesOf = st('SELECT surface, norm FROM entity_surface WHERE entity_id=?');
+        stmts.deleteMount = st('DELETE FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
+        stmts.mountOf = st('SELECT 1 AS ok FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
+        stmts.entityOf = st('SELECT id, display, status FROM entities WHERE id=?');
+        stmts.setStatus = st('UPDATE entities SET status=?, last_seen=? WHERE id=?');
+        stmts.recalc = st('UPDATE entities SET mem_count=(SELECT count(*) FROM memory_entity WHERE entity_id=?) WHERE id=?');
+        stmts.recordMerge = st(`INSERT INTO entity_merge(src_entity, dst_entity, reason, evidence, run_id, created_at)
           VALUES (?, ?, ?, ?, ?, ?)`);
-        stmts.restoreSurface = d.prepare('UPDATE entity_surface SET entity_id=? WHERE surface=? AND entity_id=?');
-        stmts.dropMount = d.prepare('DELETE FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
-        stmts.earlierMount = d.prepare(`SELECT 1 AS ok FROM entity_merge e, json_each(e.evidence, '$.mounts') j
+        stmts.restoreSurface = st('UPDATE entity_surface SET entity_id=? WHERE surface=? AND entity_id=?');
+        stmts.dropMount = st('DELETE FROM memory_entity WHERE entity_id=? AND memory_id=? AND role=?');
+        stmts.earlierMount = st(`SELECT 1 AS ok FROM entity_merge e, json_each(e.evidence, '$.mounts') j
           WHERE e.id < ? AND e.undone_at = '' AND e.dst_entity = ?
             AND j.value ->> '$.memory_id' = ? AND j.value ->> '$.role' = ? LIMIT 1`);
         if (hasPerson) {
-          stmts.personNamesOf = d.prepare('SELECT * FROM person_names WHERE entity_id=?');
-          stmts.personPlaysOf = d.prepare('SELECT * FROM person_plays WHERE entity_id=?');
-          stmts.personIdentifiersOf = d.prepare('SELECT * FROM person_identifiers WHERE entity_id=?');
-          stmts.movePersonNames = d.prepare('UPDATE person_names SET entity_id=? WHERE entity_id=?');
-          stmts.movePersonIdentifier = d.prepare('UPDATE person_identifiers SET entity_id=? WHERE id=?');
-          stmts.mergePersonIdentifier = d.prepare('UPDATE person_identifiers SET source=?, confidence=? WHERE id=?');
-          stmts.dropPersonIdentifier = d.prepare('DELETE FROM person_identifiers WHERE id=?');
-          stmts.movePersonPlay = d.prepare('UPDATE person_plays SET entity_id=? WHERE id=?');
-          stmts.mergePersonPlay = d.prepare('UPDATE person_plays SET source=?, confidence=? WHERE id=?');
-          stmts.dropPersonPlay = d.prepare('DELETE FROM person_plays WHERE id=?');
-          stmts.personLeft = d.prepare(`SELECT
+          stmts.personNamesOf = st('SELECT * FROM person_names WHERE entity_id=?');
+          stmts.personPlaysOf = st('SELECT * FROM person_plays WHERE entity_id=?');
+          stmts.personIdentifiersOf = st('SELECT * FROM person_identifiers WHERE entity_id=?');
+          stmts.movePersonNames = st('UPDATE person_names SET entity_id=? WHERE entity_id=?');
+          stmts.movePersonIdentifier = st('UPDATE person_identifiers SET entity_id=? WHERE id=?');
+          stmts.mergePersonIdentifier = st('UPDATE person_identifiers SET source=?, confidence=? WHERE id=?');
+          stmts.dropPersonIdentifier = st('DELETE FROM person_identifiers WHERE id=?');
+          stmts.movePersonPlay = st('UPDATE person_plays SET entity_id=? WHERE id=?');
+          stmts.mergePersonPlay = st('UPDATE person_plays SET source=?, confidence=? WHERE id=?');
+          stmts.dropPersonPlay = st('DELETE FROM person_plays WHERE id=?');
+          stmts.personLeft = st(`SELECT
               (SELECT count(*) FROM person_names WHERE entity_id=?)
             + (SELECT count(*) FROM person_plays WHERE entity_id=?)
             + (SELECT count(*) FROM person_identifiers WHERE entity_id=?) AS n`);
           stmts.restorePerson = personRestoreStatements(d);
           if (tableExists(d, 'person_relations')) {
-            stmts.personRelationsOf = d.prepare('SELECT * FROM person_relations WHERE src_entity_id=? OR dst_entity_id=?');
-            stmts.updateRelEnds = d.prepare('UPDATE person_relations SET src_entity_id=?, dst_entity_id=? WHERE id=?');
-            stmts.findLiveRel = d.prepare(`SELECT * FROM person_relations
+            stmts.personRelationsOf = st('SELECT * FROM person_relations WHERE src_entity_id=? OR dst_entity_id=?');
+            stmts.updateRelEnds = st('UPDATE person_relations SET src_entity_id=?, dst_entity_id=? WHERE id=?');
+            stmts.findLiveRel = st(`SELECT * FROM person_relations
               WHERE src_entity_id=? AND coalesce(dst_entity_id,-1)=coalesce(?,-1)
                 AND coalesce(dst_label,'')=coalesce(?,'') AND kind=? AND scope=?
                 AND valid_to='' AND status IN ('active','pending')`);
-            stmts.mergeRel = d.prepare('UPDATE person_relations SET evidence=?, confidence=?, valid_from=?, source=?, updated_at=? WHERE id=?');
-            stmts.dropRel = d.prepare('DELETE FROM person_relations WHERE id=?');
-            stmts.relLeft = d.prepare('SELECT count(*) AS n FROM person_relations WHERE src_entity_id=? OR dst_entity_id=?');
+            stmts.mergeRel = st('UPDATE person_relations SET evidence=?, confidence=?, valid_from=?, source=?, updated_at=? WHERE id=?');
+            stmts.dropRel = st('DELETE FROM person_relations WHERE id=?');
+            stmts.relLeft = st('SELECT count(*) AS n FROM person_relations WHERE src_entity_id=? OR dst_entity_id=?');
           }
         }
       } catch (error) {

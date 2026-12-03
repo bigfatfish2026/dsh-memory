@@ -27,6 +27,7 @@ import { backendOf } from './store/sqlite-backend.js';
 import type { BackendTarget } from './store/backend-target.js';
 import { isWorkerSession } from './consolidate.js';
 import * as paths from './shared/paths.js';
+import { withAsyncSavepoint, withAsyncTransaction } from './shared/tx.js';
 import { extractEntities, judgeLinks } from './agents/entity.js';
 import type { EntityLink, ExtractedEntity } from './agents/entity.js';
 import {
@@ -143,24 +144,6 @@ export interface EntityQueueOnceResult {
 export interface QueueStoreLike {
   backend?: BackendAsync<StoreDb>;
   db?: () => DatabaseSync;
-}
-
-/** 事务/保存点：调用方给的是 BackendAsync，同步 SQL 全走 await backend.*。 */
-async function withBackendTransaction<T>(backend: BackendAsync<StoreDb>, fn: () => Promise<T>): Promise<T> {
-  return backend.transaction(async () => fn());
-}
-
-async function withBackendSavepoint<T>(backend: BackendAsync<StoreDb>, name: string, fn: () => Promise<T>): Promise<T> {
-  await backend.exec(`SAVEPOINT ${name}`);
-  try {
-    const out = await fn();
-    await backend.exec(`RELEASE ${name}`);
-    return out;
-  } catch (error) {
-    try { await backend.exec(`ROLLBACK TO ${name}`); } catch { /* savepoint 自己没了由外层兜底 */ }
-    try { await backend.exec(`RELEASE ${name}`); } catch { /* 同上 */ }
-    throw error;
-  }
 }
 
 /** setupEntityQueue 的返回面：tick / stats / dispose。 */
@@ -371,13 +354,13 @@ export async function consumeEntityBatch({ target, cfg, llm, log, now = Date.now
     roleActorsOf = null; // 老库没 person_plays：不拦，照旧建实体
   }
   try {
-    await withBackendTransaction(backend, async () => {
+    await withAsyncTransaction(backend, async () => {
       for (const it of items) {
         const entry = alive[it.i - 1];
         if (!entry) continue;
         const rowAt = Date.now();
         try {
-          await withBackendSavepoint(backend, 'entity_row', async () => {
+          await withAsyncSavepoint(backend, 'entity_row', async () => {
             const g = await gateEntityName({
               target,
               memoryId: entry.mem.id,
@@ -579,7 +562,7 @@ export async function consumeEntityBatch({ target, cfg, llm, log, now = Date.now
   // 只认 rel=supersedes；parallel / unrelated 不落边；模型给了候选外的 id 一律丢。
   let failedIds = new Set<LedgerId>();
   try {
-    await withBackendTransaction(backend, async () => {
+    await withAsyncTransaction(backend, async () => {
     if (linkTable && links.length) {
       for (const link of links) {
         if (link.rel !== 'supersedes') continue;

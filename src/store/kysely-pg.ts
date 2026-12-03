@@ -2,8 +2,8 @@
  * Kysely + pg 的纯异步后端（2026-12-03，t-mx7cwj5x-7zwy，重构第 6 步第 3 批）。
  *
  * 与 `kysely-sqlite.ts` 一一对齐：BackendAsync 的 11 个原语 + meta / memories / links /
- * entities / people / queues / discards / vectors 的全部方法；tidy 与 sqlite 版一样留
- * stub（契约返回 node:sqlite 预编译语句，等 entity-tidy 一起改异步）。
+ * entities / people / queues / discards / vectors / tidy 的全部方法；tidy 的语句面与
+ * sqlite 版同形（异步 TidyStmt），由本文件的 SQL 模板实现。
  *
  * 与旧 pg 方案的关系：`pg-backend.ts` / `pg-bridge.ts` / `pg-worker.ts` 是
  * DatabaseBackend（同步契约）的 worker 门面；本文件不引用、也不改它们，是同一台 pg 上
@@ -57,8 +57,8 @@
  * 已知限制：
  *   - vectors.dim / vectors.rows 是同步 getter，只能给缓存值：connect() 时从 meta 读 dim、
  *     从 vec_map 数 rows，之后每次写向量顺手更新；未 connect 前给 options.dim / 0。
- *   - tidy.* 仍是 stub（同 sqlite 版）；ensurePendingKinds 仍返回 false（pg 侧 CHECK 变更
- *     也要重建约束，留给迁移层）。
+ *   - tidy.* 与 sqlite 版同形（异步 TidyStmt），ensurePendingKinds 按 pg 口径只确认表在
+ *     （pg 侧 pending_ops 没有 sqlite 的 CHECK(kind IN ...)，新 kind 直接可写）。
  */
 import fs from 'node:fs';
 import pg from 'pg';
@@ -71,6 +71,7 @@ import type {
 } from './backend-async.js';
 import type { Row, VectorHit } from './types.js';
 import type { StoreDb } from './sql/types.js';
+import type { PersonRestoreStmts, TidyStmt, TidyStmts } from '../entity-tidy.js';
 import type { SqlValue } from './backend.js';
 import type { LedgerCounts, LedgerId, LedgerRow } from '../ledger.js';
 import { DEFAULT_PG_MIRROR, readPasswordFile } from './pg-mirror.js';
@@ -363,24 +364,6 @@ export interface CreateKyselyPgOptions {
 
 /** 一个客户端：Kysely 实例或事务句柄，查询构造器两者同形。 */
 type Client = Kysely<PgDb> | Transaction<PgDb>;
-
-function notImplemented(what: string): Promise<never> {
-  return Promise.reject(new Error(`not implemented: ${what}`));
-}
-
-/**
- * 未实现仓储的占位：所有未知属性都返回一个抛 not-implemented 的异步函数。
- * 标量属性（如 vectors.dim / vectors.rows）由 seed 提供，避免被当成函数。
- */
-function stubRepository<T extends object>(name: string, seed: Record<string, unknown> = {}): T {
-  return new Proxy(seed, {
-    get(target, prop) {
-      if (typeof prop === 'symbol') return Reflect.get(target, prop);
-      if (Object.prototype.hasOwnProperty.call(target, prop)) return (target as Record<string, unknown>)[prop];
-      return (..._args: unknown[]) => notImplemented(`${name}.${prop}`);
-    },
-  }) as T;
-}
 
 function countOf(value: unknown): number {
   const row = value as { n?: unknown; c?: unknown } | undefined;
@@ -2056,9 +2039,9 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
       }
     },
     async ensurePendingKinds() {
-      // TODO: 改 kind 的 CHECK 约束必须重建表（ALTER ... RENAME / CREATE / INSERT SELECT / DROP），
-      // Kysely schema builder 没有改 CHECK 的能力；这里保持 false，等迁移层统一处理。
-      return false;
+      // pg 侧 pending_ops 没有 sqlite 的 CHECK(kind IN ...)：表结构由迁移脚本一次性建好，
+      // 新 kind 直接可写，这里只需确认表在（与 pg-queues.ts 同口径）。
+      return this.hasIngestTables();
     },
     async pendingOpsOps({ channel = '', kinds = [], leaseMs = 600000, ensure = null }) {
       const chan = String(channel || '');
@@ -3190,6 +3173,283 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
     return rows.rows.map((row) => ({ id: String(row.id), similarity: 1 - Number(row.distance) }));
   }
 
+
+  // ---------------------------------------------------------------- tidy
+
+  /** schema 内表名；tidy 的 SQL 直接写文本，必须显式带 schema（外部注入池未必设 search_path）。 */
+  const tidyTable = (name: string): string => `"${settings.schema}"."${name}"`;
+
+  /** 把带 `?` 占位的 SQL 文本拆成 Kysely 参数化查询。 */
+  function bindQuery(text: string, params: unknown[]) {
+    const parts = text.split('?');
+    if (parts.length - 1 !== params.length) throw new Error(`tidy SQL 占位数 ${parts.length - 1} ≠ 参数 ${params.length}`);
+    let out = sql`${sql.raw(parts[0])}`;
+    for (let i = 0; i < params.length; i += 1) out = sql`${out}${params[i]}${sql.raw(parts[i + 1])}`;
+    return out;
+  }
+
+  /** 维护路径：一条参数化 SQL 包成 TidyStmt；与 sqlite 版同形的 all/get/run。 */
+  function tidyStmt(text: string): TidyStmt {
+    return {
+      async all(...params) {
+        const res = await bindQuery(text, params).execute(client());
+        return res.rows.map((row) => normalizeRow(row as Row)) as Array<Record<string, never>>;
+      },
+      async get(...params) {
+        const res = await bindQuery(text, params).execute(client());
+        return res.rows[0] ? normalizeRow(res.rows[0] as Row) as Record<string, never> : undefined;
+      },
+      async run(...params) {
+        const res = await bindQuery(text, params).execute(client());
+        const id = (res.rows[0] as { id?: unknown } | undefined)?.id as unknown;
+        return { changes: Number(res.numAffectedRows ?? 0) || 0, lastInsertRowid: Number(id) || 0 };
+      },
+    };
+  }
+
+  async function tidyHasPersonTables(): Promise<boolean> {
+    return (await tableExists('person_identifiers'))
+      && (await tableExists('person_names'))
+      && (await tableExists('person_plays'));
+  }
+
+  async function applyTidyStatements(hasOrigin: boolean): Promise<{ stmts: TidyStmts | null; error: string }> {
+    const hasPerson = await tidyHasPersonTables();
+    const stmts: TidyStmts = { hasOrigin, hasPerson } as TidyStmts;
+    try {
+      stmts.selectMounts = tidyStmt(`SELECT memory_id, role, ts,
+          COALESCE(NULLIF(status, ''), 'active') AS status,
+          attrs, version, prev_memory_id${hasOrigin ? ", COALESCE(origin, '') AS origin" : ''}
+        FROM ${tidyTable('memory_entity')} WHERE entity_id=?`);
+      stmts.mountRow = tidyStmt(`SELECT * FROM ${tidyTable('memory_entity')} WHERE entity_id=? AND memory_id=? AND role=?`);
+      stmts.insertMount = tidyStmt(hasOrigin
+        ? `INSERT INTO ${tidyTable('memory_entity')}(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id, origin)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`
+        : `INSERT INTO ${tidyTable('memory_entity')}(memory_id, entity_id, role, ts, status, attrs, version, prev_memory_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`);
+      stmts.moveSurfaces = tidyStmt(`UPDATE ${tidyTable('entity_surface')} SET entity_id=? WHERE surface=? AND entity_id=?`);
+      stmts.surfacesOf = tidyStmt(`SELECT surface, norm FROM ${tidyTable('entity_surface')} WHERE entity_id=?`);
+      stmts.deleteMount = tidyStmt(`DELETE FROM ${tidyTable('memory_entity')} WHERE entity_id=? AND memory_id=? AND role=?`);
+      stmts.mountOf = tidyStmt(`SELECT 1 AS ok FROM ${tidyTable('memory_entity')} WHERE entity_id=? AND memory_id=? AND role=?`);
+      stmts.entityOf = tidyStmt(`SELECT id, display, status FROM ${tidyTable('entities')} WHERE id=?`);
+      stmts.setStatus = tidyStmt(`UPDATE ${tidyTable('entities')} SET status=?, last_seen=? WHERE id=?`);
+      stmts.recalc = tidyStmt(`UPDATE ${tidyTable('entities')} SET mem_count=(SELECT count(*) FROM ${tidyTable('memory_entity')} WHERE entity_id=?) WHERE id=?`);
+      // pg 侧 entity_merge 的 sequence 与镜像写入的显式 id 不同步（pg-runtime 一直用 max(id)+1），
+      // 这里沿用同一口径，别吃 sequence 的 duplicate key。
+      stmts.recordMerge = tidyStmt(`INSERT INTO ${tidyTable('entity_merge')}(id, src_entity, dst_entity, reason, evidence, run_id, created_at)
+        VALUES ((SELECT coalesce(max(id),0)+1 FROM ${tidyTable('entity_merge')}), ?, ?, ?, ?, ?, ?) RETURNING id`);
+      stmts.restoreSurface = tidyStmt(`UPDATE ${tidyTable('entity_surface')} SET entity_id=? WHERE surface=? AND entity_id=?`);
+      stmts.dropMount = tidyStmt(`DELETE FROM ${tidyTable('memory_entity')} WHERE entity_id=? AND memory_id=? AND role=?`);
+      stmts.earlierMount = tidyStmt(`SELECT 1 AS ok FROM ${tidyTable('entity_merge')} e,
+          jsonb_array_elements(CASE WHEN pg_input_is_valid(e.evidence, 'jsonb')
+            THEN e.evidence::jsonb ELSE '[]'::jsonb END) AS j(value)
+        WHERE e.id < ? AND e.undone_at = '' AND e.dst_entity = ?
+          AND (j.value ->> 'memory_id') = ? AND (j.value ->> 'role') = ? LIMIT 1`);
+    } catch (error) {
+      return { stmts: null, error: `memory_entity 读不了（${String((error as { message?: unknown })?.message || error)}）` };
+    }
+    try {
+      if (hasPerson) {
+        stmts.personNamesOf = tidyStmt(`SELECT * FROM ${tidyTable('person_names')} WHERE entity_id=?`);
+        stmts.personPlaysOf = tidyStmt(`SELECT * FROM ${tidyTable('person_plays')} WHERE entity_id=?`);
+        stmts.personIdentifiersOf = tidyStmt(`SELECT * FROM ${tidyTable('person_identifiers')} WHERE entity_id=?`);
+        stmts.movePersonNames = tidyStmt(`UPDATE ${tidyTable('person_names')} SET entity_id=? WHERE entity_id=?`);
+        stmts.movePersonIdentifier = tidyStmt(`UPDATE ${tidyTable('person_identifiers')} SET entity_id=? WHERE id=?`);
+        stmts.mergePersonIdentifier = tidyStmt(`UPDATE ${tidyTable('person_identifiers')} SET source=?, confidence=? WHERE id=?`);
+        stmts.dropPersonIdentifier = tidyStmt(`DELETE FROM ${tidyTable('person_identifiers')} WHERE id=?`);
+        stmts.movePersonPlay = tidyStmt(`UPDATE ${tidyTable('person_plays')} SET entity_id=? WHERE id=?`);
+        stmts.mergePersonPlay = tidyStmt(`UPDATE ${tidyTable('person_plays')} SET source=?, confidence=? WHERE id=?`);
+        stmts.dropPersonPlay = tidyStmt(`DELETE FROM ${tidyTable('person_plays')} WHERE id=?`);
+        stmts.personLeft = tidyStmt(`SELECT
+            (SELECT count(*) FROM ${tidyTable('person_names')} WHERE entity_id=?)
+          + (SELECT count(*) FROM ${tidyTable('person_plays')} WHERE entity_id=?)
+          + (SELECT count(*) FROM ${tidyTable('person_identifiers')} WHERE entity_id=?) AS n`);
+        const hasRel = await tableExists('person_relations');
+        const restore: PersonRestoreStmts = {
+          byId: {
+            names: tidyStmt(`SELECT * FROM ${tidyTable('person_names')} WHERE id=?`),
+            plays: tidyStmt(`SELECT * FROM ${tidyTable('person_plays')} WHERE id=?`),
+            identifiers: tidyStmt(`SELECT * FROM ${tidyTable('person_identifiers')} WHERE id=?`),
+          },
+          setEntity: {
+            names: tidyStmt(`UPDATE ${tidyTable('person_names')} SET entity_id=? WHERE id=? AND entity_id=?`),
+            plays: tidyStmt(`UPDATE ${tidyTable('person_plays')} SET entity_id=? WHERE id=? AND entity_id=?`),
+            identifiers: tidyStmt(`UPDATE ${tidyTable('person_identifiers')} SET entity_id=? WHERE id=? AND entity_id=?`),
+          },
+          setMerged: {
+            plays: tidyStmt(`UPDATE ${tidyTable('person_plays')} SET source=?, confidence=? WHERE id=?`),
+            identifiers: tidyStmt(`UPDATE ${tidyTable('person_identifiers')} SET source=?, confidence=? WHERE id=?`),
+          },
+          insert: {
+            names: tidyStmt(`INSERT INTO ${tidyTable('person_names')}
+              (id, entity_id, scope, norm, display, kind, evidence, confidence, first_seen, last_seen)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+            plays: tidyStmt(`INSERT INTO ${tidyTable('person_plays')}
+              (id, entity_id, camp_id, role_norm, role_disp, source, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+            identifiers: tidyStmt(`INSERT INTO ${tidyTable('person_identifiers')}
+              (id, entity_id, namespace, scope, key, source, confidence, valid_from, valid_to)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+          },
+          relation: hasRel ? {
+            byId: tidyStmt(`SELECT * FROM ${tidyTable('person_relations')} WHERE id=?`),
+            setSrc: tidyStmt(`UPDATE ${tidyTable('person_relations')} SET src_entity_id=? WHERE id=? AND src_entity_id=?`),
+            setDst: tidyStmt(`UPDATE ${tidyTable('person_relations')} SET dst_entity_id=? WHERE id=? AND dst_entity_id=?`),
+            insert: tidyStmt(`INSERT INTO ${tidyTable('person_relations')}
+              (id, src_entity_id, dst_entity_id, dst_label, kind, direction, scope, source, confidence, evidence,
+               valid_from, valid_to, status, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+          } : null,
+        };
+        stmts.restorePerson = restore;
+        if (hasRel) {
+          stmts.personRelationsOf = tidyStmt(`SELECT * FROM ${tidyTable('person_relations')} WHERE src_entity_id=? OR dst_entity_id=?`);
+          stmts.updateRelEnds = tidyStmt(`UPDATE ${tidyTable('person_relations')} SET src_entity_id=?, dst_entity_id=? WHERE id=?`);
+          stmts.findLiveRel = tidyStmt(`SELECT * FROM ${tidyTable('person_relations')}
+            WHERE src_entity_id=? AND coalesce(dst_entity_id,-1)=coalesce(?::int,-1)
+              AND coalesce(dst_label,'')=coalesce(?::text,'') AND kind=? AND scope=?
+              AND valid_to='' AND status IN ('active','pending')`);
+          stmts.mergeRel = tidyStmt(`UPDATE ${tidyTable('person_relations')} SET evidence=?, confidence=?, valid_from=?, source=?, updated_at=? WHERE id=?`);
+          stmts.dropRel = tidyStmt(`DELETE FROM ${tidyTable('person_relations')} WHERE id=?`);
+          stmts.relLeft = tidyStmt(`SELECT count(*) AS n FROM ${tidyTable('person_relations')} WHERE src_entity_id=? OR dst_entity_id=?`);
+        }
+      }
+    } catch (error) {
+      return { stmts: null, error: `账本表不全（${String((error as { message?: unknown })?.message || error)}）` };
+    }
+    return { stmts, error: '' };
+  }
+
+  const tidy: TidyRepositoryAsync = {
+    async hasPersonTables() {
+      return tidyHasPersonTables();
+    },
+    async bumpSurfaceEpoch() {
+      try {
+        const row = await sql<{ value: unknown }>`SELECT "value" FROM ${tableRef('meta')} WHERE "key" = 'entity_surface_epoch'`.execute(client());
+        const epoch = Number(row.rows[0]?.value || 0) + 1;
+        await sql`INSERT INTO ${tableRef('meta')}("key","value") VALUES ('entity_surface_epoch', ${String(epoch)})
+          ON CONFLICT("key") DO UPDATE SET "value" = excluded."value"`.execute(client());
+      } catch { /* 老库没有 meta 表：跳过 */ }
+    },
+    async surfaceRowsFull() {
+      try {
+        const res = await sql<Row>`SELECT surface, norm, entity_id, count, flag FROM ${tableRef('entity_surface')}`.execute(client());
+        return res.rows.map(normalizeRow);
+      } catch {
+        return [];
+      }
+    },
+    async personDomainRows() {
+      const all = async (text: string): Promise<Row[]> => {
+        try {
+          return (await bindQuery(text, []).execute(client())).rows.map((row) => normalizeRow(row as Row));
+        } catch { return []; }
+      };
+      return {
+        names: await all(`SELECT entity_id, scope FROM ${tidyTable('person_names')} WHERE entity_id IS NOT NULL`),
+        plays: await all(`SELECT entity_id, camp_id FROM ${tidyTable('person_plays')}`),
+        identifiers: await all(`SELECT entity_id, namespace, scope, key FROM ${tidyTable('person_identifiers')}`),
+      };
+    },
+    async personDomainOfEntity(id) {
+      try {
+        const scopes = new Set<string>();
+        const camps = new Set<string>();
+        const keys = new Set<string>();
+        for (const r of (await bindQuery(`SELECT scope FROM ${tidyTable('person_names')} WHERE entity_id=?`, [Number(id)]).execute(client())).rows as Row[]) {
+          const scope = String(r.scope ?? '');
+          if (scope && scope !== 'global') scopes.add(scope);
+        }
+        for (const r of (await bindQuery(`SELECT camp_id FROM ${tidyTable('person_plays')} WHERE entity_id=?`, [Number(id)]).execute(client())).rows as Row[]) {
+          const camp = String(r.camp_id ?? '');
+          if (camp) camps.add(camp);
+        }
+        for (const r of (await bindQuery(`SELECT namespace, scope, key FROM ${tidyTable('person_identifiers')} WHERE entity_id=?`, [Number(id)]).execute(client())).rows as Row[]) {
+          keys.add(`${String(r.namespace)}|${String(r.scope)}|${String(r.key)}`);
+        }
+        return { scopes: [...scopes], camps: [...camps], keys: [...keys] };
+      } catch {
+        return null;
+      }
+    },
+    async activeEntityRows() {
+      const res = await sql<Row>`SELECT id, norm, display, etype, mem_count FROM ${tableRef('entities')}
+        WHERE status = 'active' ORDER BY id`.execute(client());
+      return res.rows.map(normalizeRow);
+    },
+    applyStatements(hasOrigin) {
+      return applyTidyStatements(hasOrigin);
+    },
+    async mergePairsAll() {
+      try {
+        const res = await sql<Row>`SELECT src_entity, dst_entity FROM ${tableRef('entity_merge')}`.execute(client());
+        return res.rows.map((r) => ({ src: Number(r.src_entity), dst: Number(r.dst_entity) }));
+      } catch {
+        return [];
+      }
+    },
+    async entityMergeRows() {
+      try {
+        const res = await sql<Row>`SELECT src_entity, dst_entity FROM ${tableRef('entity_merge')}`.execute(client());
+        return res.rows.map((r) => ({ src_entity: Number(r.src_entity), dst_entity: Number(r.dst_entity) }));
+      } catch {
+        return [];
+      }
+    },
+    async recalcMemCount(id) {
+      try {
+        await bindQuery(`UPDATE ${tidyTable('entities')}
+          SET mem_count=(SELECT count(*) FROM ${tidyTable('memory_entity')} WHERE entity_id=?) WHERE id=?`,
+        [Number(id), Number(id)]).execute(client());
+      } catch { /* 表不在就算了 */ }
+    },
+    async mergeRowById(id = null) {
+      try {
+        const res = await bindQuery(id !== null && id !== undefined
+          ? `SELECT * FROM ${tidyTable('entity_merge')} WHERE id=? AND undone_at=''`
+          : `SELECT * FROM ${tidyTable('entity_merge')} WHERE undone_at='' ORDER BY id DESC LIMIT 1`,
+        id !== null && id !== undefined ? [Number(id)] : []).execute(client());
+        return res.rows[0] ? normalizeRow(res.rows[0] as Row) : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    async newerMerge(id, src, dst) {
+      try {
+        const res = await bindQuery(`SELECT id FROM ${tidyTable('entity_merge')}
+            WHERE undone_at='' AND id>? AND (src_entity IN (?,?) OR dst_entity IN (?,?))
+            ORDER BY id DESC LIMIT 1`,
+        [Number(id), Number(src), Number(dst), Number(src), Number(dst)]).execute(client());
+        const row = res.rows[0] as Row | undefined;
+        return row ? { id: Number(row.id) } : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    async mergeRowsByRun(runId) {
+      try {
+        const res = await bindQuery(`SELECT id FROM ${tidyTable('entity_merge')}
+          WHERE run_id=? AND undone_at='' ORDER BY id DESC`, [String(runId)]).execute(client());
+        return (res.rows as Row[]).map((r) => ({ id: Number(r.id) }));
+      } catch {
+        return [];
+      }
+    },
+    async setEntityStatus(id, status, lastSeen) {
+      await bindQuery(`UPDATE ${tidyTable('entities')} SET status=?, last_seen=? WHERE id=?`,
+        [String(status), String(lastSeen), Number(id)]).execute(client());
+    },
+    async markMergeUndone(id, at) {
+      try {
+        const res = await bindQuery(`UPDATE ${tidyTable('entity_merge')} SET undone_at=? WHERE id=? AND undone_at=''`,
+          [String(at), Number(id)]).execute(client());
+        return Number(res.numAffectedRows ?? 0) || 0;
+      } catch {
+        return 0;
+      }
+    },
+  };
+
   const vectors: VectorRepositoryAsync = {
     // 同步 getter 只能给缓存：connect() 读一次，写向量时顺手更新（见文件头「已知限制」）。
     get dim() { return vecDim; },
@@ -3271,7 +3531,7 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
     entities,
     people,
     queues,
-    tidy: stubRepository<TidyRepositoryAsync>('tidy'),
+    tidy,
     discards,
     vectors,
     vectorSearch(query, k, opts) {
