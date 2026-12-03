@@ -11,8 +11,9 @@
  */
 
 import type { MemoryRecord } from './store/types.js';
+import { DEFAULT_CLUSTER_MAX_SIZE } from './sleep/constants.js';
 
-/** 聚类选项：maxSize 不限（<=0）就交给 token 预算切。 */
+/** 聚类选项：maxSize 缺省 30（<=0 显式表示不限，交给 token 预算切）。 */
 export interface ClusterOptions {
   maxSize?: number;
   nearDup?: number;
@@ -79,8 +80,11 @@ function makeUnion(): UnionFind {
  * @returns {Array<Array>}    批次，每批 1..maxSize 条
  */
 export function clusterForSleep(items: MemoryRecord[], vecOf: VecView, opts: ClusterOptions = {}): MemoryRecord[][] {
-  // 2026-11-14：不再按条数封顶。不传/<=0 = 不限，切批交给 token 预算。
-  const maxSize = Number(opts.maxSize) > 0 ? Number(opts.maxSize) : Infinity;
+  // 2026-12-03（t-mx7ijtl9-e9qx）：不传时回到 30 的硬上限（与 similar-graph 同口径）；
+  // 显式 0/负数仍表示不限，留作回滚口子。
+  const maxSize = opts.maxSize === undefined || opts.maxSize === null
+    ? DEFAULT_CLUSTER_MAX_SIZE
+    : (Number(opts.maxSize) > 0 ? Number(opts.maxSize) : Infinity);
   const nearDup = Number(opts.nearDup) || 0.9;
   const list = Array.isArray(items) ? items.slice() : [];
   if (list.length <= MIN_SIZE) return list.length ? [list] : [];

@@ -30,6 +30,8 @@
  */
 import { digestParts, sha1Hex } from './fingerprint.js';
 import { trimOrganizeCache } from './organize-cache.js';
+import { chunkBySize, clusterCapOf } from './sleep/batching.js';
+import { DEFAULT_CLUSTER_MAX_SIZE } from './sleep/constants.js';
 import type { CacheValue, OrganizeCacheConfig } from './organize-cache.js';
 import type { SleepStateStore } from './sleep-state.js';
 
@@ -155,31 +157,56 @@ export function pairReviewed(
   return false;
 }
 
-/** 收缩结果：送审成员 + 被摘掉的已审成员 + 变化项 / 邻居明细（日志用）。 */
+/** 收缩结果：送审成员 + 被摘掉的已审成员 + 变化项 / 邻居明细（日志/测试用）。 */
 export interface ReviewShrink {
   cluster: ReviewItem[];
   skipped: ReviewItem[];
   changed: ReviewItem[];
   neighbors: ReviewItem[];
+  /** 本轮 pairReviewed 实际调用次数（测试钉上界；正常 30 条批最多 435 对）。 */
+  pairsScanned: number;
+  /** 输入超过成员数上限、按原顺序切块隔离复审（缺组/超限时不猜原边界）。 */
+  isolated: boolean;
 }
 
 /**
  * 按条目缓存收缩一批。
  *
+ * 2026-12-03（t-mx7ijtl9-e9qx）：成对扫描受 clusterMaxSize 约束。输入超过 maxItems（默认 30）时
+ * 按原顺序切成 <=maxItems 的块、逐块走同一套复审，不再对整簇做 n(n-1)/2——
+ * 64770 那笔 3286 成员 × 2746 变化项 ≈ 902 万对、1800 万次 SHA1 的卡死点就在这里。
+ * 切块 = 「不猜原边界」：块与块之间的关系留给各自的送审，不在本函数里拼一个更大的批。
+ *
  * @param cluster 原批成员（聚类产物，顺序不动）
  * @param cache 条目缓存
  * @param opts.relate 两条的相似度（0..1，越大越像）；缺省时按成员在批内原顺序取邻居
  * @param opts.neighborLimit 每个变化项最多带几个旧邻居
+ * @param opts.maxItems 单块成员数硬上限（默认 DEFAULT_CLUSTER_MAX_SIZE=30）
  */
 export function shrinkClusterForReview(
   cluster: ReviewItem[],
   cache: ItemReviewCache | null | undefined,
-  { relate = null, neighborLimit = DEFAULT_ITEM_REVIEW_NEIGHBORS }: {
+  { relate = null, neighborLimit = DEFAULT_ITEM_REVIEW_NEIGHBORS, maxItems = DEFAULT_CLUSTER_MAX_SIZE }: {
     relate?: ((a: ReviewItem, b: ReviewItem) => number) | null;
     neighborLimit?: unknown;
+    maxItems?: unknown;
   } = {},
 ): ReviewShrink {
   const members = Array.isArray(cluster) ? cluster : [];
+  const cap = clusterCapOf(maxItems);
+  // 超限：隔离切块，块内照旧，块间不猜原边界；扫描对数 = 块数 × C(cap,2)。
+  if (members.length > cap) {
+    const out: ReviewShrink = { cluster: [], skipped: [], changed: [], neighbors: [], pairsScanned: 0, isolated: true };
+    for (const chunk of chunkBySize(members, cap)) {
+      const part = shrinkClusterForReview(chunk, cache, { relate, neighborLimit, maxItems: cap });
+      out.cluster.push(...part.cluster);
+      out.skipped.push(...part.skipped);
+      out.changed.push(...part.changed);
+      out.neighbors.push(...part.neighbors);
+      out.pairsScanned += part.pairsScanned;
+    }
+    return out;
+  }
   const changed: ReviewItem[] = [];
   const settled: ReviewItem[] = [];
   for (const m of members) {
@@ -187,7 +214,9 @@ export function shrinkClusterForReview(
     else changed.push(m);
   }
   // 全批首见 / 全批改写：没有旧结论可复用，整批原样送，不做任何裁剪
-  if (!settled.length) return { cluster: members.slice(), skipped: [], changed: members.slice(), neighbors: [] };
+  if (!settled.length) {
+    return { cluster: members.slice(), skipped: [], changed: members.slice(), neighbors: [], pairsScanned: 0, isolated: false };
+  }
 
   const limit = Math.max(0, Math.floor(Number(neighborLimit) || DEFAULT_ITEM_REVIEW_NEIGHBORS));
 
@@ -196,20 +225,26 @@ export function shrinkClusterForReview(
   // 必须送审；只有批内任意两成员的关系都有证据才允许整批跳过。
   if (!changed.length) {
     const needSend = new Set<number>();
+    let pairsScanned = 0;
     for (let i = 0; i < members.length; i += 1) {
       for (let j = i + 1; j < members.length; j += 1) {
+        pairsScanned += 1;
         if (pairReviewed(cache, members[i], members[j])) continue;
         needSend.add(i);
         needSend.add(j);
       }
     }
-    if (!needSend.size) return { cluster: [], skipped: members.slice(), changed: [], neighbors: [] };
+    if (!needSend.size) {
+      return { cluster: [], skipped: members.slice(), changed: [], neighbors: [], pairsScanned, isolated: false };
+    }
     // 缺对的两端都送：只送缺的那几条，其余已审且关系齐的继续复用
     return {
       cluster: members.filter((_, i) => needSend.has(i)),
       skipped: members.filter((_, i) => !needSend.has(i)),
       changed: [],
       neighbors: [],
+      pairsScanned,
+      isolated: false,
     };
   }
 
@@ -217,9 +252,14 @@ export function shrinkClusterForReview(
   const picked: ReviewItem[] = [];
   // 只对「已选进送审集的邻居」去重（别把全部 settled 预置进来，否则一个都选不上）
   const seen = new Set<string>();
+  let pairsScanned = 0;
   for (const item of changed) {
     const ranked = members
-      .filter((old) => old !== item && !pairReviewed(cache, item, old))
+      .filter((old) => {
+        if (old === item) return false;
+        pairsScanned += 1;
+        return !pairReviewed(cache, item, old);
+      })
       .map((old, index) => ({ old, index, score: relate ? Number(relate(item, old)) || 0 : 0 }))
       .sort((a, b) => b.score - a.score || a.index - b.index)
       .slice(0, limit);
@@ -239,6 +279,8 @@ export function shrinkClusterForReview(
     skipped: members.filter((m) => !sentSet.has(itemReviewKey(m))),
     changed,
     neighbors: picked,
+    pairsScanned,
+    isolated: false,
   };
 }
 

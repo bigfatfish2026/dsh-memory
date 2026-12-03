@@ -23,6 +23,7 @@
 
 import type { MemoryRecord } from './store/types.js';
 import { clusterForSleep } from './cluster.js';
+import { DEFAULT_CLUSTER_MAX_SIZE } from './sleep/constants.js';
 
 /** 图聚类选项。 */
 export interface SimilarGraphOptions {
@@ -178,8 +179,13 @@ export function clusterBySimilarGraph(memories: MemoryRecord[], opts: SimilarGra
   const threshold = Number(opts.threshold ?? 0.79);
   if (!Number.isFinite(threshold)) throw new Error(`clusterThreshold 不是数字：${opts.threshold}`);
   const k = Math.max(1, Math.trunc(Number(opts.neighbors ?? 8)) || 8);
-  // 2026-11-14：不再按条数封顶。不传/<=0 = 不限，切批交给 token 预算。
-  const maxSize = Number(opts.maxSize) > 0 ? Number(opts.maxSize) : Infinity;
+  // 2026-12-03（t-mx7ijtl9-e9qx）：缺省回到 30，别再是 Infinity。
+  // 2026-11-14 那次「不限」让 3286 条的连通分量整簇进整理，增量复审按 n(n-1)/2 扫对卡死。
+  // 显式 <=0 仍按「不限」处理（回滚口子），但生产不传时必须封顶。
+  const rawMaxSize = Number(opts.maxSize);
+  const maxSize = opts.maxSize === undefined || opts.maxSize === null
+    ? DEFAULT_CLUSTER_MAX_SIZE
+    : (rawMaxSize > 0 ? rawMaxSize : Infinity);
   const block = Math.max(1, Math.trunc(Number(opts.block) ?? DEFAULT_BLOCK) || DEFAULT_BLOCK);
   const vecSource = opts.vectors || null;
   const log = typeof opts.log === 'function' ? opts.log : (msg: string) => opts.logger?.info?.(msg);

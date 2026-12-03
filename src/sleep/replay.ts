@@ -6,8 +6,10 @@ import { dueOps, markOp, MAX_ATTEMPTS } from '../ingest-index.js';
 import { merge as askMergeOps, validateOps } from '../agents/merge.js';
 import { cheapSimilarity, cosine } from '../batch-planner.js';
 import {
-  readItemReviewCache, shrinkClusterForReview, reviewAdditionsFromOps, mergeItemReviewCache, persistItemReviewCache,
+  readItemReviewCache, pairReviewed, shrinkClusterForReview, reviewAdditionsFromOps, mergeItemReviewCache, persistItemReviewCache,
 } from '../item-review-cache.js';
+import { clusterMaxSizeOf } from './constants.js';
+import { commitPackedGroups, enqueueReplans, replanOversized } from './merge-groups.js';
 import { llmOf } from '../llm-service.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { backendOf } from '../store/sqlite-backend.js';
@@ -16,6 +18,7 @@ import type { Row } from '../store/types.js';
 import type { SnapshotView, MemoryView } from '../store/types.js';
 import type { SleepCfg, SleepCtx, SleepStore } from './env.js';
 import { itemReviewNeighborsOf } from './env.js';
+import type { ItemReviewCache } from '../item-review-cache.js';
 import type { AgentOp, AgentClusterItem } from './agent-ops.js';
 import type { MergeOp } from './ledger-glue.js';
 
@@ -37,7 +40,11 @@ interface ReplayEnv {
   };
   agentOps: { applyAgentOps: (ops: AgentOp[], opts: { cluster: AgentClusterItem[]; dryRun: boolean; fp: string }) => Promise<{ merged: unknown[]; updated: unknown[]; archived: unknown[]; added: unknown[]; rejected: unknown[]; split: unknown[] }> };
   ingest: { shortErr: (error: unknown) => string };
-  scheduler: { curatePick: (channel: string) => { conc: number } };
+  scheduler: {
+    curatePick: (channel: string) => { conc: number };
+    /** 条目级复审结论（合批包按组落地时记账）；老装配没这个方法就在本地累积。 */
+    putItemReview?: (additions: ItemReviewCache) => unknown;
+  };
   activeSnap: () => SnapshotView;
   heartbeat: () => number;
 }
@@ -133,8 +140,11 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
         }
         // 增量复审（2026-11-23）：账本里的成员逐字没变、已审过的，不再整批重问——
         // 只送变化项 + 最相关的旧邻居；全批都已审过就当场收口 done，不耗 attempts。
+        // 2026-12-03（t-mx7ijtl9-e9qx）：老账成员数受 clusterMaxSize 约束；有组按完整组重放，
+        // 缺组/超限时隔离重排，不再把 3286 条整簇塞进一次复审。
         const itemCache = itemCacheRound;
         const snapNow = deps.snapshot();
+        const maxItems = clusterMaxSizeOf(cfg);
         const relate = (a: { id?: unknown; text?: unknown; vector?: unknown }, b: { id?: unknown; text?: unknown; vector?: unknown }): number => {
           const va = (a?.vector || (snapNow.vecOf && snapNow.vecOf.get(String(a?.id)))) as ArrayLike<number> | undefined;
           const vb = (b?.vector || (snapNow.vecOf && snapNow.vecOf.get(String(b?.id)))) as ArrayLike<number> | undefined;
@@ -144,27 +154,66 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
           }
           return cheapSimilarity(a as never, b as never);
         };
-        const shrunk = shrinkClusterForReview(cluster as unknown as [], itemCache, {
-          relate: relate as never,
-          neighborLimit: itemReviewNeighborsOf(cfg),
-        });
-        if (shrunk.cluster.length < 2) {
-          await finish('merge_batch', op, 'done', 'item_settled');
+        // 合批包：payload.groups 是组 id 对；组内成员全在才保留，掉一条只淘汰这一组。
+        const groupIds = Array.isArray(payload.groups) && payload.groups.length > 1
+          ? payload.groups.map((g) => (Array.isArray(g) ? g.map(String) : []))
+          : null;
+        let groups: MemoryView[][] | null = null;
+        if (groupIds) {
+          const resolved = groupIds.map((g) => ({
+            ids: g,
+            members: g.map((id) => byId.get(id)).filter(Boolean) as unknown as MemoryView[],
+          }));
+          const complete = resolved
+            .filter((g) => g.members.length === g.ids.length && g.members.length >= 2)
+            .map((g) => g.members);
+          const dropped = resolved.length - complete.length;
+          if (dropped) {
+            log(cfg, `[replay] kind=merge_batch id=${op.id} 缺组淘汰 ${dropped} 组（成员失活），其余完整组照常重放`);
+          }
+          const kept = complete.filter((g) => g.length !== 2
+            || !pairReviewed(itemCache, g[0] as unknown as never, g[1] as unknown as never));
+          if (!kept.length) {
+            await finish('merge_batch', op, 'done', 'item_settled');
+            continue;
+          }
+          groups = kept;
+          cluster = [...new Map(kept.flat().map((m) => [String(m.id), m])).values()];
+        }
+        if (!groups) {
+          const shrunk = shrinkClusterForReview(cluster as unknown as [], itemCache, {
+            relate: relate as never,
+            neighborLimit: itemReviewNeighborsOf(cfg),
+            maxItems,
+          });
+          if (shrunk.cluster.length < 2) {
+            await finish('merge_batch', op, 'done', 'item_settled');
+            continue;
+          }
+          cluster = shrunk.cluster as unknown as MemoryView[];
+        }
+        // 超限隔离重排：按完整组（无组按原顺序）切成 <=maxItems 的子批重新入队，原账收口 done。
+        const replan = replanOversized(cluster, groups, maxItems, batchLabel);
+        if (replan.length) {
+          const n = await enqueueReplans(store.backend ?? store.db(), replan, (line: string) => log(cfg, line));
+          log(cfg, `[replay] kind=merge_batch id=${op.id} action=oversized_replan n=${cluster.length} → ${n} 批（上限 ${maxItems}）`);
+          await finish('merge_batch', op, 'done', `oversized_replan:n=${n}`);
           continue;
         }
-        cluster = shrunk.cluster as unknown as MemoryView[];
+        const itemOf = (m: MemoryView) => ({
+          id: String(m.id),
+          type: store.typeOf(m),
+          text: String(m.text || ''),
+          ts: String(m.ts || m.validFrom || ''),
+          entities: (m.entities || []).map(String),
+        });
         const candidates = candidateListFor(cluster, active);
         let answer;
         let summary = '';
         try {
           answer = await askMergeOps({
-            items: cluster.map((m) => ({
-              id: String(m.id),
-              type: store.typeOf(m),
-              text: String(m.text || ''),
-              ts: String(m.ts || m.validFrom || ''),
-              entities: (m.entities || []).map(String),
-            })),
+            items: cluster.map(itemOf),
+            groups: groups ? groups.map((g) => g.map(itemOf)) : null,
             candidates,
             clusterId: batchLabel,
             llm: llmOf(ctx, { site: 'merge:replay', log: (line: string) => log(cfg, line), cfg }),
@@ -196,37 +245,57 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
           await finish('merge_batch', op, 'pending', 'replay_empty');
           continue;
         }
-        const items = [...cluster, ...candidates].map((m) => ({ id: String(m.id), text: String(m.text || '') }));
-        const checked = validateOps(answer.ops, items, {
-          maxChars,
-          db,
-          batchId: batchLabel,
-          log: (line: string) => log(cfg, line),
-        });
-        if (!checked.valid.length) {
-          await finish('merge_batch', op, 'pending', 'replay_invalid');
-          continue;
-        }
-        const applied = await applyAgentOps(checked.valid, {
-          cluster,
-          dryRun: false,
-          fp: batchLabel,
-        });
-        const acted = applied.merged.length + applied.updated.length + applied.archived.length +
-          applied.added.length + applied.split.length;
-        // 条目级结论记进本轮累积表：段尾一次写回，下一轮同内容的条目不再重问。
-        // 只记模型明确点到的 id；校验被拒/写入闸打回的一条不记（t6 复核 bug 3）。
-        if (canPersistItems) {
-          itemCacheRound = mergeItemReviewCache(
-            itemCacheRound,
-            reviewAdditionsFromOps(cluster as unknown as [], checked.valid, {
-              rejected: [
-                ...checked.invalid.map((x) => ({ ids: x.ids })),
-                ...applied.rejected as { ids?: unknown; id?: unknown }[],
-              ],
-            }),
-          );
-          itemDirty = true;
+        let acted = 0;
+        if (groups && groups.length > 1) {
+          // 合批包：按完整组校验/落地/降级（与 pool 的 commitPackedMerge 同一份实现）。
+          // 某组没结论或全 invalid 只降级该组，不影响别的组。
+          const packed = await commitPackedGroups({
+            cfg,
+            log: (line: string) => log(cfg, line),
+            pendingDb,
+            applyAgentOps,
+            target: store.backend ?? store.db(),
+            putItemReview: canPersistItems
+              ? (additions) => {
+                itemCacheRound = mergeItemReviewCache(itemCacheRound, additions as never);
+                itemDirty = true;
+              }
+              : undefined,
+          }, { batchLabel, groups, ops: answer.ops as unknown[] });
+          acted = packed.acted;
+        } else {
+          const items = [...cluster, ...candidates].map((m) => ({ id: String(m.id), text: String(m.text || '') }));
+          const checked = validateOps(answer.ops, items, {
+            maxChars,
+            db,
+            batchId: batchLabel,
+            log: (line: string) => log(cfg, line),
+          });
+          if (!checked.valid.length) {
+            await finish('merge_batch', op, 'pending', 'replay_invalid');
+            continue;
+          }
+          const applied = await applyAgentOps(checked.valid, {
+            cluster,
+            dryRun: false,
+            fp: batchLabel,
+          });
+          acted = applied.merged.length + applied.updated.length + applied.archived.length +
+            applied.added.length + applied.split.length;
+          // 条目级结论记进本轮累积表：段尾一次写回，下一轮同内容的条目不再重问。
+          // 只记模型明确点到的 id；校验被拒/写入闸打回的一条不记（t6 复核 bug 3）。
+          if (canPersistItems) {
+            itemCacheRound = mergeItemReviewCache(
+              itemCacheRound,
+              reviewAdditionsFromOps(cluster as unknown as [], checked.valid, {
+                rejected: [
+                  ...checked.invalid.map((x) => ({ ids: x.ids })),
+                  ...applied.rejected as { ids?: unknown; id?: unknown }[],
+                ],
+              }),
+            );
+            itemDirty = true;
+          }
         }
         await finish('merge_batch', op, acted ? 'done' : 'pending', acted ? null : 'replay_noop');
       } catch (error) {

@@ -22,6 +22,8 @@
  */
 import { DEFAULT_ITEM_REVIEW_NEIGHBORS, shrinkClusterForReview } from './item-review-cache.js';
 import type { ItemReviewCache, ReviewItem } from './item-review-cache.js';
+import { chunkBySize } from './sleep/batching.js';
+import { DEFAULT_CLUSTER_MAX_SIZE } from './sleep/constants.js';
 /** 批次里的一条记忆：候选自带 id/text/vector，其余字段按来源可能有。 */
 export interface MemoryClusterItem {
   id?: string | number;
@@ -82,6 +84,10 @@ export interface PlanFunnel {
   itemSettledBatches?: number;
   /** 收缩后只剩 1 条、凑不成一对而跳过的批数（不是缓存命中）。 */
   itemSkippedBatches?: number;
+  /** 增量复审实际扫过的对数（pairReviewed 调用次数；64770 那笔的卡死指标）。 */
+  itemPairsScanned?: number;
+  /** 切批/复审时被成员数上限切开（隔离重排）的批数。 */
+  itemOversizedBatches?: number;
 }
 
 /** 一轮规划的结果。 */
@@ -115,6 +121,12 @@ export interface BatchPlannerSpec {
   packSize?: number;
   packMinSpanDays?: number;
   packMaxSpanDays?: number;
+  /**
+   * 单批成员数硬上限（2026-12-03，t-mx7ijtl9-e9qx）：默认 DEFAULT_CLUSTER_MAX_SIZE=30。
+   * 切批后再兜一层、增量复审按这个值分块扫描、合批包的成员总数也不许超过它。
+   * 生产值由 sleep/clusterMaxSize 配置传入；0/负数 = 不限（显式回滚口子）。
+   */
+  maxItems?: number;
   /**
    * 增量复审：每个变化项最多带几个旧邻居一起送（默认 DEFAULT_ITEM_REVIEW_NEIGHBORS=8；
    * 0 = 只送变化项）。生产值由 sleepItemReviewNeighbors 配置传入，别在这里写死数字。
@@ -308,9 +320,12 @@ export function exactSameFact(a: MemoryClusterItem, b: MemoryClusterItem): boole
  * 所以合批只吃跨天那一段，同天批一律单问。
  * 3 条以上的批不拼（保持整簇不拆），遇到就先把当前包封口。
  */
-export function packBatches(batches: MemoryBatch[], { packSize = 0, minSpanDays = 1, maxSpanDays = 30, fingerprint }: { packSize?: number; minSpanDays?: number; maxSpanDays?: number; fingerprint?: (cluster: MemoryClusterItem[]) => string } = {}): MemoryBatch[] {
+export function packBatches(batches: MemoryBatch[], { packSize = 0, minSpanDays = 1, maxSpanDays = 30, maxItems = 0, fingerprint }: { packSize?: number; minSpanDays?: number; maxSpanDays?: number; maxItems?: number; fingerprint?: (cluster: MemoryClusterItem[]) => string } = {}): MemoryBatch[] {
   const size = Math.max(0, Math.floor(Number(packSize) || 0));
   if (size < 2) return batches;
+  // 合批包的成员总数也受成员数上限约束：packSize=6 的两条组最多 12 条，本来够小，
+  // 但配置放大后不许把上限捅穿（2026-12-03，t-mx7ijtl9-e9qx）。
+  const cap = Number(maxItems) >= 2 ? Math.floor(Number(maxItems)) : Infinity;
   const spanOf = (pair: MemoryClusterItem[]): number | null => {
     const a = msOf(pair[0]?.ts);
     const b = msOf(pair[1]?.ts);
@@ -345,8 +360,12 @@ export function packBatches(batches: MemoryBatch[], { packSize = 0, minSpanDays 
       out.push(b);
       continue;
     }
+    const bucketSizeNow = bucket.reduce((n, x) => n + (Array.isArray(x.cluster) ? x.cluster.length : 0), 0);
+    const pairSize = Array.isArray(b.cluster) ? b.cluster.length : 0;
+    if (bucket.length && bucketSizeNow + pairSize > cap) flush();
     bucket.push(b);
-    if (bucket.length >= size) flush();
+    const bucketSize = bucket.reduce((n, x) => n + (Array.isArray(x.cluster) ? x.cluster.length : 0), 0);
+    if (bucket.length >= size || bucketSize >= cap) flush();
   }
   flush();
   return out;
@@ -383,6 +402,7 @@ export function createBatchPlanner({
   packSize = 0,
   packMinSpanDays = 1,
   packMaxSpanDays = 30,
+  maxItems = DEFAULT_CLUSTER_MAX_SIZE,
   itemNeighborLimit = DEFAULT_ITEM_REVIEW_NEIGHBORS,
   log = () => {},
 }: Partial<BatchPlannerSpec> = {}): BatchPlanner {
@@ -534,6 +554,21 @@ export function createBatchPlanner({
 
     if (maxBatches > 0 && batches.length > maxBatches) batches = batches.slice(0, maxBatches);
 
+    // 成员数上限兜底（2026-12-03，t-mx7ijtl9-e9qx）：splitBatches 已经按 token+条数切过；
+    // 这里再兜一层，防止别的调用方/老回放路径把超限簇直接送进增量复审。
+    // 按原顺序切块 = 不猜原边界；每块自己算相似度，不拿父批的分冒充。
+    if (Number(maxItems) >= 2) {
+      const next: MemoryBatch[] = [];
+      for (const item of batches) {
+        if (item.cluster.length <= Number(maxItems)) { next.push(item); continue; }
+        funnel.itemOversizedBatches = (funnel.itemOversizedBatches || 0) + 1;
+        for (const part of chunkBySize(item.cluster, maxItems)) {
+          next.push({ ...item, cluster: part, score: Number(item.score) || batchMaxCos!(part, vecOf) });
+        }
+      }
+      batches = next;
+    }
+
     // 增量复审（2026-11-23）：逐字未变、已审过的成员不再整批重送。
     // 只动「送进模型的内容」，聚类/漏斗产物与 fp 之外的一切照旧；fp 在下面按送审成员重算。
     {
@@ -542,10 +577,15 @@ export function createBatchPlanner({
         const shrunk = shrinkClusterForReview(
           item.cluster as unknown as ReviewItem[],
           itemCache,
-          { relate: relateItems as unknown as (a: ReviewItem, b: ReviewItem) => number, neighborLimit: itemNeighborLimit },
+          {
+            relate: relateItems as unknown as (a: ReviewItem, b: ReviewItem) => number,
+            neighborLimit: itemNeighborLimit,
+            maxItems,
+          },
         );
         funnel.itemsIn = (funnel.itemsIn || 0) + item.cluster.length;
         funnel.itemsSettled = (funnel.itemsSettled || 0) + shrunk.skipped.length;
+        funnel.itemPairsScanned = (funnel.itemPairsScanned || 0) + shrunk.pairsScanned;
         if (shrunk.cluster.length < 2) {
           // 全批已审过（0 条）记 cached；凑不成一对（1 条）单独记 skipped，别混进缓存命中数
           if (!shrunk.cluster.length) funnel.itemSettledBatches = (funnel.itemSettledBatches || 0) + 1;
@@ -564,7 +604,8 @@ export function createBatchPlanner({
       if (funnel.itemShrunkBatches || funnel.itemSettledBatches) {
         log(
           `[merge] 增量复审 条目 ${funnel.itemsIn}→${funnel.itemsOut}`
-          + `（已审过 ${funnel.itemsSettled} 条不再重送；收缩批 ${funnel.itemShrunkBatches}、整批已审过 ${funnel.itemSettledBatches}）`,
+          + `（已审过 ${funnel.itemsSettled} 条不再重送；收缩批 ${funnel.itemShrunkBatches}、整批已审过 ${funnel.itemSettledBatches}）`
+          + ` 扫描对 ${funnel.itemPairsScanned || 0}`,
         );
       }
     }
@@ -572,7 +613,7 @@ export function createBatchPlanner({
     if (packSize >= 2) {
       const before = batches.length;
       batches = packBatches(batches, {
-        packSize, minSpanDays: packMinSpanDays, maxSpanDays: packMaxSpanDays, fingerprint,
+        packSize, minSpanDays: packMinSpanDays, maxSpanDays: packMaxSpanDays, maxItems, fingerprint,
       });
       funnel.packedBatches = batches.filter((b) => b.packed).length;
       funnel.packedGroups = batches.reduce((n, b) => n + (Array.isArray(b.groups) ? b.groups.length : 0), 0);

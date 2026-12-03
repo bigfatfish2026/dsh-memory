@@ -10,6 +10,7 @@ import {
 } from '../item-review-cache.js';
 import { llmOf, isLlmUnavailable } from '../llm-service.js';
 import { CLUSTER_PROMPT_SHELL_TOKENS } from './batching.js';
+import { clusterMaxSizeOf } from './constants.js';
 import { log } from './log.js';
 import type { MemoryClusterItem, BatchPlanner } from '../batch-planner.js';
 import type { MemoryRecord, MemoryView, SnapshotView } from '../store/types.js';
@@ -79,12 +80,15 @@ interface OrganizeResult {
 /** 候选生成：默认向量近邻图连通分量，clusterMode=entity 切回老路径。 */
 export function buildSleepClusters(cfgArg: ClusterCfg, all: MemoryClusterItem[], vecOf: { get: (id: string) => Float32Array | number[] | undefined } | null): MemoryClusterItem[][] {
   const nearDup = Number(cfgArg.clusterNearDup) || 0.9;
+  // 2026-12-03：成员数上限回到配置（默认 30），两条聚类路径都传同一个值。
+  const maxSize = clusterMaxSizeOf(cfgArg);
   if (String(cfgArg.clusterMode || 'graph') === 'entity') {
-    return clusterForSleep(all as unknown as MemoryRecord[], vecOf as never, { nearDup }) as unknown as MemoryClusterItem[][];
+    return clusterForSleep(all as unknown as MemoryRecord[], vecOf as never, { nearDup, maxSize }) as unknown as MemoryClusterItem[][];
   }
   const got = clusterBySimilarGraph(all as unknown as MemoryRecord[], {
     threshold: Number(cfgArg.clusterThreshold ?? 0.79),
     neighbors: Number(cfgArg.clusterNeighbors ?? 8),
+    maxSize,
     nearDup,
     vectors: vecOf as never,
     log: (line) => log(cfgArg, line),

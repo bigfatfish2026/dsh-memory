@@ -12,7 +12,7 @@ import { recalcCoPlayer } from '../person-co-player.js';
 import type { CoPlayerRecalcResult } from '../person-co-player.js';
 import { createChannelPool, runListPool } from '../pool.js';
 import { kindsOfPool } from '../kind-handlers.js';
-import { merge as askMergeOps, validateOps, groupOpsOf, invalidReasonsBrief, feedbackFromAllOpsInvalid } from '../agents/merge.js';
+import { merge as askMergeOps, validateOps, invalidReasonsBrief, feedbackFromAllOpsInvalid } from '../agents/merge.js';
 import { llmOf } from '../llm-service.js';
 import { isAutoObservation } from '../memory-link.js';
 import { dayKey } from './slots.js';
@@ -21,6 +21,9 @@ import { cheapSimilarity, cosine } from '../batch-planner.js';
 import {
   readItemReviewCache, pairReviewed, shrinkClusterForReview, reviewAdditionsFromOps,
 } from '../item-review-cache.js';
+import { clusterMaxSizeOf } from './constants.js';
+import { commitPackedGroups, enqueueReplans, replanOversized } from './merge-groups.js';
+import type { ReplanBatch } from './merge-groups.js';
 import type { ReviewItem, ItemReviewCache } from '../item-review-cache.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { backendTarget } from '../store/backend-target.js';
@@ -68,6 +71,8 @@ export interface MergeBox {
   batchLabel: string;
   cluster?: MemoryView[];
   groups?: MemoryView[][] | null;
+  /** 超限隔离重排：commit 阶段把这些子批入队，原账收口 done。 */
+  replan?: ReplanBatch[] | null;
   answer?: { ops?: unknown[]; retries?: { empty?: number; parse?: number; reasoning?: number; lint?: number } } | null;
   kind?: string;
   summary?: string;
@@ -462,8 +467,9 @@ async function prepareMergeBatchOp(op: DueOp): Promise<MergeBox> {
     ts: String(m.ts || m.validFrom || ''),
     entities: (m.entities || []).map(String),
   });
-  // 合批包（payload.groups 是 id 对）：组内成员必须都还在，掉一条就整包降级成逐组单问，
-  // 别让合批把「成员被并掉」的组一起带死。
+  // 合批包（payload.groups 是 id 对）：组内成员必须都还在，掉一条只淘汰这一组，
+  // 其余完整组照常送审（2026-12-03，t-mx7ijtl9-e9qx）；不再因为一组残了就把整包摊平成一个大簇。
+  const maxItems = clusterMaxSizeOf(cfg);
   const groupIds = Array.isArray(payload.groups) && payload.groups.length > 1
     ? payload.groups.map((g) => (Array.isArray(g) ? g.map(String) : []))
     : null;
@@ -479,25 +485,42 @@ async function prepareMergeBatchOp(op: DueOp): Promise<MergeBox> {
     }
     return cheapSimilarity(a as never, b as never);
   };
-  let groups = null;
+  let groups: MemoryView[][] | null = null;
   if (groupIds) {
-    const resolved = groupIds.map((g) => g.map((id) => byId.get(id)).filter(Boolean) as unknown as MemoryView[]);
-    if (resolved.every((g) => g.length === 2)) {
-      // 组内这一对的关系审过才整组不送：两条各自在别的批里判过 ≠ 它们之间的对判过
-      // （t6 复核 bug 1，2026-11-23）。没审过的组留下，两条一起送。
-      const kept = resolved.filter((g) => !pairReviewed(itemCache, g[0] as unknown as ReviewItem, g[1] as unknown as ReviewItem));
-      if (!kept.length) return { skip: 'item_settled', batchLabel };
-      groups = kept;
-      cluster = [...new Map(kept.flat().map((m) => [String(m.id), m])).values()];
+    const resolved = groupIds.map((g) => ({
+      ids: g,
+      members: g.map((id) => byId.get(id)).filter(Boolean) as unknown as MemoryView[],
+    }));
+    // 组内成员失活 → 只淘汰该组；完整组留，组边界原样保留。
+    const complete = resolved
+      .filter((g) => g.members.length === g.ids.length && g.members.length >= 2)
+      .map((g) => g.members);
+    const dropped = resolved.length - complete.length;
+    if (dropped) {
+      log(cfg, `[curate] batch=${batchLabel.slice(0, 12)} 缺组淘汰 ${dropped} 组（成员失活），其余完整组照常送审`);
     }
+    // 组内这一对的关系审过才整组不送：两条各自在别的批里判过 ≠ 它们之间的对判过
+    // （t6 复核 bug 1，2026-11-23）。没审过的组留下，两条一起送。
+    const kept = complete.filter((g) => g.length !== 2 || !pairReviewed(itemCache, g[0] as unknown as ReviewItem, g[1] as unknown as ReviewItem));
+    if (!kept.length) return { skip: 'item_settled', batchLabel };
+    groups = kept;
+    cluster = [...new Map(kept.flat().map((m) => [String(m.id), m])).values()];
   }
   if (!groups) {
     const shrunk = shrinkClusterForReview(cluster as unknown as ReviewItem[], itemCache, {
       relate,
       neighborLimit: itemReviewNeighborsOf(cfg),
+      maxItems,
     });
     if (shrunk.cluster.length < 2) return { skip: 'item_settled', batchLabel };
     cluster = shrunk.cluster as unknown as MemoryView[];
+  }
+  // 超限隔离重排（2026-12-03）：老账里 3286 条的批不猜原边界，按完整组（无组按原顺序）
+  // 切成 <=maxItems 的子批重新入队，原账收口 done；这批不再整簇问模型。
+  const replan = replanOversized(cluster, groups, maxItems, batchLabel);
+  if (replan.length) {
+    log(cfg, `[curate] batch=${batchLabel.slice(0, 12)} 超限隔离重排 n=${cluster.length} → ${replan.length} 批（上限 ${maxItems}）`);
+    return { skip: 'oversized_replan', replan, batchLabel, cluster, groups };
   }
   const candidates = candidateListFor(cluster, active);
   const box: MergeBox = { batchLabel, cluster, groups, answer: null, kind: '', summary: '' };
@@ -530,65 +553,22 @@ async function prepareMergeBatchOp(op: DueOp): Promise<MergeBox> {
 
 /**
  * 合批包的 commit（2026-11-14，packSize 打开后才会走到）：
- * ops 按组分桶，跨组 op 作废；某组没给结论 / 给的 op 全 invalid 时，
- * 只把这一组降级成单对 merge_batch 重新入队，别的组照常落库——「只失败那组」。
+ * 按完整组校验/落地/降级，具体实现在 sleep/merge-groups.ts（replay 也用同一份）。
  */
 async function commitPackedMerge(op: DueOp, box: MergeBox, ops: unknown[]): Promise<MergeCommitResult> {
   const batchLabel = String(box.batchLabel || op.dedupeKey || '');
   const groups = box.groups as MemoryView[][];
-  const { byGroup, cross } = groupOpsOf(ops, groups.map((g) => g.map((m) => ({ id: String(m.id) }))));
-  if (cross.length) {
-    log(cfg, `[pack] batch=${batchLabel.slice(0, 12)} 跨组 op ${cross.length} 条作废（ids=${cross.map((o) => (o.ids || []).join('+')).join(',')}）`);
-  }
-  let acted = 0;
-  const merged: { merged: unknown[]; updated: unknown[]; archived: unknown[]; added: unknown[]; split: unknown[]; rejected: unknown[]; [key: string]: unknown[] } = { merged: [], updated: [], archived: [], added: [], split: [], rejected: [] };
-  let degraded = 0;
-  for (let i = 0; i < groups.length; i += 1) {
-    const gItems = groups[i].map((m) => ({ id: String(m.id), text: String(m.text || '') }));
-    const gOps = byGroup.get(i) || [];
-    let done = 0;
-    if (gOps.length) {
-      const checked = validateOps(gOps, gItems, {
-        maxChars: Number(cfg.splitMaxChars) || 200,
-        db: pendingDb(),
-        batchId: `${batchLabel}#g${i + 1}`,
-        log: (line: string) => log(cfg, line),
-      });
-      if (checked.valid.length) {
-        const applied = await applyAgentOps(checked.valid, { cluster: groups[i], dryRun: false, fp: `${batchLabel}#g${i + 1}` });
-        for (const k of Object.keys(merged)) if (Array.isArray(applied[k as keyof typeof applied])) merged[k].push(...applied[k as keyof typeof applied]);
-        done = applied.merged.length + applied.updated.length + applied.archived.length
-          + applied.added.length + applied.split.length;
-        // 条目级结论：只有真的进过校验、模型明确点到的 id 才记；校验被拒/写入闸打回的一条不记
-        env.scheduler.putItemReview?.(reviewAdditionsFromOps(groups[i] as unknown as ReviewItem[], checked.valid, {
-          rejected: [
-            ...checked.invalid.map((x) => ({ ids: x.ids })),
-            ...applied.rejected as { ids?: unknown; id?: unknown }[],
-          ],
-        }));
-        acted += done;
-      }
-    }
-    if (!done) {
-      // 这组没落成：降级成单对请求，独立 attempts；整包不因它卡住
-      const [a, b] = groups[i];
-      const label = `single:${a.id}+${b.id}`;
-      await enqueue((store.backend ?? store.db()), 'merge_batch', label, {
-        batch: label,
-        ids: [String(a.id), String(b.id)].sort(),
-        items: [a, b].map((m) => ({ id: String(m.id), text: String(m.text || '') }))
-          .sort((x, y) => (x.id < y.id ? -1 : 1)),
-        reason: 'pack_degrade',
-      }, {
-        dryRun: false, reviveDead: true, reviveKeys: ['batch', 'ids', 'items'], log: (line: string) => log(cfg, line),
-      });
-      degraded += 1;
-    }
-  }
-  env.scheduler.putMergeResult(batchLabel, { v: acted ? 'acted' : 'noop', t: Date.now() });
-  await markOp((store.backend ?? store.db()), op.id, 'done', degraded ? `pack_degraded=${degraded}` : (acted ? null : 'noop'), { log: (line: string) => log(cfg, line) });
-  log(cfg, `[pack] batch=${batchLabel.slice(0, 12)} 组 ${groups.length} 落 ${groups.length - degraded} 降级 ${degraded} 动作 ${acted}`);
-  return { acted, applied: merged, degraded };
+  const out = await commitPackedGroups({
+    cfg,
+    log: (line: string) => log(cfg, line),
+    pendingDb,
+    applyAgentOps,
+    putItemReview: env.scheduler.putItemReview,
+    target: store.backend ?? store.db(),
+  }, { batchLabel, groups, ops });
+  env.scheduler.putMergeResult(batchLabel, { v: out.acted ? 'acted' : 'noop', t: Date.now() });
+  await markOp((store.backend ?? store.db()), op.id, 'done', out.degraded ? `pack_degraded=${out.degraded}` : (out.acted ? null : 'noop'), { log: (line: string) => log(cfg, line) });
+  return out;
 }
 
 /** merge_batch 的 commit：校验 + 落地 + 写 organizeCache（串行，写库只有这一条线）。 */
@@ -599,6 +579,12 @@ async function commitMergeBatchOp(op: DueOp, box: MergeBox | null | undefined): 
     await markOp((store.backend ?? store.db()), op.id, 'pending', 'wrong_pool_kind', { increment: false, log: (line: string) => log(cfg, line) });
     log(cfg, `[curate] WARN op id=${op.id} kind=${op.kind} 被合并池领到，已原样放回 pending`);
     return { kindMismatch: op.kind };
+  }
+  // 超限隔离重排：老账切成 <=clusterMaxSize 的子批重新入队，原账 done（明确写原因，不当 noop）。
+  if (box?.replan && box.replan.length) {
+    const n = await enqueueReplans(store.backend ?? store.db(), box.replan, (line: string) => log(cfg, line));
+    await markOp((store.backend ?? store.db()), op.id, 'done', `oversized_replan:n=${n}`, { log: (line: string) => log(cfg, line) });
+    return { skip: 'oversized_replan', replan: n } as MergeCommitResult;
   }
   if (box?.skip) {
     await markOp((store.backend ?? store.db()), op.id, 'done', box.skip, { log: (line: string) => log(cfg, line) });

@@ -20,6 +20,7 @@ import { log } from './log.js';
 import {
   batchFingerprint, splitAgentBatches, MEMORY_ITEM_OVERHEAD_TOKENS, SLEEP_PROMPT_SHELL_TOKENS,
 } from './batching.js';
+import { clusterMaxSizeOf } from './constants.js';
 import { buildSleepClusters } from './organize.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { BatchPlanner, MemoryClusterItem } from '../batch-planner.js';
@@ -116,6 +117,11 @@ export interface SleepCfg {
    */
   sleepVectorTopN?: unknown;
   clusterQuestionMin?: unknown;
+  /**
+   * 合并簇成员数硬上限（2026-12-03，t-mx7ijtl9-e9qx）：schema 与默认值在 src/index.ts，
+   * 默认 DEFAULT_CLUSTER_MAX_SIZE = 30。聚类 / 切批 / 复审扫描 / replay 隔离重排都读这一处。
+   */
+  clusterMaxSize?: unknown;
   funnelCheapMin?: unknown;
   funnelVectorCeil?: unknown;
   funnelMinPairCos?: unknown;
@@ -690,10 +696,12 @@ export function createSleepEnv(ctx: SleepCtx, store: SleepStore, cfg: SleepCfg):
 
   /** 三处「聚类→切批→查缓存→挑批」共用这一个 planner。 */
   function batchPlannerOf(budgetTokens?: number): BatchPlanner {
+    // 成员数硬上限：聚类、token 切批、增量复审扫描、packBatches 全部同一个值。
+    const maxItems = clusterMaxSizeOf(cfg);
     return createBatchPlanner({
       mode: funnelModeOf(),
       clusterOf: (items: MemoryClusterItem[], vecOf) => buildSleepClusters(cfg, items, vecOf),
-      splitBatches: (opts) => splitAgentBatches(opts),
+      splitBatches: (opts) => splitAgentBatches({ ...opts, maxItems }),
       fingerprint: (cluster) => batchFingerprint(cluster),
       batchMaxCos: (cluster, vecOf) => batchMaxCos(cluster as unknown as MemoryRecord[], vecOf as unknown as VecView),
       budgetTokens,
@@ -704,6 +712,7 @@ export function createSleepEnv(ctx: SleepCtx, store: SleepStore, cfg: SleepCfg):
       minAvgCos: Number(cfg.funnelMinAvgCos ?? 0.8),
       timeWindowDays: Number(cfg.funnelTimeWindowDays ?? 180),
       maxBatches: Number(cfg.funnelMaxBatches ?? 0),
+      maxItems,
       packSize: Number(cfg.organizeBatchPackSize ?? 0),
       packMinSpanDays: Number(cfg.organizeBatchPackMinSpanDays ?? 1),
       packMaxSpanDays: Number(cfg.organizeBatchPackMaxSpanDays ?? 30),

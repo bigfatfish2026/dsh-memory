@@ -28,6 +28,7 @@ import { entityGraphOf } from './entity-graph.js';
 import { assertMayWrite } from './write-guard.js';
 import { llmOf } from './llm-service.js';
 import { DEFAULT_ITEM_REVIEW_NEIGHBORS } from './item-review-cache.js';
+import { DEFAULT_CLUSTER_MAX_SIZE } from './sleep/constants.js';
 import { DEFAULT_MEMORY_CANDIDATE_CAP, DEFAULT_VECTOR_TOP_N } from './sleep/env.js';
 import { DEFAULT_PG_MIRROR } from './store/pg-mirror.js';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
@@ -525,8 +526,14 @@ export const Config: Schema<MemoryConfig> = Schema.object({
   clusterThreshold: Schema.number().min(0).max(1).default(0.79),
   /** 每条取几个近邻建图（top-k，排除自身）。 */
   clusterNeighbors: Schema.number().step(1).min(1).default(8),
-  // 2026-11-14：clusterMaxSize（单簇 30 条封顶）删了。簇不再按条数截，
-  // 装不装得下由 token 切批决定；先截簇会把「同簇同批」这层关系提前砍掉。
+  /**
+   * 合并簇的成员数硬上限（2026-12-03，t-mx7ijtl9-e9qx 恢复 2026-11-14 删掉的 clusterMaxSize）。
+   * 删掉以后 3286 条的连通分量整簇进一轮：窗口未知时 token 切批不切，增量复审按 n(n-1)/2
+   * 扫对（2746 个变化项 × 3286 成员 ≈ 902 万对、1800 万次 SHA1），整理卡死。
+   * 现在它同时约束：聚类（similar-graph / cluster）、token 切批的条数上限、增量复审的成对扫描、
+   * replay/prepare 消费老账时的隔离重排。默认 30（簇内 435 对），配 0/负数 = 不限（回滚口子）。
+   */
+  clusterMaxSize: Schema.number().step(1).min(0).default(DEFAULT_CLUSTER_MAX_SIZE),
   /** 余弦达到这个值必进同簇。 */
   clusterNearDup: Schema.number().min(0).max(1).default(0.9),
   /** 批内最像两条低于此值就不问模型，本地跳过。 */
