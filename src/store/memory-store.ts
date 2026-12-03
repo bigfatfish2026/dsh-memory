@@ -26,8 +26,8 @@ import { personResolverOf } from '../person-resolve.js';
 import type { PersonResolver } from '../person-resolve.js';
 import { createSnapshot, vecIndexOf } from './snapshot.js';
 import { createStoreState } from './state.js';
-import { ensureSchema, logVectorGaps, syncMetaRowsOnBoot } from './schema.js';
-import { loadMemories, isActive } from './rows.js';
+import { ensureSchema, logVectorGaps, syncMetaRowsOnBootSync } from './schema.js';
+import { loadMemories, loadMemoriesSync, isActive } from './rows.js';
 import { logStore } from './log.js';
 import { normalizeType } from './types.js';
 import { openMemVectors } from '../memvec.js';
@@ -50,22 +50,49 @@ export class MemoryStore {
 
   #snapshot: SnapshotSource;
 
-  constructor(cfg: StoreConfig) {
-    this.#state = createStoreState(cfg);
-    this.#initStorage();
-    this.#snapshot = createSnapshot(this.#state);
-  }
+  /** 建表 → 向量 → 匹配器 → load 的一次性初始化；构造即开始，对外方法先 await 它。 */
+  #ready: Promise<void>;
 
-  /** 打开库、向量、粗实体匹配器并加载内存记录；顺序固定：建表 → 向量 → 匹配器 → load。 */
-  #initStorage(): void {
-    const state = this.#state;
-    const { cfg } = state;
-    ensureSchema(state);
-    // 向量在同一连接上，save/update 才能把正文和向量放在一个事务里
+  constructor(cfg: StoreConfig) {
+    const state = createStoreState(cfg);
+    this.#state = state;
+    // 向量句柄同步开（同一连接）：snapshot() 这类同步视图在初始化落地前也要能读。
+    // 表还没建时它是懒的（dim/rows 读到 0），真正的建表/迁移在下面的异步初始化里。
     state.vecDb = openMemVectors({
       dbPath: state.dbPath, dim: 0, logger: cfg.logger ?? console, connection: state.connect(),
     } as Parameters<typeof openMemVectors>[0]) as MemVectorsLike;
-    state.dim = state.vecDb!.dim || 0;
+    state.dim = state.vecDb.dim || 0;
+    // 同步把内存视图填上：外部（测试、装配处的同步读）在 init 落地前读到的不是空库；
+    // 真正的建表/迁移/向量核对仍由 #initStorage 异步补齐并重载一次。
+    state.metas = loadMemoriesSync(state);
+    this.#snapshot = createSnapshot(state);
+    // 启动诊断（meta.rows 对账）同步做一次：构造返回时库里的账就已经校准，
+    // 后面的异步初始化只负责建表/迁移、向量核对与重载。
+    syncMetaRowsOnBootSync(state);
+    const pending = this.#initStorage();
+    // 异步初始化失败时错误已写日志；这里挂一个兜底 catch，避免测试/装配处没 await 时
+    // 变成 unhandledRejection（真等它的人仍能从 ready() 拿到拒绝）。
+    void pending.catch(() => {});
+    this.#ready = pending;
+  }
+
+  /** 初始化完成的信号：外部（装配处/测试）要等它落地再读内存视图。 */
+  ready(): Promise<void> {
+    return this.#ready;
+  }
+
+  /** 打开库、向量、粗实体匹配器并加载内存记录；顺序固定：建表 → 向量 → 匹配器 → load。 */
+  async #initStorage(): Promise<void> {
+    const state = this.#state;
+    const { cfg } = state;
+    await ensureSchema(state);
+    // 向量句柄在构造时已开（同一连接），这里只补一次 dim（库里的 meta 可能在建表后才可见）
+    if (!state.vecDb) {
+      state.vecDb = openMemVectors({
+        dbPath: state.dbPath, dim: 0, logger: cfg.logger ?? console, connection: state.connect(),
+      } as Parameters<typeof openMemVectors>[0]) as MemVectorsLike;
+    }
+    state.dim = state.vecDb!.dim || state.dim;
 
     /**
      * 写入时的粗实体匹配器（2026-11-13，src/entity-coarse.ts）。
@@ -82,15 +109,15 @@ export class MemoryStore {
     });
 
     try {
-      state.metas = loadMemories(state);
-      const gaps = logVectorGaps(state);
+      state.metas = await loadMemories(state);
+      const gaps = await logVectorGaps(state);
       const gapText = gaps && (gaps.orphans || gaps.missing)
         ? `，向量缺口：孤儿 ${gaps.orphans} / 缺向量 ${gaps.missing}`
         : '';
       logStore(cfg, 'INFO', 'store 已从 memories 表加载', `${state.metas.length} 条，最大 rowSeq ${state.maxRowSeq}${gapText}`);
       // meta.rows 跟着真实行数走：启动时对一次账（老库被重建脚本写成向量条数的那种当场校准回）。
       // 写路径的同步在 rows.ts upsertRow，这里只负责启动诊断 + 一次性补账（2026-11-24，t-mwuaarcz-ere0）。
-      syncMetaRowsOnBoot(state);
+
     } catch (error) {
       logStore(cfg, 'ERROR', 'load 失败', String((error && (error as { message?: unknown }).message) || error));
       throw error;
@@ -104,6 +131,11 @@ export class MemoryStore {
   /** 给 WriteGate 用：正文连接与向量连接是同一条，别另开库。 */
   db(): DatabaseSync {
     return this.#state.connect();
+  }
+
+  /** pg 镜像（默认关闭时为 null）；start/stop 由插件装配处管。 */
+  get pgMirror() {
+    return this.#state.pgMirror;
   }
 
   get vectors(): MemVectorsLike | null {
@@ -158,6 +190,7 @@ export class MemoryStore {
 
   /** sleep.js 转档用：透传 memvec 的在线备份，别在外面裸拷 WAL 活库 */
   async backupTo(dstPath: string): Promise<void> {
+    await this.#ready;
     const { cfg } = this.#state;
     try {
       await this.#state.vecDb!.backupTo(dstPath);
@@ -213,15 +246,18 @@ export class MemoryStore {
     return hasCurateTables(this.#state.connect());
   }
 
-  save(text: unknown, tags: unknown, source: string | undefined, meta?: RecordMeta): Promise<SavedRecord | DiscardedRecord> {
+  async save(text: unknown, tags: unknown, source: string | undefined, meta?: RecordMeta): Promise<SavedRecord | DiscardedRecord> {
+    await this.#ready;
     return saveMemory(this.#state, text, tags, source, meta);
   }
 
-  update(id: string, patch?: MemoryPatch): Promise<SavedRecord | DiscardedRecord> {
+  async update(id: string, patch?: MemoryPatch): Promise<SavedRecord | DiscardedRecord> {
+    await this.#ready;
     return updateMemory(this.#state, id, patch || {});
   }
 
-  archive(id: string, reason?: string, opts?: ArchiveOptions): Promise<SavedRecord | DiscardedRecord> {
+  async archive(id: string, reason?: string, opts?: ArchiveOptions): Promise<SavedRecord | DiscardedRecord> {
+    await this.#ready;
     return archiveMemory(this.#state, id, reason, opts);
   }
 
@@ -234,20 +270,24 @@ export class MemoryStore {
   }
 
   /** 整组转 active（一笔事务）。只动 pending_split 行，父条与别的组不受影响。 */
-  activateSplitGroup(ids: string[]): number {
+  async activateSplitGroup(ids: string[]): Promise<number> {
+    await this.#ready;
     return activateSplitGroup(this.#state, ids);
   }
 
   /** 半成品整组归档（一笔事务），reason 固定 partial-split；组键与 splitGroup 标记保留。 */
-  archiveSplitGroup(ids: string[], reason?: string): number {
+  async archiveSplitGroup(ids: string[], reason?: string): Promise<number> {
+    await this.#ready;
     return archiveSplitGroup(this.#state, ids, reason);
   }
 
-  merge(ids: unknown, text: unknown, tags: unknown, meta?: RecordMeta): Promise<SavedRecord | DiscardedRecord> {
+  async merge(ids: unknown, text: unknown, tags: unknown, meta?: RecordMeta): Promise<SavedRecord | DiscardedRecord> {
+    await this.#ready;
     return mergeMemories(this.#state, ids, text, tags, meta || {});
   }
 
-  reflect(id: string, signal: unknown): Promise<SavedRecord | DiscardedRecord> {
+  async reflect(id: string, signal: unknown): Promise<SavedRecord | DiscardedRecord> {
+    await this.#ready;
     return reflect(this.#state, id, signal);
   }
 
@@ -255,7 +295,8 @@ export class MemoryStore {
    * observation 专用写入（绕开写入闸，正文 + 证据边一笔事务）。
    * 实现与理由见 src/store/observation-records.ts。
    */
-  saveObservation(input: ObservationInput, opts?: ObservationOptions): Promise<ObservationResult> {
+  async saveObservation(input: ObservationInput, opts?: ObservationOptions): Promise<ObservationResult> {
+    await this.#ready;
     return saveObservation(this.#state, input, opts || {});
   }
 
@@ -285,7 +326,8 @@ export class MemoryStore {
     return personResolverOf(this.#state.connect());
   }
 
-  recall(query: unknown, k: unknown, opts?: RecallOptions): Promise<HitView[]> {
+  async recall(query: unknown, k: unknown, opts?: RecallOptions): Promise<HitView[]> {
+    await this.#ready;
     return recall(this.#state, query, k, opts);
   }
 }

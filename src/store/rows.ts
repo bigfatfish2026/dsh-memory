@@ -9,9 +9,9 @@
  */
 import { clamp01, dateOnly, entityList, normalizeType } from './types.js';
 import type { MemoryRecord, MemoryRow, Row, StoreState } from './types.js';
-import type { DatabaseSync } from 'node:sqlite';
 import { backendOf } from './sqlite-backend.js';
-import type { DatabaseBackend } from './backend.js';
+import type { BackendAsync } from './backend-async.js';
+import type { StoreDb } from './sql/types.js';
 
 /* ── rows ↔ 内存记录 ────────────────────────────────────────────────────
  * memories 表的列就是 jsonl 那 15 个 key + extra / present / rowSeq。
@@ -37,26 +37,33 @@ ON CONFLICT(id) DO UPDATE SET ${MEMORY_COLUMNS.filter((c) => c !== 'id').map((c)
  * 记忆照常落库，只是 scope 不生效——不许因为缺一列把整条记忆写失败。
  * 探测结果按连接缓存；脚本跑完要重载插件（本进程内连接不会自己知道加了列）。
  */
-const SCOPE_COLUMN = new WeakMap<object, boolean>();
+const SCOPE_COLUMN = new WeakMap<object, Promise<boolean>>();
 const UPSERT_SQL_CACHE = new Map<string, string>();
 
-export function hasMemoryScopeColumn(db: DatabaseSync | DatabaseBackend): boolean {
-  const backend = backendOf(db);
-  const hit = SCOPE_COLUMN.get(backend);
-  if (hit !== undefined) return hit;
-  const ok = backend.memories.hasColumn('scope');
-  SCOPE_COLUMN.set(backend, ok);
-  return ok;
+/** state 与裸 backend 都收：内核传 state，还没异步化的模块手里只有 backend。 */
+function backendOfState(target: StoreState | BackendAsync<StoreDb>): BackendAsync<StoreDb> {
+  const maybe = target as StoreState;
+  return maybe && typeof maybe === 'object' && 'backend' in maybe ? maybe.backend : (target as BackendAsync<StoreDb>);
+}
+
+export function hasMemoryScopeColumn(target: StoreState | BackendAsync<StoreDb>): Promise<boolean> {
+  const backend = backendOfState(target);
+  let hit = SCOPE_COLUMN.get(backend);
+  if (!hit) {
+    hit = backend.memories.hasColumn('scope');
+    SCOPE_COLUMN.set(backend, hit);
+  }
+  return hit;
 }
 
 /** 当前库里 memories 实际可用的列（老库少 scope 一列）。 */
-export function memoryColumnsOf(db: DatabaseSync | DatabaseBackend): string[] {
-  return hasMemoryScopeColumn(db) ? MEMORY_COLUMNS : MEMORY_COLUMNS.filter((c) => c !== 'scope');
+export async function memoryColumnsOf(target: StoreState | BackendAsync<StoreDb>): Promise<string[]> {
+  return (await hasMemoryScopeColumn(target)) ? MEMORY_COLUMNS : MEMORY_COLUMNS.filter((c) => c !== 'scope');
 }
 
 /** 按列集取 UPSERT 语句（同一列集只拼一次）。 */
-export function upsertMemorySqlOf(db: DatabaseSync | DatabaseBackend): string {
-  const cols = memoryColumnsOf(db);
+export async function upsertMemorySqlOf(target: StoreState | BackendAsync<StoreDb>): Promise<string> {
+  const cols = await memoryColumnsOf(target);
   const key = cols.join(',');
   let sql = UPSERT_SQL_CACHE.get(key);
   if (!sql) {
@@ -125,10 +132,9 @@ export function recordToRow(rec: MemoryRecord, rowSeq: number): MemoryRow {
   return row;
 }
 
-/** 从 memories 表按 rowSeq 读出全部记录，内存结构跟原来的 jsonl 记录一致 */
-export function loadMemories(state: StoreState): MemoryRecord[] {
-  const rows = state.backend.memories.loadAll(memoryColumnsOf(state.backend));
-  const out = [];
+/** 行 → 内存记录：异步/同步两条装载路径共用这一段（口径只能有一份）。 */
+function ingestMemoryRows(state: StoreState, rows: Row[]): MemoryRecord[] {
+  const out: MemoryRecord[] = [];
   state.rowSeqById.clear();
   state.maxRowSeq = 0;
   for (const row of rows) {
@@ -140,11 +146,31 @@ export function loadMemories(state: StoreState): MemoryRecord[] {
   return out;
 }
 
-export function upsertRow(state: StoreState, rec: MemoryRecord, rowSeq: number): void {
+/** 从 memories 表按 rowSeq 读出全部记录，内存结构跟原来的 jsonl 记录一致 */
+export async function loadMemories(state: StoreState): Promise<MemoryRecord[]> {
+  return ingestMemoryRows(state, await state.backend.memories.loadAll(await memoryColumnsOf(state)));
+}
+
+/**
+ * 启动期的同步装载：构造 MemoryStore 时先把内存视图填上（行为与异步化之前一致），
+ * 建表/迁移与后续重载仍由异步初始化接管。同一条物理连接，读到的永远是最新已提交行。
+ */
+export function loadMemoriesSync(state: StoreState): MemoryRecord[] {
+  try {
+    const backend = backendOf(state.connect());
+    if (!backend.tableExists('memories')) return [];
+    const cols = backend.memories.hasColumn('scope') ? MEMORY_COLUMNS : MEMORY_COLUMNS.filter((c) => c !== 'scope');
+    return ingestMemoryRows(state, backend.memories.loadAll(cols));
+  } catch {
+    return [];
+  }
+}
+
+export async function upsertRow(state: StoreState, rec: MemoryRecord, rowSeq: number): Promise<void> {
   const row = recordToRow(rec, rowSeq);
-  const cols = memoryColumnsOf(state.backend);
-  state.backend.memories.upsert(row, cols);
-  syncMetaRowCount(state, state.backend);
+  const cols = await memoryColumnsOf(state);
+  await state.backend.memories.upsert(row, cols);
+  await syncMetaRowCount(state);
 }
 
 /* ── meta.rows：让它跟着 memories 真实行数走（2026-11-24，t-mwuaarcz-ere0） ──────────
@@ -162,15 +188,14 @@ export const META_ROWS_BASIS_KEY = 'rows_basis';
 export const META_ROWS_BASIS = 'memories';
 
 /** memories 真实行数。 */
-export function metaRowCountOf(d: DatabaseSync | DatabaseBackend): number {
-  return backendOf(d).memories.count();
+export function metaRowCountOf(state: StoreState): Promise<number> {
+  return state.backend.memories.count();
 }
 
 /** 读当前 meta.rows（没表/没键返回 null）。 */
-export function readMetaRows(d: DatabaseSync | DatabaseBackend): number | null {
-  const backend = backendOf(d);
-  if (!backend.meta.hasTable()) return null;
-  const row = backend.meta.get(META_ROWS_KEY);
+export async function readMetaRows(state: StoreState): Promise<number | null> {
+  if (!(await state.backend.meta.hasTable())) return null;
+  const row = await state.backend.meta.get(META_ROWS_KEY);
   if (row === undefined || row.value === null || row.value === undefined) return null;
   const n = Number(row.value);
   return Number.isFinite(n) ? n : null;
@@ -181,13 +206,12 @@ export function readMetaRows(d: DatabaseSync | DatabaseBackend): number | null {
  * 调用方必须已在写事务里（upsertRow 就是这么调的）。返回写入的值；库没有 meta 表、写失败都返回 null，
  * 绝不挡正文落库。
  */
-export function syncMetaRowCount(state: StoreState, d: DatabaseSync | DatabaseBackend = state.backend): number | null {
+export async function syncMetaRowCount(state: StoreState): Promise<number | null> {
   try {
-    const backend = backendOf(d);
-    if (!backend.meta.hasTable()) return null;
-    const actual = backend.memories.count();
-    backend.meta.set(META_ROWS_KEY, String(actual));
-    backend.meta.set(META_ROWS_BASIS_KEY, META_ROWS_BASIS);
+    if (!(await state.backend.meta.hasTable())) return null;
+    const actual = await state.backend.memories.count();
+    await state.backend.meta.set(META_ROWS_KEY, String(actual));
+    await state.backend.meta.set(META_ROWS_BASIS_KEY, META_ROWS_BASIS);
     state.metaRows = actual;
     state.metaRowsBasis = META_ROWS_BASIS;
     return actual;
@@ -196,14 +220,14 @@ export function syncMetaRowCount(state: StoreState, d: DatabaseSync | DatabaseBa
   }
 }
 
-export function allocRowSeq(d: DatabaseSync | DatabaseBackend): number {
-  return backendOf(d).memories.allocRowSeq();
+export function allocRowSeq(state: StoreState): Promise<number> {
+  return state.backend.memories.allocRowSeq();
 }
 
 /** 老条改正文时保住它原来的 rowSeq；内存映射没这条（别的进程插的）就现查一次。 */
-export function existingRowSeq(state: StoreState, d: DatabaseSync | DatabaseBackend, id: string): number | null | undefined {
-  if (state.rowSeqById.has(id)) return state.rowSeqById.get(id);
-  return backendOf(d).memories.rowSeqOf(id);
+export function existingRowSeq(state: StoreState, id: string): Promise<number | null> {
+  if (state.rowSeqById.has(id)) return Promise.resolve(state.rowSeqById.get(id) as number);
+  return state.backend.memories.rowSeqOf(id);
 }
 
 export function normalizeRecord(m: MemoryRecord): MemoryRecord {

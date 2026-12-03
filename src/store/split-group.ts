@@ -133,7 +133,8 @@ export function splitGroupFromRecords(records: MemoryRecord[], sourceTag: string
 export function splitGroupOf(state: StoreState, sourceTag: string): SplitGroupView {
   const source = String(sourceTag || '').trim();
   if (!source) return splitGroupFromRecords([], '');
-  const rows = state.backend.memories.rowsBySource(source, ['id', 'text', 'status', 'source', 'extra', 'rowSeq']) as Array<Record<string, unknown>>;
+  // 只读视图：用同步连接读（同一条物理连接，不与异步写过界）；整组判定都是同步调用点。
+  const rows = backendOf(state.connect()).memories.rowsBySource(source, ['id', 'text', 'status', 'source', 'extra', 'rowSeq']) as Array<Record<string, unknown>>;
   const records: MemoryRecord[] = [];
   for (const row of rows) {
     const rec: MemoryRecord = { id: String(row.id), text: String(row.text ?? ''), status: String(row.status ?? 'active'), source: String(row.source ?? '') };
@@ -196,14 +197,13 @@ export function pendingSplitIds(view: SplitGroupView): string[] {
  * 一笔事务里改整组状态。只动 pending_split 行：
  * 激活不会把父条或别的组带进来，归档也不会覆盖已经 active 的段。
  */
-function setGroupStatus(state: StoreState, ids: string[], status: string, reason: string | null, label: string): number {
+async function setGroupStatus(state: StoreState, ids: string[], status: string, reason: string | null, label: string): Promise<number> {
   const list = [...new Set((Array.isArray(ids) ? ids : []).map((id) => String(id || '').trim()).filter(Boolean))];
   if (!list.length) return 0;
   const now = new Date().toISOString();
-  const changed = state.writeTx(label, (db) => {
-    const backend = backendOf(db);
+  const changed = await state.writeTx(label, async () => {
     let n = 0;
-    for (const id of list) n += backend.memories.setStatusIf(id, PENDING_SPLIT_STATUS, status, reason, now);
+    for (const id of list) n += await state.backend.memories.setStatusIf(id, PENDING_SPLIT_STATUS, status, reason, now);
     return n;
   });
   // 内存记录跟库同一口径地改（快照/召回都读 state.metas，不能只在库里改）
@@ -219,11 +219,11 @@ function setGroupStatus(state: StoreState, ids: string[], status: string, reason
 }
 
 /** 整组转 active（一笔事务）。返回真正改了几行。 */
-export function activateSplitGroup(state: StoreState, ids: string[]): number {
+export function activateSplitGroup(state: StoreState, ids: string[]): Promise<number> {
   return setGroupStatus(state, ids, 'active', null, 'split-group:activate');
 }
 
 /** 半成品整组归档（一笔事务），reason 固定 partial-split，组键与 splitGroup 标记保留。 */
-export function archiveSplitGroup(state: StoreState, ids: string[], reason = PARTIAL_SPLIT_REASON): number {
+export function archiveSplitGroup(state: StoreState, ids: string[], reason = PARTIAL_SPLIT_REASON): Promise<number> {
   return setGroupStatus(state, ids, 'archived', String(reason || PARTIAL_SPLIT_REASON), 'split-group:archive');
 }

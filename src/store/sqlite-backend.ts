@@ -1754,8 +1754,10 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
 
 /** 裸连接 / 后端都能用：测试传 DatabaseSync 时按连接缓存一个后端。 */
 export function backendOf(target: DatabaseSync | DatabaseBackend): DatabaseBackend {
-  if ((target as DatabaseBackend)?.kind === 'sqlite' && typeof (target as DatabaseBackend).transaction === 'function') {
-    return target as DatabaseBackend;
+  // sqlite 后端与 pg 后端都带 transaction/memories；裸 DatabaseSync 两者都没有。
+  const maybe = target as DatabaseBackend;
+  if ((maybe?.kind === 'sqlite' || maybe?.kind === 'pg') && typeof maybe.transaction === 'function') {
+    return maybe;
   }
   const db = target as DatabaseSync;
   const hit = BACKENDS.get(db);

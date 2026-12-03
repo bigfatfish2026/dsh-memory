@@ -23,7 +23,8 @@ export type SqlValue = SQLInputValue;
 
 /** 底层原语：所有业务模块共享同一条连接与同一套事务边界。 */
 export interface DatabaseBackend {
-  readonly kind: 'sqlite';
+  /** 后端种类：sqlite（默认）或 pg（worker 同步桥）。 */
+  readonly kind: 'sqlite' | 'pg';
   /** 人看懂的位置：库文件路径。 */
   readonly location: string;
   readonly dbPath: string;

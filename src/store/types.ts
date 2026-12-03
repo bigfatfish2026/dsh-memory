@@ -5,7 +5,8 @@
  * state（StoreState）、写入闸结果与粗实体命中，别在各自文件里另造一套。
  */
 import type { DatabaseSync } from 'node:sqlite';
-import type { DatabaseBackend } from './backend.js';
+import type { BackendAsync } from './backend-async.js';
+import type { StoreDb } from './sql/types.js';
 
 /** SQL 行：列名 → 值。store 层只有这一份行类型，读库先落到这里再收窄。 */
 export type Row = Record<string, unknown>;
@@ -263,6 +264,26 @@ export interface StoreConfig {
   whoisAttitude?: boolean;
   /** co-player 重算的跑团库路径（S8）：空 = 按 storePath 同级推。 */
   sbiDbPath?: string;
+  /**
+   * pg 镜像（2026-12-03，A 路线）：sqlite 仍是唯一事实源与读路径，
+   * 后台把增量异步同步到 pg。enabled 默认 false，关着时一个连接都不建。
+   */
+  pg?: {
+    /** 存储后端：sqlite（默认）或 pg（worker 同步桥，2026-12-03）。 */
+    backend?: 'sqlite' | 'pg';
+    enabled?: boolean;
+    host?: string;
+    port?: number;
+    database?: string;
+    /** pg 账号，默认 postgres（密码单独放 passwordFile）。 */
+    user?: string;
+    schema?: string;
+    passwordFile?: string;
+    intervalMs?: number;
+    batchSize?: number;
+    reconcileMinutes?: number;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 }
 
@@ -272,12 +293,18 @@ export type StoreStateBase = Omit<StoreState, 'backend' | 'connect' | 'tableExis
 /** store 的共享状态：各模块只拿这个对象，不另开库、不另存副本。 */
 export interface StoreState {
   cfg: StoreConfig;
+  /** pg 镜像实例（enabled 才建；默认 null，读路径完全不碰它）。 */
+  pgMirror: import('./pg-mirror.js').PgMirror | null;
   dir: string;
   dbPath: string;
   jsonlSource: string;
   rrfK: number;
-  /** 唯一的数据库后端：SQL / PRAGMA / 事务都从这里走。 */
-  backend: DatabaseBackend;
+  /** 唯一的数据库后端（异步契约）：SQL / PRAGMA / 事务都从这里走。 */
+  backend: BackendAsync<StoreDb>;
+  /**
+   * 同步连接：给还没异步化的模块（向量层 / entity-graph / person-resolve / 写闸）用。
+   * 与 backend 是同一条物理连接，事务里混用不会分家；异步票收尾时再退役。
+   */
   db: DatabaseSync | null;
   metas: MemoryRecord[];
   snapshotVersion: number;
@@ -300,8 +327,8 @@ export interface StoreState {
   llmClient: StoreLlm | null;
   llmGetter: (() => StoreLlm | null) | null;
   connect(): DatabaseSync;
-  tableExists(name: string): boolean;
-  writeTx<T>(label: string, fn: (d: DatabaseSync) => T): T;
+  tableExists(name: string): Promise<boolean>;
+  writeTx<T>(label: string, fn: () => Promise<T> | T): Promise<T>;
   currentLlm(): StoreLlm | null;
   embedTexts(texts: string[]): Promise<number[][]>;
   enqueueEntityLater(memoryId: string): void;

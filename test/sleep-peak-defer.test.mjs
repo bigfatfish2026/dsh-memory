@@ -427,8 +427,9 @@ test('待补槽跨天（未超 2 天）：作废不补，别隔天白跑一遍',
 test('sleepDeferInPeak=false：退回旧行为，贵时段照样当场补跑', async () => {
   const dir = tmpDir();
   const now = new Date();
-  const key = slotKey(now, 5, 0);
-  const cfg = makeCfg(dir, [{ hour: 5, minute: 0 }]);
+  // 00:00 档一天里任何时刻都已过点；写死 05:00 会让凌晨 00:00-04:59 跑全量时 pickDueSleepSlot 返回空。
+  const key = slotKey(now, 0, 0);
+  const cfg = makeCfg(dir, [{ hour: 0, minute: 0 }]);
   cfg.sleepDeferInPeak = false;
   writeState(cfg, {
     slots: {},

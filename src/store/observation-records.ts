@@ -363,7 +363,7 @@ export async function saveObservation(
       created: false,
       text: String(duplicate.text),
       entities: entityList(duplicate.entities),
-      evidenceIds: observationEvidence(state.backend.connect(), duplicate.id),
+      evidenceIds: observationEvidence(state.connect(), duplicate.id),
       replaced: null,
       rowSeq: state.rowSeqById.get(duplicate.id) ?? null,
       status: String(duplicate.status || OBSERVATION_INITIAL_STATUS),
@@ -424,9 +424,9 @@ export async function saveObservation(
   // 事务复验发现的歧义绑定：不拒，转待复核（复用复核链路的 pending_review + needsModelReview）
   let reviewEvidence: Array<{ id: string; basis: EvidenceBasis }> = [];
 
-  const rowSeq = commitWrite(state, {
+  const rowSeq = await commitWrite(state, {
     action: 'observation_save',
-    work: (tx) => {
+    work: async (tx) => {
       // ① 证据校验：任何一条不合格整笔拒绝，此时还没有任何写。
       //    歧义绑定不拒：下面把观察初态改成 pending_review，交复核链路判。
       reviewEvidence = assertEvidence(tx, evidenceRefs, observationKeys);
@@ -437,12 +437,12 @@ export async function saveObservation(
 
       // ② 旧观察归档：同一笔事务里直接改行，不走 archiveMemory（它会另开一笔 writeTx）
       if (archivedRow) {
-        upsertRow(state, archivedRow, existingRowSeq(state, tx, archivedRow.id) ?? allocRowSeq(tx));
+        await upsertRow(state, archivedRow, (await existingRowSeq(state, archivedRow.id)) ?? await allocRowSeq(state));
       }
 
       // ③ 观察行：rowSeq / 粗挂载 / 向量，副作用与 saveMemory 的新条路径同口径
-      const seq = allocRowSeq(tx);
-      upsertRow(state, record, seq);
+      const seq = await allocRowSeq(state);
+      await upsertRow(state, record, seq);
       writeCoarseEntities(state, tx, record.id, coarseHits, record.ts);
       state.vecDb!.insert(record.id, Float32Array.from(vec));
 

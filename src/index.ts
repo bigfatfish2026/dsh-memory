@@ -29,6 +29,7 @@ import { assertMayWrite } from './write-guard.js';
 import { llmOf } from './llm-service.js';
 import { DEFAULT_ITEM_REVIEW_NEIGHBORS } from './item-review-cache.js';
 import { DEFAULT_MEMORY_CANDIDATE_CAP, DEFAULT_VECTOR_TOP_N } from './sleep/env.js';
+import { DEFAULT_PG_MIRROR } from './store/pg-mirror.js';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { MemoryStore } from './store/memory-store.js';
 import type { StoreConfig } from './store/types.js';
@@ -90,6 +91,22 @@ export interface MemoryConfig {
     enabled?: boolean;
     rounds?: number;
     maxCallsPerRound?: number;
+    [key: string]: unknown;
+  };
+  /** pg 镜像（2026-12-03，A 路线）：sqlite 唯一读路径，后台异步搬增量，默认关。 */
+  pg?: {
+    /** 存储后端：sqlite（默认）或 pg；pg 模式下列表里的 enabled（镜像）不再启动。 */
+    backend?: 'sqlite' | 'pg';
+    enabled?: boolean;
+    host?: string;
+    port?: number;
+    database?: string;
+    user?: string;
+    schema?: string;
+    passwordFile?: string;
+    intervalMs?: number;
+    batchSize?: number;
+    reconcileMinutes?: number;
     [key: string]: unknown;
   };
   /** 实体队列（apply 里打启动行读这几个键）。 */
@@ -158,6 +175,45 @@ export const Config: Schema<MemoryConfig> = Schema.object({
   // 实体通道权重：实体匹配噪声大，1 太吃重，默认 0.65
   rankWeightEntity: Schema.number().min(0).max(3).default(0.65),
   opinionAlpha: Schema.number().min(0.01).max(0.5).default(0.1),
+
+  // ── pg 镜像（2026-12-03，t-mx6dl50b-nosu）──
+  /**
+   * A 路线：sqlite 仍是唯一事实源与读路径，后台每 intervalMs 推一批增量到 pg。
+   * enabled 默认 false —— 关着时源码一个新连接、一个定时器都不建。
+   * 密码只在启动时从 passwordFile 读 POSTGRES_PASSWORD，不进日志不进配置。
+   * 回滚：enabled 改回 false（profile 由 dsh-hmr 热监听，改完即生效；代码改动要重启）。
+   */
+  pg: Schema
+    .object({
+      /** 存储后端：sqlite（默认）或 pg（2026-12-03，t-mx6yige1-mj9f）。 */
+      backend: Schema.union(['sqlite', 'pg']).default('sqlite'),
+      enabled: Schema.boolean().default(false),
+      host: Schema.string().default(DEFAULT_PG_MIRROR.host),
+      port: Schema.number().step(1).min(1).max(65535).default(DEFAULT_PG_MIRROR.port),
+      database: Schema.string().default(DEFAULT_PG_MIRROR.database),
+      user: Schema.string().default(DEFAULT_PG_MIRROR.user),
+      schema: Schema.string().default(DEFAULT_PG_MIRROR.schema),
+      passwordFile: Schema.string().default(DEFAULT_PG_MIRROR.passwordFile),
+      /** 每 tick 间隔（ms）：每 tick 只推一步，不累积。 */
+      intervalMs: Schema.number().step(1).min(100).default(DEFAULT_PG_MIRROR.intervalMs),
+      /** 单批行数：cursor 类一次最多取多少；diff 类一页多少。 */
+      batchSize: Schema.number().step(1).min(1).default(DEFAULT_PG_MIRROR.batchSize),
+      /** 低频对账周期（分钟）：0 = 关掉对账（删除感知只剩 diff 类）。 */
+      reconcileMinutes: Schema.number().step(1).min(0).default(DEFAULT_PG_MIRROR.reconcileMinutes),
+    })
+    .default({
+      backend: 'sqlite',
+      enabled: false,
+      host: DEFAULT_PG_MIRROR.host,
+      port: DEFAULT_PG_MIRROR.port,
+      database: DEFAULT_PG_MIRROR.database,
+      user: DEFAULT_PG_MIRROR.user,
+      schema: DEFAULT_PG_MIRROR.schema,
+      passwordFile: DEFAULT_PG_MIRROR.passwordFile,
+      intervalMs: DEFAULT_PG_MIRROR.intervalMs,
+      batchSize: DEFAULT_PG_MIRROR.batchSize,
+      reconcileMinutes: DEFAULT_PG_MIRROR.reconcileMinutes,
+    }),
 
   // ── 实体队列（2026-11-13，docs/dsh-memory-save-queue-2026.md §2.4）──
   /**
@@ -726,8 +782,19 @@ export function apply(ctx: MemoryPluginContext, config: MemoryConfig): void {
   // entity_extract 队列：10 分钟一 tick，只在主会话进程里跑（worker 会话调进来直接 return）
   const entityQueue = setupEntityQueue(ctx, store, cfg as EntityWorkerConfig);
   ctx.effect(() => () => entityQueue.dispose());
+  // pg 镜像（默认关）：启动只装定时器，第一次 tick 才懒连接；卸载/退出时停表、关池。
+  const pgMirror = store.pgMirror;
+  if (pgMirror) {
+    pgMirror.start();
+    ctx.effect(() => () => { void pgMirror.stop(); });
+  }
   ctx.provide?.('memory-entity-queue', { tick: () => entityQueue.tick('manual'), stats: entityQueue.stats });
-  ctx.logger?.info?.(`dsh-memory ready: ${store.count()} 条活跃记忆 @ ${cfg.storePath}`);
+  // store 的建表/加载已改成异步（2026-12-03 内核异步化）：这句等初始化落地后再报，
+  // 失败也在这里现形，不再等到第一条工具调用。
+  void store.ready().then(
+    () => ctx.logger?.info?.(`dsh-memory ready: ${store.count()} 条活跃记忆 @ ${cfg.storePath}`),
+    (error) => ctx.logger?.warn?.(`dsh-memory 初始化失败：${String((error && (error as { message?: unknown }).message) || error)}`),
+  );
   ctx.logger?.info?.(
     `[memory] entityQueue enqueue=${cfg.entityQueue?.enqueue !== false} consume=${cfg.entityQueue?.consume === true} ` +
       `tick=${Math.round(Number(cfg.entityQueue?.tickMs || 600000) / 1000)}s batch=${Number(cfg.entityQueue?.batch || 8)} ` +

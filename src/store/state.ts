@@ -16,12 +16,22 @@
  * 顺序写在一处比藏在 state 构造函数里好查。
  */
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { ensureDir } from '../shared/fs.js';
-import { createSqliteBackend } from './sqlite-backend.js';
+import { createKyselySqliteBackend, nodeSqliteDriver } from './kysely-sqlite.js';
+import { adaptSyncBackend } from './backend-async-bridge.js';
+import { createPgBackend } from './pg-backend.js';
+import { createPgMirror } from './pg-mirror.js';
 import { enqueueEntityExtract } from '../entity-queue.js';
 import { logStore } from './log.js';
 import type { MemoryRecord, StoreConfig, StoreLlm, StoreState, StoreStateBase } from './types.js';
+
+/**
+ * 同一库文件的写事务排队：Kysely 走单连接，两个并发 save 不能同时 BEGIN；
+ * 同进程多实例（测试、CLI 同时开库）也必须按库串行，否则后一个 BEGIN 会同步等锁、
+ * 把前一个的 await 续体堵死（事件循环被 busy_timeout 卡住）。
+ */
+const TX_CHAINS = new Map<string, Promise<unknown>>();
 
 /** 远端 BGE-M3 的 /embed。超时控制在中止器上，别在调用方另加计时。 */
 async function embedRemote(apiUrl: string, texts: string[], timeoutMs: number): Promise<number[][]> {
@@ -53,6 +63,7 @@ function createInitialState(cfg: StoreConfig): StoreStateBase {
 
   return {
     cfg,
+    pgMirror: null,
     dir,
     dbPath,
     jsonlSource,
@@ -84,30 +95,45 @@ function createInitialState(cfg: StoreConfig): StoreStateBase {
 }
 
 /** 连接、取表、写事务：全部落在 state 上，任何模块拿到的都是同一条连接。 */
-function installDb(state: StoreState): void {
+function installDb(state: StoreState, openSync: () => DatabaseSync): void {
   const { cfg } = state;
 
+  /** 同步连接（向量层 / entity-graph / 写闸用）：sqlite 在 createStoreState 已开好，pg 懒开。 */
   function connect(): DatabaseSync {
-    const d = state.backend.connect();
-    state.db = d;
-    return d;
+    if (!state.db) state.db = openSync();
+    return state.db;
   }
 
-  function tableExists(name: string): boolean {
+  function tableExists(name: string): Promise<boolean> {
     return state.backend.tableExists(name);
   }
 
-  /** 写事务：正文与向量同一条连接，同一事务；失败整笔回滚 */
-  function writeTx<T>(label: string, fn: (d: DatabaseSync) => T): T {
+  /**
+   * 写事务：正文与向量同一条连接，同一事务；失败整笔回滚。
+   * 事务体是 async（仓储都是 Promise），提交/回滚由后端驱动；同步模块照旧在
+   * 同一条连接上写，SQL 天然落在这一笔里。
+   */
+  /**
+   * 写事务串行化：按库排队（同进程多实例共享一条链），一次只让一个事务 BEGIN。
+   * 以前事务体全同步，天然串行；改 await 之后必须自己排队。
+   */
+  async function writeTx<T>(label: string, fn: () => Promise<T> | T): Promise<T> {
     connect();
-    try {
-      const out = state.backend.transaction(fn);
-      state.snapshotVersion += 1;
-      return out;
-    } catch (error) {
-      logStore(cfg, 'ERROR', `${label} 写入失败，已回滚`, String((error && (error as { message?: unknown }).message) || error));
-      throw error;
-    }
+    const run = async (): Promise<T> => {
+      try {
+        const out = await state.backend.transaction(async () => fn());
+        state.snapshotVersion += 1;
+        return out;
+      } catch (error) {
+        logStore(cfg, 'ERROR', `${label} 写入失败，已回滚`, String((error && (error as { message?: unknown }).message) || error));
+        throw error;
+      }
+    };
+    const key = state.backend.location;
+    const prev = TX_CHAINS.get(key) ?? Promise.resolve();
+    const out = prev.then(run, run);
+    TX_CHAINS.set(key, out.then(() => undefined, () => undefined));
+    return out;
   }
 
   Object.assign(state, { connect, tableExists, writeTx });
@@ -178,16 +204,58 @@ function installRuntime(state: StoreState): void {
 
 export function createStoreState(cfg: StoreConfig): StoreState {
   const state = createInitialState(cfg) as StoreState;
-  state.backend = createSqliteBackend({
-    dbPath: state.dbPath,
-    allowExtension: true,
-    missingMessage: (missing: string) => {
-      const message = `记忆库不存在：${missing}（先跑 scripts/migrate-jsonl-to-sqlite.mjs）`;
-      logStore(cfg, 'ERROR', '打不开记忆库', message);
-      return message;
-    },
-  });
-  installDb(state);
+  const pgCfg = cfg.pg;
+  const usePg = pgCfg?.backend === 'pg';
+  if (usePg) {
+    const pg = createPgBackend({
+      host: pgCfg?.host as string | undefined,
+      port: pgCfg?.port as number | undefined,
+      database: pgCfg?.database as string | undefined,
+      user: pgCfg?.user as string | undefined,
+      schema: pgCfg?.schema as string | undefined,
+      passwordFile: pgCfg?.passwordFile as string | undefined,
+      timeoutMs: pgCfg?.timeoutMs as number | undefined,
+    });
+    // pg 后端还是同步门面：内核借用异步桥，连接仍由它懒开
+    state.backend = adaptSyncBackend(pg);
+    installDb(state, () => pg.connect());
+  } else {
+    // 同一条 node:sqlite 连接供两用：Kysely 的异步仓储 + 向量层/同步模块。事务不会分家。
+    const db = new DatabaseSync(state.dbPath, { allowExtension: true });
+    try {
+      db.exec('PRAGMA journal_mode = WAL;');
+      db.exec('PRAGMA busy_timeout = 5000;');
+      db.exec('PRAGMA synchronous = NORMAL;');
+    } catch { /* PRAGMA 起不来也继续，库照样能读 */ }
+    state.db = db;
+    state.backend = createKyselySqliteBackend({
+      dbPath: state.dbPath,
+      driver: nodeSqliteDriver(db),
+      missingMessage: (missing: string) => {
+        const message = `记忆库不存在：${missing}（先跑 scripts/migrate-jsonl-to-sqlite.mjs）`;
+        logStore(cfg, 'ERROR', '打不开记忆库', message);
+        return message;
+      },
+    }) as unknown as StoreState['backend'];
+    installDb(state, () => state.db as DatabaseSync);
+  }
   installRuntime(state);
+  // pg 镜像：挂在同一个后端旁边，默认关；start/stop 由插件装配处（index.ts）管。
+  // 构造不连库、不读密码文件——第一次 tick 才懒连接，连不上只退避，不影响 store 启动。
+  state.pgMirror = !usePg && cfg.pg?.enabled === true
+    ? createPgMirror({
+      db: () => state.connect(),
+      pg: cfg.pg,
+      intervalMs: Number(cfg.pg?.intervalMs),
+      batchSize: Number(cfg.pg?.batchSize),
+      reconcileMinutes: Number(cfg.pg?.reconcileMinutes),
+      log: (level, message, detail) => logStore(
+        cfg,
+        level,
+        `pg-mirror ${message}`,
+        detail === undefined || detail === null || detail === '' ? undefined : detail,
+      ),
+    })
+    : null;
   return state;
 }

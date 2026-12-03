@@ -25,7 +25,7 @@ import type { DatabaseSync } from 'node:sqlite';
 /** commitWrite 的入参：事务体 + 事务外要同步的内存账。 */
 interface CommitWriteInput {
   action: string;
-  work: (d: DatabaseSync) => number;
+  work: (d: DatabaseSync) => Promise<number> | number;
   nextMetas: MemoryRecord[];
   rowSeqId?: string | null;
   enqueueId?: string | null;
@@ -81,8 +81,8 @@ interface MergeFields {
  * 唯一的写入收尾。事务体的差异由 work(d) 提供；事务边界、版本号、内存索引、
  * 事件只在这里动，save / update / merge 共用。
  */
-export function commitWrite(state: StoreState, { action, work, nextMetas, rowSeqId, enqueueId = null }: CommitWriteInput): number {
-  const seq = state.writeTx(action, work);
+export async function commitWrite(state: StoreState, { action, work, nextMetas, rowSeqId, enqueueId = null }: CommitWriteInput): Promise<number> {
+  const seq = await state.writeTx(action, () => work(state.connect()));
   state.metas = nextMetas;
   if (rowSeqId) {
     state.rowSeqById.set(rowSeqId, seq);
@@ -113,10 +113,12 @@ function mergeReviewUpdates(nextMetas: MemoryRecord[], results: ReviewResult[]):
  * 再对每个源条单独 updateMemory，三笔以上事务；中途抛错就留下「新条已落、源条还 active」。
  * 抽成这个函数后 merge 能在同一笔里再写源条的 merged 状态。
  */
-export function writeNewRecordTx(state: StoreState, d: DatabaseSync, { record, supersededUpdates = [], coarseHits = [], vec }: WriteNewRecordInput): number {
-  const rowSeq = allocRowSeq(d);
-  upsertRow(state, record, rowSeq);
-  for (const update of supersededUpdates) upsertRow(state, update, existingRowSeq(state, d, update.id) ?? allocRowSeq(d));
+export async function writeNewRecordTx(state: StoreState, d: DatabaseSync, { record, supersededUpdates = [], coarseHits = [], vec }: WriteNewRecordInput): Promise<number> {
+  const rowSeq = await allocRowSeq(state);
+  await upsertRow(state, record, rowSeq);
+  for (const update of supersededUpdates) {
+    await upsertRow(state, update, (await existingRowSeq(state, update.id)) ?? await allocRowSeq(state));
+  }
   // 粗实体跟记忆同事务：新条落库那一刻就有实体，近邻/实体通道不空窗
   writeCoarseEntities(state, d, record.id, coarseHits, record.ts);
   state.vecDb!.insert(record.id, Float32Array.from(vec));
@@ -234,10 +236,10 @@ export async function saveMemory(
     .map((m) => supersededUpdates.find((u) => u.id === m.id) || m)
     .concat(record);
   // 向量与正文同事务：vecDb 用的是同一个 sqlite 连接；rowSeq 也在事务里取（见 allocRowSeq）
-  commitWrite(state, {
+  await commitWrite(state, {
     action: 'save',
-    work: (d) => {
-      const rowSeq = writeNewRecordTx(state, d, { record, supersededUpdates, coarseHits, vec });
+    work: async (d) => {
+      const rowSeq = await writeNewRecordTx(state, d, { record, supersededUpdates, coarseHits, vec });
       // 新条实体与记忆同笔事务登记（docs/observation-plan-v2.md §4）：交给 observation 侧重算。
       // 拆分子段传 __observeReason='split'；其余新建路径默认 'new-memory'。
       notifyEntityNamesChanged(d, state.cfg, record.entities || [], String(meta.__observeReason || 'new-memory'));
@@ -364,17 +366,17 @@ export async function updateMemory(state: StoreState, id: string, patch: MemoryP
     const at = nextMetas.findIndex((m) => m.id === archiveRow.id);
     if (at >= 0) nextMetas[at] = archiveRow;
   }
-  commitWrite(state, {
+  await commitWrite(state, {
     action: 'update',
-    work: (d) => {
+    work: async (d) => {
       // 旧挂载必须在 deleteMemoryEntity 之前取：改写/归档的受影响实体是「旧 ∪ 新」，
       // 光看 memories.entities 老列会漏掉 agent 后补的挂载（docs/observation-plan-v2.md §4）。
       const observeChanged = patch.text !== undefined || patch.entities !== undefined || patch.status === 'archived';
       const priorKeys = observeChanged ? entityKeysMountedOn(d, id) : [];
-      const rowSeq = existingRowSeq(state, d, id) ?? allocRowSeq(d);
-      upsertRow(state, next, rowSeq);
+      const rowSeq = (await existingRowSeq(state, id)) ?? await allocRowSeq(state);
+      await upsertRow(state, next, rowSeq);
       if (nextVec) state.vecDb!.replace(id, nextVec);
-      if (archiveRow) upsertRow(state, archiveRow, existingRowSeq(state, d, archiveRow.id) ?? allocRowSeq(d));
+      if (archiveRow) await upsertRow(state, archiveRow, (await existingRowSeq(state, archiveRow.id)) ?? await allocRowSeq(state));
       // 正文重写后旧挂载要跟着换：按 memory_id 全删（rule / agent 一起清），
       // 只删 origin='rule' 的话 agent 从旧正文抽出来的挂载会留在新正文上（2026-11-15，审计实体中-8）。
       // 老库没有 origin 列时整段跳过——宁可留旧行，也不能误删
@@ -530,9 +532,9 @@ export async function mergeMemories(
     .map((m) => mergedUpdates.find((u) => u.id === m.id) || supersededUpdates.find((u) => u.id === m.id) || m)
     .concat(record);
 
-  commitWrite(state, {
+  await commitWrite(state, {
     action: 'merge',
-    work: (d) => {
+    work: async (d) => {
       // 源条挂载在这笔事务里会被删，实体键必须在删除前取；和源条 entities、新条实体并集登记
       const sourceKeys: string[] = [];
       for (const id of list) {
@@ -540,8 +542,10 @@ export async function mergeMemories(
         const prior = state.metas.find((m) => m.id === id);
         sourceKeys.push(...entityKeysOf(prior?.entities || []));
       }
-      const rowSeq = writeNewRecordTx(state, d, { record, supersededUpdates, vec });
-      for (const update of mergedUpdates) upsertRow(state, update, existingRowSeq(state, d, update.id) ?? allocRowSeq(d));
+      const rowSeq = await writeNewRecordTx(state, d, { record, supersededUpdates, vec });
+      for (const update of mergedUpdates) {
+        await upsertRow(state, update, (await existingRowSeq(state, update.id)) ?? await allocRowSeq(state));
+      }
       // 源条退场，挂载跟着清：合并掉的记忆不该还挂在实体上占 mem_count / surface.count，
       // 也不该再被实体通道召回（审计实体中-7/中-8/中-9 的删除面）。
       for (const id of list) {

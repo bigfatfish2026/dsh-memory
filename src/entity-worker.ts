@@ -39,7 +39,6 @@ import {
 } from './entity-queue.js';
 import type { CurateClaim } from './entity-queue.js';
 import { gateEntityName, upsertEntity, insertMemoryEntity, entityIssue } from './entity-gate.js';
-import { hasMemoryScopeColumn } from './store/rows.js';
 import { personResolverOf } from './person-resolve.js';
 import { roleNormSet } from './person-relation.js';
 import { hasMemoryLinkTable, writeSupersedesLink } from './memory-link.js';
@@ -268,8 +267,9 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   if (!claimed.length) return null;
 
   // memories.scope 是 S4 新列：老库没跑迁移脚本时按老列读，scope 缺省按 unknown
-  const memCols = hasMemoryScopeColumn(db) ? ['id', 'text', 'ts', 'scope'] : ['id', 'text', 'ts'];
+  // （这里仍走同步兼容面：本函数的 db 是 DatabaseSync，异步化留给业务层那批票）
   const mem = backendOf(db).memories;
+  const memCols = mem.hasColumn('scope') ? ['id', 'text', 'ts', 'scope'] : ['id', 'text', 'ts'];
   const rows = claimed.map((c) => ({ ...c, mem: mem.findById(String(c.dedupe_key), memCols) as LinkCandidateRow | undefined }));
   const alive = rows.filter((r) => r.mem) as Array<ClaimedRow & { mem: LinkCandidateRow }>;
   for (const r of rows.filter((x) => !x.mem)) {
