@@ -40,6 +40,10 @@ async function ensure(): Promise<pg.Client> {
     database: config.database,
     user: config.user,
     password: config.password,
+    // 同步壳里还有未迁移的裸 SQL（split_item / merge_op 入队、实体粗路径），表名不带 schema；
+    // 连接级 search_path 指到配置的 schema，末尾保留 public 供 pgvector 类型/运算符解析。
+    // 与 store/kysely-pg.ts 的连接池配置同口径（2026-12-03：pending_ops relation 不存在）。
+    options: `-c search_path=${identifier(config.schema)},public`,
   });
   await next.connect();
   client = next;

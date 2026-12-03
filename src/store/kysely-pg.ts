@@ -42,9 +42,9 @@
  *      `MATCH ... k = ?` + 手工翻页在 pg 不需要：allow 集合直接进 WHERE，
  *      ORDER BY 距离 + LIMIT 一次出结果（见 VECTOR SQL 小节）。
  *   7. 元数据 / DDL：pg 没有 sqlite_master，tableExists / columnNames 走
- *      information_schema；exec() 走 pool.query 的简单协议（多语句 DDL 只有简单协议收，
- *      Kysely 的扩展协议一次只认一条）。backupTo 没有等价物，写 JSON 标记占位
- *      （与旧 pg-backend 同口径）。
+ *      information_schema；exec() 事务外走 pool.query 的简单协议（多语句 DDL 只有简单协议收），
+ *      事务内逐条落到 trx 连接（SAVEPOINT/RELEASE 只在事务块里有效）。
+ *      backupTo 没有等价物，写 JSON 标记占位（与旧 pg-backend 同口径）。
  *   8. LIMIT/OFFSET：Kysely 的 .limit() 在 pg 编成 `limit $n`，语义与 sqlite 一致；
  *      各方法里已经做过 Number / 下限处理，这里不再另包。
  *   9. SQLite 专有函数：group_concat→string_agg、max(a,b)→GREATEST、
@@ -570,9 +570,19 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
   }
 
   async function exec(text: string): Promise<void> {
-    // DDL 常带多条语句；Kysely 的扩展协议一次只认一条，多语句要走 pool.query 的简单协议。
-    // 事务内的 exec 落在另一条连接，DDL 本来就不该混进业务写事务。
-    await getPool().query(String(text));
+    const raw = String(text);
+    // 事务外：DDL 常带多条语句；Kysely 的扩展协议一次只认一条，多语句要走 pool.query 的简单协议。
+    if (!activeClient) {
+      await getPool().query(raw);
+      return;
+    }
+    // 事务内：exec 也是 BackendAsync 的原语，withAsyncSavepoint 靠它发 SAVEPOINT/RELEASE/
+    // ROLLBACK TO。这些语句只在事务块里有效，必须落在 trx 同一条连接上；走 pool.query
+    // 会借用另一条连接，pg 报 “SAVEPOINT can only be used in transaction blocks”
+    // （2026-12-03 实体队列 13 行全失败）。逐条执行，多语句也收。
+    for (const part of raw.split(';').map((s) => s.trim()).filter(Boolean)) {
+      await sql.raw(part).execute(activeClient);
+    }
   }
 
   /**

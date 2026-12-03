@@ -98,16 +98,6 @@ function dollarSql(sql: string): string {
   return sql.replace(/\?/g, () => `$${++n}`);
 }
 
-function normalizeExec(sql: string): string {
-  return String(sql)
-    .split(';')
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .map((part) => (/^PRAGMA\b/i.test(part) ? '' : part.replace(/^BEGIN\s+IMMEDIATE$/i, 'BEGIN')))
-    .filter(Boolean)
-    .join(';\n');
-}
-
 class PgSyncDb {
   readonly #bridge: PgBridge;
   #txDepth = 0;
@@ -816,8 +806,10 @@ export function createPgBackend(options: CreatePgBackendOptions = {}): DatabaseB
     columnNames,
     exec(sql) {
       open();
-      const text = normalizeExec(sql);
-      if (text) getBridge().exec(text);
+      // 统一走同步壳：BEGIN/COMMIT/SAVEPOINT 才会推进 #txDepth，外层事务里再套
+      // withNestedTransaction 才能正确判 isTransaction（走 bridge.exec 直发会让壳里
+      // 以为不在事务里，内层 BEGIN 把外层 COMMIT 掉，之后 SAVEPOINT 落在事务外）。
+      getShim().exec(sql);
     },
     transaction,
     readTransaction,
