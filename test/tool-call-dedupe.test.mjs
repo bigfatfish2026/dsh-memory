@@ -89,7 +89,7 @@ test('只有 partial、没等到完整件：id 按 index 兜底生成，仍唯�
   for (const c of calls) assert.ok(c.id, 'id 不能为空');
 });
 
-test('防御：assistant 里同 id 出现两次、tool 消息也重复，发请求前按 id 修掉', () => {
+test('防御：assistant 里同 id 出现两次、tool 消息也重复，发请求前按 id 修掉', async () => {
   const messages = [
     {
       role: 'assistant',
@@ -113,7 +113,7 @@ test('防御：assistant 里同 id 出现两次、tool 消息也重复，发请�
   assert.equal(messages.at(-1).role, 'user', '别的消息不能被误删');
 });
 
-test('防御：assistant 有 call 但缺 tool 消息，补一条 error 结果而不是把非法体发出去', () => {
+test('防御：assistant 有 call 但缺 tool 消息，补一条 error 结果而不是把非法体发出去', async () => {
   const messages = [
     { role: 'assistant', content: [{ type: 'tool-call', id: 'call_z', name: 'memory_recall', arguments: '{}' }] },
   ];
@@ -123,7 +123,7 @@ test('防御：assistant 有 call 但缺 tool 消息，补一条 error 结果而
   assert.equal(messages[1].isError, true);
 });
 
-test('mergeToolCalls 纯函数：重复完整件只留第一份', () => {
+test('mergeToolCalls 纯函数：重复完整件只留第一份', async () => {
   const calls = mergeToolCalls(
     [
       { id: 'a', name: 't', args: '1' },

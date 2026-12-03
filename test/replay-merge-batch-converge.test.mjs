@@ -17,6 +17,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { createStore } from '../lib/store.js';
 import { setupSleep, batchFingerprint } from '../lib/sleep.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -55,7 +58,7 @@ const REJECT_OP = {
 
 const FP = 'aaaabbbbccccdddd';
 
-function makeStore({ agentPipeline = true, statuses = {}, questionMin = 0.78 } = {}) {
+async function makeStore({ agentPipeline = true, statuses = {}, questionMin = 0.78 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-replay-converge-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -110,7 +113,7 @@ function makeStore({ agentPipeline = true, statuses = {}, questionMin = 0.78 } =
     clusterChanges: 4,
     logger: { info() {}, warn() {} },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   return { store, cfg, dir, dbPath };
 }
 
@@ -188,7 +191,7 @@ const sleepLog = (cfg) => {
 };
 
 test('空批：成员已被并掉 → 捡一次标 done（stale_members），不算失败，下轮不再出现', async () => {
-  const { store, cfg, dbPath } = makeStore({ statuses: { m_1: 'merged', m_2: 'merged' }, questionMin: 0.85 });
+  const { store, cfg, dbPath } = await makeStore({ statuses: { m_1: 'merged', m_2: 'merged' }, questionMin: 0.85 });
   seedPending(dbPath, { attempts: 2 });
   const llm = fakeLlm([() => toolChunks('{"ops":[]}')]);
   const sleep = setupSleep({ llm, provide() {}, effect: () => () => {}, tools: { register() {} } }, store, cfg);
@@ -208,7 +211,7 @@ test('空批：成员已被并掉 → 捡一次标 done（stale_members），不
 });
 
 test('空批：指纹已被整理段判过 noop / acted → 不调模型直接 done', async () => {
-  const { store, cfg, dbPath } = makeStore({ questionMin: 0.85 });
+  const { store, cfg, dbPath } = await makeStore({ questionMin: 0.85 });
   seedPending(dbPath, { key: 'aaaaaaaaaaaaaaa1' });
   seedPending(dbPath, { key: 'bbbbbbbbbbbbbbb2' });
   fs.writeFileSync(
@@ -234,7 +237,7 @@ test('空批：指纹已被整理段判过 noop / acted → 不调模型直接 d
 });
 
 test('非空批 + 模型给空 ops：算失败一次，attempts+1，第 5 次转 dead', async () => {
-  const { store, cfg, dbPath } = makeStore({ questionMin: 0.85 });
+  const { store, cfg, dbPath } = await makeStore({ questionMin: 0.85 });
   seedPending(dbPath, { attempts: 0 });
   const llm = fakeLlm([() => toolChunks('{"ops":[]}')]);
   const sleep = setupSleep({ llm, provide() {}, effect: () => () => {}, tools: { register() {} } }, store, cfg);
@@ -254,7 +257,7 @@ test('非空批 + 模型给空 ops：算失败一次，attempts+1，第 5 次转
 });
 
 test('同一批连续 6 轮重放：最多问 5 次，之后不再被捡起（不无限重来）', async () => {
-  const { store, cfg, dbPath } = makeStore({ questionMin: 0.85 });
+  const { store, cfg, dbPath } = await makeStore({ questionMin: 0.85 });
   seedPending(dbPath, { attempts: 0 });
   const llm = fakeLlm([() => toolChunks('{"ops":[]}')]);
   const sleep = setupSleep({ llm, provide() {}, effect: () => () => {}, tools: { register() {} } }, store, cfg);
@@ -270,7 +273,7 @@ test('同一批连续 6 轮重放：最多问 5 次，之后不再被捡起（�
 });
 
 test('正常批：照旧落库合并，重放段不插一手', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const llm = fakeLlm([() => toolChunks(JSON.stringify({ ops: [MERGE_OP] }))]);
   const sleep = setupSleep({ llm, provide() {}, effect: () => () => {}, tools: { register() {} } }, store, cfg);
 
@@ -284,7 +287,7 @@ test('正常批：照旧落库合并，重放段不插一手', async () => {
 });
 
 test('判死的账：同一批再失败一次（只有摘要文字变了）不许被复活', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   // 指纹按 sleep.js 的算法算，跟整理段写进来的键逐字节一致
   const cluster = SEEDS.map((s) => ({ id: s.id, text: s.text }));
   const fp = batchFingerprint(cluster);
@@ -316,7 +319,7 @@ test('判死的账：同一批再失败一次（只有摘要文字变了）不�
 });
 
 test('整理段 acted=0：写 noop 缓存 + 落一笔账，下一轮不再问模型（6 轮只问 1 次）', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const llm = fakeLlm([() => toolChunks(JSON.stringify({ ops: [REJECT_OP] }))]);
   const sleep = setupSleep({ llm, provide() {}, effect: () => () => {}, tools: { register() {} } }, store, cfg);
 
@@ -345,7 +348,7 @@ test('整理段 acted=0：写 noop 缓存 + 落一笔账，下一轮不再问模
 });
 
 test('整理段 acted=0：缓存被轮转掉也不无账重来，attempts 爬到 5 转 dead 且不复活', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const llm = fakeLlm([() => toolChunks(JSON.stringify({ ops: [REJECT_OP] }))]);
   const sleep = setupSleep({ llm, provide() {}, effect: () => () => {}, tools: { register() {} } }, store, cfg);
 

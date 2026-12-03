@@ -11,6 +11,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { createStore } from '../lib/store.js';
 import { setupSleep } from '../lib/sleep.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -51,7 +54,7 @@ const GOOD_OP = {
   reason: '同一台机器的两条状态',
 };
 
-function makeStore() {
+async function makeStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cache-rejected-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -96,7 +99,7 @@ function makeStore() {
     clusterChanges: 4,
     logger: { info() {}, warn() {} },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   return { store, cfg };
 }
 
@@ -135,7 +138,7 @@ const sleepOf = (llm, store, cfg) => setupSleep(
 );
 
 test('整批被证据校验打回：不写 organizeCache，下一轮还要再问', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   const llm = fakeLlm([() => toolChunks(JSON.stringify({ ops: [BAD_OP] }))]);
   const sleep = sleepOf(llm, store, cfg);
 
@@ -152,7 +155,7 @@ test('整批被证据校验打回：不写 organizeCache，下一轮还要再问
 });
 
 test('明确空 ops：noop 照旧写缓存，下一轮命中不再问', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   const llm = fakeLlm([() => toolChunks('{"ops":[]}')]);
   const sleep = sleepOf(llm, store, cfg);
 
@@ -169,7 +172,7 @@ test('明确空 ops：noop 照旧写缓存，下一轮命中不再问', async ()
 });
 
 test('真落地：acted 照旧写缓存', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   const llm = fakeLlm([() => toolChunks(JSON.stringify({ ops: [GOOD_OP] }))]);
   const sleep = sleepOf(llm, store, cfg);
 
@@ -181,7 +184,7 @@ test('真落地：acted 照旧写缓存', async () => {
 });
 
 test('dryRun：rejected 也不留缓存痕迹', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   const llm = fakeLlm([() => toolChunks(JSON.stringify({ ops: [BAD_OP] }))]);
   const sleep = sleepOf(llm, store, cfg);
 

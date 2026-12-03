@@ -19,6 +19,9 @@ import { setupSleep } from '../lib/sleep.js';
 import { enqueue, claimChannelOps, channelStats } from '../lib/ingest-index.js';
 import { kindsOfChannel } from '../lib/kind-handlers.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 const MEMORY_DDL = `CREATE TABLE memories (
   id TEXT PRIMARY KEY, text TEXT NOT NULL, tags TEXT, source TEXT, ts TEXT, type TEXT,
@@ -67,7 +70,7 @@ function fakeCtx() {
   };
 }
 
-function makeStore() {
+async function makeStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-parity-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -97,7 +100,7 @@ function makeStore() {
     pipeline: { writeGate: true, writeGateThreshold: 0.9, textLint: false, lintReview: false },
     organizePipelineMode: 'pool',
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   store.attachLlm(fakeLlm());
   return { store, cfg, dbPath, dir };
 }
@@ -107,7 +110,7 @@ async function seed(store, cfg) {
   const b = await store.save('树莓派风扇转速 3200 转，温度 46 度', ['infra'], 'test', { type: 'world' });
   const db = store.db();
   const now = Date.now();
-  enqueue(db, 'merge_op', 'mo-1', {
+  await enqueue(db, 'merge_op', 'mo-1', {
     batch: 'b1',
     op: 'update',
     ids: [String(a.id)],
@@ -115,7 +118,7 @@ async function seed(store, cfg) {
     evidence: [{ id: String(a.id), quote: '树莓派温度 45 度' }],
     source: [{ id: String(a.id), text: String(a.text), type: 'world' }],
   }, { now });
-  enqueue(db, 'dedupe_check', 'dc-1', {
+  await enqueue(db, 'dedupe_check', 'dc-1', {
     action: 'save',
     candidate: { text: '树莓派今天温度 47 度。', tags: ['infra'], type: 'world', source: 'replay:test' },
     ids: [],
@@ -134,7 +137,7 @@ function snapshot(store) {
 
 test('对拍：同一队列，legacy 整队 replay 与 pool 单条 replay 的账本+记忆逐条一致', async () => {
   // A：legacy 式
-  const A = makeStore();
+  const A = await makeStore();
   await seed(A.store, A.cfg);
   const sleepA = setupSleep(fakeCtx(), A.store, A.cfg);
   const outA = await sleepA.__replay({});
@@ -142,25 +145,25 @@ test('对拍：同一队列，legacy 整队 replay 与 pool 单条 replay 的账
   assert.ok(outA.dedupe_check?.done >= 1, `legacy 式 dedupe_check 要落账：${JSON.stringify(outA)}`);
 
   // B：pool 式（compact 通道逐条领）
-  const B = makeStore();
+  const B = await makeStore();
   await seed(B.store, B.cfg);
   const sleepB = setupSleep(fakeCtx(), B.store, B.cfg);
   const dbB = B.store.db();
   let claimed = 0;
   for (;;) {
-    const [op] = claimChannelOps(dbB, 'compact', 1, { now: Date.now(), kinds: kindsOfChannel('compact') });
+    const [op] = await claimChannelOps(dbB, 'compact', 1, { now: Date.now(), kinds: kindsOfChannel('compact') });
     if (!op) break;
     claimed += 1;
     await sleepB.__replay({ onlyOps: [op] });
   }
   assert.ok(claimed >= 2, `compact 池至少领到 2 条，实测 ${claimed}`);
-  assert.equal(channelStats(dbB, 'compact').done >= 2, true, 'compact 队列收口');
+  assert.equal((await channelStats(dbB, 'compact')).done >= 2, true, 'compact 队列收口');
 
   assert.deepEqual(snapshot(B.store), snapshot(A.store));
 });
 
 test('对拍：queue 空时两边都不产事件（不空转）', async () => {
-  const A = makeStore();
+  const A = await makeStore();
   const sleepA = setupSleep(fakeCtx(), A.store, A.cfg);
   assert.deepEqual(await sleepA.__replay({}), {});
   const before = snapshot(A.store);

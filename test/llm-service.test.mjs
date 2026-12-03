@@ -20,6 +20,9 @@ import { createStore } from '../lib/store.js';
 import { setupSleep } from '../lib/sleep.js';
 import { LlmUnavailableError, contextStateOf, isLlmUnavailable, llmOf } from '../lib/llm-service.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -35,7 +38,7 @@ const SEEDS = [
   { id: 'm_3', text: '树莓派温度 45 度，风扇 3000 转。', vec: [0.8, 0, 0.6, 0] },
 ];
 
-function makeStore(extra = {}) {
+async function makeStore(extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-llm-inactive-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -87,7 +90,7 @@ function makeStore(extra = {}) {
     logger: { info() {}, warn() {} },
     ...extra,
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   return { store, cfg, dir };
 }
 
@@ -195,7 +198,7 @@ function seedSession(cfg, { files = 1 } = {}) {
   }
 }
 
-test('失效 ctx：直接读 ctx.llm 会抛 inactive context，llmOf 走 ctx.get 仍能取到', () => {
+test('失效 ctx：直接读 ctx.llm 会抛 inactive context，llmOf 走 ctx.get 仍能取到', async () => {
   const llm = { stream() {} };
   const dead = fakeCtx({ llm, fiber: { uid: null, state: 4 } });
   assert.throws(() => dead.llm, /cannot get required service "llm" in inactive context/);
@@ -216,7 +219,7 @@ test('失效 ctx：直接读 ctx.llm 会抛 inactive context，llmOf 走 ctx.get
 });
 
 test('接管路径（失效 ctx）：merge 用同一套 llmOf 取 llm，照常问模型', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   const llm = fakeLlm([() => toolChunks('{"ops":[]}')]);
   const ctx = fakeCtx({ llm, fiber: { uid: null, state: 4 } });
   const sleep = setupSleep(ctx, store, cfg);
@@ -228,7 +231,7 @@ test('接管路径（失效 ctx）：merge 用同一套 llmOf 取 llm，照常�
 });
 
 test('取不到 llm：merge 第一批就中止，一行醒目日志带服务名与 ctx 状态，不落 pending', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   const ctx = fakeCtx({ get: () => undefined, fiber: { uid: null, state: 4 } });
   const sleep = setupSleep(ctx, store, cfg);
 
@@ -248,7 +251,7 @@ test('取不到 llm：merge 第一批就中止，一行醒目日志带服务名�
 });
 
 test('接管路径整轮：中途 llm 掉了 → merge 第一批中止，整轮 failed，不落 slot', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   seedSession(cfg);
   // 上一实例留下的锁：start() 立即补判 → 接管 → scheduledRun。
   fs.writeFileSync(cfg.stateFile, JSON.stringify({
@@ -281,7 +284,7 @@ test('接管路径整轮：中途 llm 掉了 → merge 第一批中止，整轮 
 });
 
 test('正常定时路径整轮：merge 照旧跑完并 markSlot', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   seedSession(cfg);
 
   const llm = fakeLlm([() => textChunks('[]'), () => toolChunks('{"ops":[]}')]);
@@ -301,7 +304,7 @@ test('正常定时路径整轮：merge 照旧跑完并 markSlot', async () => {
 });
 
 test('预检能取、第一批真取时没了：worker 当场停，剩余批次不再发', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   const llm = fakeLlm([() => toolChunks('{"ops":[]}')]);
   let llmGets = 0;
   const ctx = fakeCtx({
@@ -321,7 +324,7 @@ test('预检能取、第一批真取时没了：worker 当场停，剩余批次�
 });
 
 test('老分簇路径同样 fail-loud：一批都不问就整轮失败', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   cfg.pipeline = { ...cfg.pipeline, agentPipeline: false };
   const ctx = fakeCtx({ get: () => undefined, fiber: { uid: null, state: 4 } });
   const sleep = setupSleep(ctx, store, cfg);

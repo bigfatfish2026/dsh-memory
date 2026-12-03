@@ -178,7 +178,7 @@ interface RedoAfterLintArgs {
   maxChars: number;
   log?: ((line: string) => void) | null;
   keepParts: SplitPart[];
-  rejectAll: (entries: ReviewItem[]) => void;
+  rejectAll: (entries: ReviewItem[]) => void | Promise<void>;
   state: LintState;
 }
 
@@ -851,7 +851,7 @@ async function askParts({
 }
 
 /** 读同一条 split_item 的旧 payload（回队时合并用）；表不在/JSON 坏一律当空对象。 */
-function priorSplitPayload(db: DatabaseSync, sourceId: unknown): Row {
+async function priorSplitPayload(db: DatabaseSync, sourceId: unknown): Promise<Row> {
   try {
     const row = backendOf(db).queues.pendingOpByKindKey('split_item', String(sourceId)) as { payload_json?: string } | undefined;
     const parsed = row?.payload_json ? JSON.parse(row.payload_json) : null;
@@ -871,7 +871,7 @@ function priorSplitPayload(db: DatabaseSync, sourceId: unknown): Row {
  *
  * @returns {object|null} pending_ops 行；没表/写失败返回 null（只记日志）
  */
-export function recordSplitFailure(db: DatabaseSync | null, { sourceId, text = '', type = '', reason = 'split_fail', attempt = 0, countAttempt = true, log = null, now = Date.now() }: RecordSplitFailureOptions = {} as RecordSplitFailureOptions): Row | null {
+export async function recordSplitFailure(db: DatabaseSync | null, { sourceId, text = '', type = '', reason = 'split_fail', attempt = 0, countAttempt = true, log = null, now = Date.now() }: RecordSplitFailureOptions = {} as RecordSplitFailureOptions): Promise<Row | null> {
   if (!db) {
     log?.(`[split] WARN 没有 pending_ops，split_item 只记日志 item=${sourceId} reason=${reason}`);
     return null;
@@ -880,13 +880,13 @@ export function recordSplitFailure(db: DatabaseSync | null, { sourceId, text = '
     // 回队是「更新失败账」，不是「重新入队」：入队时的 scope/tags/entities/op/batch/ids 都还在
     // 原 payload 里，整份重写会把它们丢掉，source_id 还会被改写成队列键（split:<sha1>），
     // 消费端 partSourceOf 于是拼出 sleep:split:split:<sha1>（2026-12-01 F0）。
-    const old = priorSplitPayload(db, sourceId);
+    const old = await priorSplitPayload(db, sourceId);
     // 队列键不是 memories.id：老 payload 明确记着 source_id='' 就保持空。老行没有这个字段时，
     // 只有 shape 像 split:<16 hex> 的键才按队列键处理，记忆 id 原样保留。
     const payloadSourceId = old.source_id !== undefined
       ? String(old.source_id)
       : (/^split:[0-9a-f]{16}$/.test(String(sourceId)) ? '' : String(sourceId));
-    const row = enqueue(db, 'split_item', String(sourceId), {
+    const row = await enqueue(db, 'split_item', String(sourceId), {
       ...old,
       source_id: payloadSourceId,
       text: String(text ?? ''),
@@ -896,7 +896,7 @@ export function recordSplitFailure(db: DatabaseSync | null, { sourceId, text = '
       attempt: Number(attempt) || 0,
     }, { now });
     // increment:false 走 ledger.release：只放回 pending、attempts 原样（see ingest-queue.markOp）。
-    const after = markOp(db, row.id as string | number, 'pending', reason, { now, increment: countAttempt !== false });
+    const after = await markOp(db, row.id as string | number, 'pending', reason, { now, increment: countAttempt !== false });
     log?.(
       `[split] item=${sourceId} 未通过校验 reason=${reason} attempts=${after?.attempts ?? '?'} ` +
         `status=${after?.status || 'pending'}${countAttempt === false ? ' 不计尝试' : ''} 原文未动`,
@@ -988,9 +988,9 @@ async function applyLintReview({
   let finalParts = dedupedKeep.parts;
   let lintDiscards: SplitPart[] = [];
   let dedupeDiscards: SplitPart[] = [...dedupedKeep.dropped];
-  const rejectAll = (entries: ReviewItem[]) => {
+  const rejectAll = async (entries: ReviewItem[]) => {
     const list = mergeReviewRejects(entries, judged.redo);
-    recordLintRejects(db, list.map((r) => ({ ...r, sourceId })), { action: 'split', sourceId, log } as unknown as { action?: string; sourceId?: string; log?: (line: string) => void });
+    await recordLintRejects(db, list.map((r) => ({ ...r, sourceId })), { action: 'split', sourceId, log } as unknown as { action?: string; sourceId?: string; log?: (line: string) => void });
     state.lintRejected += list.length;
   };
 
@@ -1005,7 +1005,7 @@ async function applyLintReview({
     dedupeDiscards = redone.dedupeDiscards;
   } else {
     // 已经重做过一次：不再循环，直接落账
-    rejectAll(judged.redo);
+    await rejectAll(judged.redo);
     lintDiscards = judged.redo.map(discardOf);
   }
   return {
@@ -1033,7 +1033,7 @@ async function redoAfterLint({
     log?.(`[split] item=${sourceId} lint 重做调用失败：${String((error && (error as Error).message) || error).slice(0, 120)}`);
   }
   if (!retryAnswer) {
-    rejectAll(judged.redo);
+    await rejectAll(judged.redo);
     const kept = dedupeParts(keepParts);
     return { parts: kept.parts, lintDiscards: firstRoundDiscards, dedupeDiscards: kept.dropped };
   }
@@ -1041,7 +1041,7 @@ async function redoAfterLint({
   if (!retryChecked.ok) {
     // 重做那版切分不合格：第一轮被打回的按复核结果落账，不入库
     log?.(`[split] item=${sourceId} lint 重做版切分不合格（${retryChecked.reason}），按第一轮结果处理`);
-    rejectAll(judged.redo);
+    await rejectAll(judged.redo);
     const kept = dedupeParts(keepParts);
     return { parts: kept.parts, lintDiscards: firstRoundDiscards, dedupeDiscards: kept.dropped };
   }
@@ -1049,7 +1049,7 @@ async function redoAfterLint({
   const passed = retryLint.accepted.map((entry) => entry.item);
   if (retryLint.rejected.length) {
     const list = mergeReviewRejects(retryLint.rejected.map((r) => ({ ...r, sourceId })), judged.redo);
-    recordLintRejects(db, list, { action: 'split', sourceId, log } as unknown as { action?: string; sourceId?: string; log?: (line: string) => void });
+    await recordLintRejects(db, list, { action: 'split', sourceId, log } as unknown as { action?: string; sourceId?: string; log?: (line: string) => void });
     // 重做版里仍被拒的段已经落账，这里只累加计数
     state.lintRejected += list.length;
   }
@@ -1115,7 +1115,7 @@ export async function split(opts: SplitOptions = {}): Promise<SplitResult | unde
   // 预检根本不写 pending_ops，别把两条路混算（2026-11-23 t-mwszo23a-iwxs）。
   if (!hasLegalCutPoint(source)) {
     log?.(`[split] 预检不可拆 跳过模型 item=${sourceId} len=${source.length}`);
-    recordSplitFailure(db, {
+    await recordSplitFailure(db, {
       sourceId, text: source, type, reason: 'precheck_unavoidable: 正文中没有合法切点', attempt, countAttempt: false, log,
     });
     return { unavoidable: true, reason: 'precheck_unavoidable: 正文中没有合法切点', parts: [], rounds: 0, precheck: true };
@@ -1186,7 +1186,7 @@ export async function split(opts: SplitOptions = {}): Promise<SplitResult | unde
         if (!linted.ok) {
           // 剔掉不合格的段后不够两段：整条退拆，原文一个字不动
           log?.(`[split] item=${sourceId} lint 后只剩 ${linted.parts.length} 段，整条退拆`);
-          recordSplitFailure(db, { sourceId, text: source, type, reason: 'lint_reject_remaining_lt_2', attempt, log });
+          await recordSplitFailure(db, { sourceId, text: source, type, reason: 'lint_reject_remaining_lt_2', attempt, log });
           return undefined;
         }
         return {
@@ -1211,7 +1211,7 @@ export async function split(opts: SplitOptions = {}): Promise<SplitResult | unde
       if (checked.unavoidable) {
         const reason = checked.reason || 'unavoidable';
         log?.(`[split] unavoidable item=${sourceId} reason=${reason}`);
-        recordSplitFailure(db, { sourceId, text: source, type, reason: `unavoidable: ${reason}`, attempt, log });
+        await recordSplitFailure(db, { sourceId, text: source, type, reason: `unavoidable: ${reason}`, attempt, log });
         return { unavoidable: true, reason, parts: [], rounds: round, source: answer.source };
       }
       lastReason = checked.reason!;
@@ -1236,7 +1236,7 @@ export async function split(opts: SplitOptions = {}): Promise<SplitResult | unde
     `[split] WARN item=${sourceId} ${rounds + cutRetried} 次没切合格（${lastReason}${lastHint ? `：${lastHint}` : ''}），` +
       '原文保持不动，落 pending 等下一轮',
   );
-  recordSplitFailure(db, { sourceId, text: source, type, reason: lastReason, attempt, log });
+  await recordSplitFailure(db, { sourceId, text: source, type, reason: lastReason, attempt, log });
   return undefined;
 }
 

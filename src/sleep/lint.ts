@@ -202,7 +202,7 @@ async function lintRedoOnce({ agent, action, actions, ask, trace = (line: string
   const secondLint = second ? lintActions(second) : null;
   const stillRejected = mergeReviewRejects(secondLint ? secondLint.rejected : judged.redo, judged.redo);
   const merged = secondLint ? mergeLintRounds(kept, secondLint.actions) : kept;
-  recordLintRejects(pendingDb(), stillRejected, { action, log: trace });
+  await recordLintRejects(pendingDb(), stillRejected, { action, log: trace });
   const passed = merged.merge.length + merged.update.length + merged.add.length;
   trace(
     `[lint] ${action}：重做后仍拒 ${stillRejected.length} 条（已记 lint_reject，带复核理由），通过 ${passed} 条`,

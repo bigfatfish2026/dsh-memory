@@ -12,7 +12,6 @@ import { enqueue, MAX_ATTEMPTS } from '../ingest-index.js';
 import { recordAttempt } from '../ledger.js';
 import { dateOnly, entityList, normalizeType } from './types.js';
 import { logStore } from './log.js';
-import { backendOf } from './sqlite-backend.js';
 import type {
   CandidateSource, DedupeDiagnostics, DiscardedRecord, LintReview, MemoryRecord, StoreState,
   WriteGateResult,
@@ -70,13 +69,13 @@ export interface WriteGateOptions {
  * @returns {null} 通过
  * @throws {Error} code=LINT_REJECT，带 violations / text
  */
-export function assertTextLint(
+export async function assertTextLint(
   state: StoreState,
   action: string,
   text: string,
   source: string | CandidateSource | null | undefined,
   review: LintReview | null = null,
-): null {
+): Promise<null> {
   const { cfg } = state;
   if (cfg.pipeline?.textLint === false) return null;
   const result = lintMemoryText(text);
@@ -109,7 +108,7 @@ export function assertTextLint(
       `n=${result.violations.length} ${reason} text40=${String(text).slice(0, 40)}`,
   );
   try {
-    recordDiscard(state.connect(), { text, sourceFile: 'lint_reject' }, { verdict: 'LINT_REJECT', reason });
+    await recordDiscard(state.backend, { text, sourceFile: 'lint_reject' }, { verdict: 'LINT_REJECT', reason });
   } catch (error) {
     logStore(cfg, 'WARN', '[lint] lint_reject 落 discards 失败', String((error && (error as { message?: unknown }).message) || error));
   }
@@ -171,7 +170,7 @@ export async function assertWriteAllowed(
   const lintReview = opts.lintReview && typeof opts.lintReview === 'object' ? opts.lintReview : null;
   const diagnostics: DedupeDiagnostics = {};
   const result = await dedupe({
-    target: { db: state.connect, vectors: state.vecDb, all: () => state.metas },
+    target: state.backend,
     candidate,
     diagnostics,
     llm,
@@ -195,7 +194,7 @@ export async function assertWriteAllowed(
     const detail =
       `未决原因：source=${last.source || '-'} raw=${String(last.rawHead || '').slice(0, 120)}` +
       ` err=${last.error || diagnostics.lastError || '未知'}`;
-    enqueueDedupePending(state, action, candidate, ids, `dedupe_no_verdict ${detail}`.slice(0, 400), lintReview);
+    await enqueueDedupePending(state, action, candidate, ids, `dedupe_no_verdict ${detail}`.slice(0, 400), lintReview);
     const sourceLabel = typeof candidate.source === 'string'
       ? candidate.source
       : (candidate.source?.session || candidate.source?.id || candidate.sourceFile || '-');
@@ -209,7 +208,7 @@ export async function assertWriteAllowed(
   }
 
   if (result.verdict === 'DUPLICATE') {
-    recordDiscard(state.connect(), { text, sourceFile: candidate.sourceFile }, result);
+    await recordDiscard(state.backend, { text, sourceFile: candidate.sourceFile }, result);
   }
   logStore(
     cfg,
@@ -221,17 +220,17 @@ export async function assertWriteAllowed(
 }
 
 /** 裁决未决时落一条 pending_ops，交给 sleep 的重放段（§4.2）。没有表就只记日志，不静默丢。 */
-export function enqueueDedupePending(
+export async function enqueueDedupePending(
   state: StoreState,
   action: string,
   candidate: GateCandidate,
   ids: string[],
   lastError: string,
   lintReview: LintReview | null = null,
-): boolean {
+): Promise<boolean> {
   const { cfg } = state;
   try {
-    if (!state.tableExists('pending_ops')) {
+    if (!(await state.tableExists('pending_ops'))) {
       logStore(cfg, 'WARN', '写入闸未决但没有 pending_ops 表', '先跑 scripts/apply-pipeline-schema.mjs');
       return false;
     }
@@ -246,9 +245,8 @@ export function enqueueDedupePending(
     });
     const dedupeKey = sha1Hex(payload);
     const now = Date.now();
-    const conn = state.connect();
-    const prior = backendOf(conn).queues.pendingOpByKindKey('dedupe_check', dedupeKey);
-    enqueue(conn, 'dedupe_check', dedupeKey, payload, {
+    const prior = await state.backend.queues.pendingOpByKindKey('dedupe_check', dedupeKey);
+    await enqueue(state.backend, 'dedupe_check', dedupeKey, payload, {
       now,
       nextTryAt: now + 60000,
       reviveDead: true,
@@ -259,7 +257,7 @@ export function enqueueDedupePending(
       // 重放段判死看的是「重放又失败了几次」，和 2026-11-06 之前的老行为一致）
       // 记账口径统一走 ledger.recordAttempt（+1、原因截 500）；这里不判死，状态留给重放段。
       const rec = recordAttempt({ attempts: prior.attempts as number, maxAttempts: MAX_ATTEMPTS, error: lastError as unknown as null, now });
-      backendOf(conn).queues.updatePendingOpByKindKey('dedupe_check', dedupeKey, {
+      await state.backend.queues.updatePendingOpByKindKey('dedupe_check', dedupeKey, {
         attempts: rec.attempts, nextTryAt: now + 60000, lastError: rec.message, updatedTs: now,
       });
     }

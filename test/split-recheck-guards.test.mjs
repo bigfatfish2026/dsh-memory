@@ -80,7 +80,7 @@ function fakeStore({ archiveFails = 0 } = {}) {
 
 test('① 生产者永不 settle：超时后打 WARN 收尾，整轮不挂死', async () => {
   const { db } = tmpDb();
-  enqueue(db, 'split_item', SRC_ID, { source_id: SRC_ID, text: SOURCE, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', SRC_ID, { source_id: SRC_ID, text: SOURCE, type: 'world' }, { now: 1 });
   const logs = [];
   const started = Date.now();
   // 生产者永不 resolve：模拟某路 drain 的模型调用不返回
@@ -109,14 +109,14 @@ test('① 生产者永不 settle：超时后打 WARN 收尾，整轮不挂死', 
 
 test('② 本轮失败的 op 在补扫里不再被领：attempts 不涨，新活照常落库', async () => {
   const { db } = tmpDb();
-  enqueue(db, 'split_item', SRC_ID, { source_id: SRC_ID, text: SOURCE, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', SRC_ID, { source_id: SRC_ID, text: SOURCE, type: 'world' }, { now: 1 });
   const store = fakeStore({ archiveFails: 1 });
   const OTHER = '第三条讲风扇转速一千二百转。第四条讲机柜后面的灰没擦。';
   let produced = 0;
   // 生产者收工时再排一条无原条的活：拿到补扫轮里（只排一次，第二次收工信号是空转）
-  const awaitProducers = () => {
+  const awaitProducers = async () => {
     produced += 1;
-    if (produced === 1) enqueue(db, 'split_item', 'other_key', { text: OTHER, type: 'world' }, { now: 2 });
+    if (produced === 1) await enqueue(db, 'split_item', 'other_key', { text: OTHER, type: 'world' }, { now: 2 });
   };
 
   const logs = [];

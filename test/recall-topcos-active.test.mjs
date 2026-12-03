@@ -14,6 +14,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { createStore } from '../lib/store.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -27,7 +30,7 @@ const vecOf = (cos) => [cos, Math.sqrt(Math.max(0, 1 - cos * cos)), 0, 0];
 
 const QUERY = 'ZQ 阴天出门带伞吗';
 
-function makeStore(seedRows) {
+async function makeStore(seedRows) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-topcos-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -57,11 +60,11 @@ function makeStore(seedRows) {
     embed: async (texts) => texts.map(() => [1, 0, 0, 0]),
     logger: { info() {}, warn() {} },
   };
-  return { store: createStore(cfg), dir, dbPath, cfg };
+  return { store: await readyStore(cfg), dir, dbPath, cfg };
 }
 
 test('archived 0.95 + active 0.5：入选线按 active 算，archived 仍在但排后面', async () => {
-  const { store } = makeStore([
+  const { store } = await makeStore([
     { id: 'm_arch', text: '风扇转速三千转，散热片是铜的。', cos: 0.95, status: 'archived' },
     { id: 'm_act_hi', text: '磁盘还剩百分之十五的空间。', cos: 0.5 },
     { id: 'm_act_lo', text: '内存还剩两吉字节可用。', cos: 0.47 },
@@ -79,7 +82,7 @@ test('archived 0.95 + active 0.5：入选线按 active 算，archived 仍在但�
 });
 
 test('一条 active 都没有：topCos 退回全候选最大值，不死于 NaN', async () => {
-  const { store } = makeStore([
+  const { store } = await makeStore([
     { id: 'm_a1', text: '风扇转速三千转，散热片是铜的。', cos: 0.95, status: 'archived' },
     { id: 'm_a2', text: '磁盘还剩百分之十五的空间。', cos: 0.9, status: 'merged' },
   ]);

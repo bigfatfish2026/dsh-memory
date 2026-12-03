@@ -10,7 +10,7 @@ function snapshotFrom(config) {
   return { line, lines };
 }
 
-test('快照行带三个开关与阈值', () => {
+test('快照行带三个开关与阈值', async () => {
   const { line } = snapshotFrom(
     // 2026-11-14：ingestBudget / replayBudget 删了，旧配置键传进来也不报
     Config({ pipeline: { ingestAck: true, agentPipeline: false, writeGate: true, writeGateThreshold: 0.8, ingestBudget: 7, replayBudget: 3 } }),
@@ -23,7 +23,7 @@ test('快照行带三个开关与阈值', () => {
   assert.doesNotMatch(line, /ingestBudget|replayBudget/);
 });
 
-test('默认配置报 false 与默认阈值', () => {
+test('默认配置报 false 与默认阈值', async () => {
   const { line } = snapshotFrom(Config({}));
   assert.match(line, /ingestAck=false/);
   assert.match(line, /agentPipeline=false/);
@@ -34,7 +34,7 @@ test('默认配置报 false 与默认阈值', () => {
   assert.match(line, / v=\d+\.\d+\.\d+/);
 });
 
-test('pipeline 整块缺失时也不抛，按默认值报', () => {
+test('pipeline 整块缺失时也不抛，按默认值报', async () => {
   const line = pipelineSnapshotLine({ storePath: '/nonexistent-memory-dir' }, { version: '9.9.9', store: 'jsonl' });
   assert.equal(
     line,

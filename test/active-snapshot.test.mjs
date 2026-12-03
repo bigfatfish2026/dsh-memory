@@ -15,6 +15,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { createActiveSnapshot } from '../lib/active-snapshot.js';
 import { createStore } from '../lib/store.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 const MEMORY_DDL = `CREATE TABLE memories (
   id TEXT PRIMARY KEY, text TEXT NOT NULL, tags TEXT, source TEXT, ts TEXT, type TEXT,
@@ -40,7 +43,7 @@ CREATE TABLE entity_issue (memory_id TEXT NOT NULL DEFAULT '', entity_norm TEXT 
   PRIMARY KEY (memory_id, entity_norm, reason)) WITHOUT ROWID;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);`;
 
-function makeStore() {
+async function makeStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-snap-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -60,10 +63,10 @@ function makeStore() {
     logger: { info() {}, warn() {} },
     pipeline: { writeGate: false },
   };
-  return { store: createStore(cfg), dir };
+  return { store: await readyStore(cfg), dir };
 }
 
-test('原语：同版本只 load 一次、invalidate 强制重取、版本变化自动重取', () => {
+test('原语：同版本只 load 一次、invalidate 强制重取、版本变化自动重取', async () => {
   let loads = 0;
   let v = 1;
   const snap = createActiveSnapshot({
@@ -87,7 +90,7 @@ test('原语：同版本只 load 一次、invalidate 强制重取、版本变化
 });
 
 test('store 集成：save 之后快照能读到新条，版本号递增', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const before = store.snapshot();
   assert.equal(before.list.length, 0);
   const v0 = store.snapshotVersion();
@@ -101,7 +104,7 @@ test('store 集成：save 之后快照能读到新条，版本号递增', async 
 });
 
 test('store 集成：update 后 byId 是新状态，archive 后不在活跃快照里', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const rec = await store.save('树莓派温度 45 度', ['infra'], 'agent', { type: 'world' });
   await store.update(rec.id, { text: '树莓派温度 46 度' });
   assert.equal(store.snapshot().byId.get(rec.id).text, '树莓派温度 46 度', 'update 后读到新正文');
@@ -112,7 +115,7 @@ test('store 集成：update 后 byId 是新状态，archive 后不在活跃快�
   assert.equal(snap.list.length, 0);
 });
 
-test('原语兜底：不传 version 只取一次；load 返回空/非 Map 不炸', () => {
+test('原语兜底：不传 version 只取一次；load 返回空/非 Map 不炸', async () => {
   let loads = 0;
   const snap = createActiveSnapshot({ load: () => { loads += 1; return null; } });
   const a = snap.get();

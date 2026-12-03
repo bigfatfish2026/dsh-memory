@@ -195,7 +195,7 @@ test('真注入：判据就是 dsh-price-clock 的 isCheapNow（固定时刻对�
   assert.equal(isCheapNow(new Date('2026-11-11T10:00:00+08:00')), false, '周三上午确实判得贵');
 });
 
-test('注入成功 + 判据说贵：走推迟分支、记 owedSlots、日志写明推迟', () => {
+test('注入成功 + 判据说贵：走推迟分支、记 owedSlots、日志写明推迟', async () => {
   const dir = tmpDir();
   const cfg = makeCfg(dir, [{ hour: new Date().getHours(), minute: new Date().getMinutes() }]);
   cfg.priceClockFile = writeFakeClock(dir);
@@ -216,7 +216,7 @@ test('注入成功 + 判据说贵：走推迟分支、记 owedSlots、日志写�
   }
 });
 
-test('同一个槽在 owedSlots 里连判两拍：只打一行推迟日志', () => {
+test('同一个槽在 owedSlots 里连判两拍：只打一行推迟日志', async () => {
   const dir = tmpDir();
   const cfg = makeCfg(dir, [{ hour: new Date().getHours(), minute: new Date().getMinutes() }]);
   cfg.priceClockFile = writeFakeClock(dir);

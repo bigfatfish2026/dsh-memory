@@ -35,7 +35,7 @@ function makeOldDb() {
   return { dir, dbPath };
 }
 
-test('老库 CHECK 缺 LINT_REJECT：迁移后能插进去，行原样保留', () => {
+test('老库 CHECK 缺 LINT_REJECT：迁移后能插进去，行原样保留', async () => {
   const { dir, dbPath } = makeOldDb();
   assert.deepEqual(missingVerdicts(dbPath).missing, ['LINT_REJECT']);
 
@@ -57,7 +57,7 @@ test('老库 CHECK 缺 LINT_REJECT：迁移后能插进去，行原样保留', (
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('迁移幂等：第二次跑 migrated=false，索引还在', () => {
+test('迁移幂等：第二次跑 migrated=false，索引还在', async () => {
   const { dir, dbPath } = makeOldDb();
   migrateDiscardVerdicts(dbPath, { logger: () => {} });
   const again = migrateDiscardVerdicts(dbPath, { logger: () => {} });
@@ -71,6 +71,6 @@ test('迁移幂等：第二次跑 migrated=false，索引还在', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('枚举与 DDL 口径一致：3 个 verdict，含 LINT_REJECT', () => {
+test('枚举与 DDL 口径一致：3 个 verdict，含 LINT_REJECT', async () => {
   assert.deepEqual(VERDICTS, ['DUPLICATE', 'SUPERSEDES', 'LINT_REJECT']);
 });

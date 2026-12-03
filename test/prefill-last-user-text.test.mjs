@@ -89,14 +89,14 @@ test('取词：用户短句 → runtime-context 快照 → 拿到用户那句', 
   assert.equal(sent[0], line);
 });
 
-test('取词：全是 runtime-context → 回退最后一条原文，不返回空', () => {
+test('取词：全是 runtime-context → 回退最后一条原文，不返回空', async () => {
   const messages = [userMessage(RUNTIME_SNAPSHOT, 'runtime-context'), userMessage(RUNTIME_SNAPSHOT + '\n第二份', 'runtime-context')];
   const text = lastUserText({ deriveMessages: () => messages });
   assert.ok(text.length > 0, '回退成空串了');
   assert.equal(text, RUNTIME_SNAPSHOT + '\n第二份');
 });
 
-test('取词：隔了几轮的念头 → 快照 → 快照，仍落回最近那条非快照', () => {
+test('取词：隔了几轮的念头 → 快照 → 快照，仍落回最近那条非快照', async () => {
   const messages = [
     userMessage('上上轮的话'),
     userMessage(RUNTIME_SNAPSHOT, 'runtime-context'),
@@ -116,7 +116,7 @@ test('取词：普通单条用户消息 → 与改动前逐字一致（不回归
   assert.equal(sent[0], line);
 });
 
-test('取词：没有 source 的旧消息不受影响；取不到会话/消息返回空串', () => {
+test('取词：没有 source 的旧消息不受影响；取不到会话/消息返回空串', async () => {
   assert.equal(lastUserText({ deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: '老消息' }] }] }), '老消息');
   assert.equal(lastUserText({}), '');
   assert.equal(lastUserText({ deriveMessages: () => [] }), '');

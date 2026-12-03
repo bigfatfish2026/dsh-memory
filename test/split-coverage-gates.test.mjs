@@ -21,6 +21,9 @@ import { consumeSplitOps, verifySplitCoverage } from '../lib/pipeline-split.js';
 import { split } from '../lib/agents/split.js';
 import { enqueue } from '../lib/ingest-index.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 const SRC_ID = 'm_src';
 
@@ -98,8 +101,8 @@ function fakeStore({ sourceText = '', saveImpl = null, withSource = true } = {})
   };
 }
 
-function seed(db, payload) {
-  enqueue(db, 'split_item', SRC_ID, payload, { now: 1 });
+async function seed(db, payload) {
+  await enqueue(db, 'split_item', SRC_ID, payload, { now: 1 });
 }
 
 /* ─────────────── ① lint 剔段：没有承接就不归档 ─────────────── */
@@ -109,7 +112,7 @@ test('① 中间一段被 lint 拒且无落库承接：原条不归档，op 标 
   const source = `${S1}${S2}${S3}`;
   const llm = fakeLlm((src) => ({ cuts: [S2.slice(0, 12), S3.slice(0, 12)] }));
   const store = fakeStore({ sourceText: source });
-  seed(db, { source_id: SRC_ID, text: source, type: 'world' });
+  await seed(db, { source_id: SRC_ID, text: source, type: 'world' });
 
   const logs = [];
   const stats = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200, lintReview: false, log: (line) => logs.push(line) });
@@ -150,7 +153,7 @@ test('② 子段被判重且找不到活跃承接：不归档，op 标 dead 交�
   const llm = fakeLlm((src) => twoPartPlan(src));
   // 写入闸一律判 DUPLICATE：不返回 id，也不往库里加记录
   const store = fakeStore({ sourceText: source, saveImpl: () => ({ discarded: true }) });
-  seed(db, { source_id: SRC_ID, text: source, type: 'world' });
+  await seed(db, { source_id: SRC_ID, text: source, type: 'world' });
 
   const stats = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200, textLint: false, lintReview: false });
 
@@ -182,7 +185,7 @@ test('③ 拆分期间原条被改（正文内部多一个空格）：停，不�
       return undefined;
     },
   });
-  seed(db, { source_id: SRC_ID, text: source, type: 'world' });
+  await seed(db, { source_id: SRC_ID, text: source, type: 'world' });
 
   const logs = [];
   const stats = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200, textLint: false, lintReview: false, log: (line) => logs.push(line) });
@@ -205,7 +208,7 @@ test('③ 入口版本不一致且库里正文已缩短：done source_shrunk，�
   const oldText = `${S1}${S2}旧版多出来的一段`;
   const llm = fakeLlm((src) => twoPartPlan(src));
   const store = fakeStore({ sourceText: dbText });
-  seed(db, { source_id: SRC_ID, text: oldText, type: 'world' });
+  await seed(db, { source_id: SRC_ID, text: oldText, type: 'world' });
 
   const logs = [];
   const stats = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200, log: (line) => logs.push(line) });
@@ -259,7 +262,7 @@ const MEMORY_DDL = `CREATE TABLE memories (
   supersededBy TEXT, validTo TEXT, confidence REAL, extra TEXT, present TEXT, rowSeq INTEGER NOT NULL
 );`;
 
-function makeRealStore() {
+async function makeRealStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-archive-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -286,7 +289,7 @@ function makeRealStore() {
     pipeline: { textLint: false },
     logger: { info() {}, warn() {} },
   };
-  return { store: createStore(cfg), dbPath };
+  return { store: await readyStore(cfg), dbPath };
 }
 
 function readAll(dbPath, sql, ...params) {
@@ -299,7 +302,7 @@ function readAll(dbPath, sql, ...params) {
 }
 
 test('⑤ 子段 save 不动原条 supersededBy/validTo；归档那一笔事务才写', async () => {
-  const { store, dbPath } = makeRealStore();
+  const { store, dbPath } = await makeRealStore();
   const source = `${S1}${S2}`;
   const src = await store.save(source, [], 'test', { type: 'world', validFrom: '2026-11-01' });
   const child1 = await store.save(S1, [], `sleep:split:${src.id}`, { type: 'world', __gateExclude: [src.id] });

@@ -35,7 +35,7 @@ function makeDb() {
 const edges = (db, src) =>
   db.prepare("SELECT dst, origin FROM memory_link WHERE src=? AND rel='supersedes' ORDER BY dst").all(src).map((r) => ({ ...r }));
 
-test('同 dst：queue 把 curate 边升级成 queue，不产生第二行', () => {
+test('同 dst：queue 把 curate 边升级成 queue，不产生第二行', async () => {
   const db = makeDb();
   assert.equal(writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'curate', now: 1 }).ok, true);
   const r = writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'queue', now: 2 });
@@ -45,7 +45,7 @@ test('同 dst：queue 把 curate 边升级成 queue，不产生第二行', () =>
   db.close();
 });
 
-test('不同 dst：queue 顶掉 curate，读到的现状与写在同一事务里', () => {
+test('不同 dst：queue 顶掉 curate，读到的现状与写在同一事务里', async () => {
   const db = makeDb();
   writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'curate', now: 1 });
   const r = writeSupersedesLink(db, { src: 'new1', dst: 'oldB', origin: 'queue', now: 2 });
@@ -54,7 +54,7 @@ test('不同 dst：queue 顶掉 curate，读到的现状与写在同一事务里
   db.close();
 });
 
-test('写入失败整段回滚：先删掉的 legacy 边会回来，不留半截', () => {
+test('写入失败整段回滚：先删掉的 legacy 边会回来，不留半截', async () => {
   const db = makeDb();
   writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'legacy', now: 1 });
   db.exec(`CREATE TRIGGER boom_link BEFORE INSERT ON memory_link
@@ -68,7 +68,7 @@ test('写入失败整段回滚：先删掉的 legacy 边会回来，不留半截
   db.close();
 });
 
-test('调用方已有事务：用 SAVEPOINT 参与外层事务，外层回滚能一起撤', () => {
+test('调用方已有事务：用 SAVEPOINT 参与外层事务，外层回滚能一起撤', async () => {
   const db = makeDb();
   db.exec('BEGIN');
   const r = writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'queue', now: 1 });

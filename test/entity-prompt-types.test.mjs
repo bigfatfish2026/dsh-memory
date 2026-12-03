@@ -9,7 +9,7 @@ import test from 'node:test';
 import { ENTITY_SYSTEM } from '../lib/agents/entity.js';
 import { E_TYPES } from '../lib/shared/entity-normalize.js';
 
-test('ENTITY_SYSTEM 覆盖 E_TYPES 十四类，host/project/account 都在', () => {
+test('ENTITY_SYSTEM 覆盖 E_TYPES 十四类，host/project/account 都在', async () => {
   assert.equal(E_TYPES.length, 14);
   for (const t of E_TYPES) {
     assert.ok(new RegExp(`^\\s*-\\s*${t}：`, 'm').test(ENTITY_SYSTEM), `提示词缺 ${t} 的判据行`);

@@ -22,6 +22,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { applyCurateSchema } from '../scripts/apply-curate-schema.mjs';
 import { applyObserveSchema } from '../scripts/apply-observe-schema.mjs';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -60,7 +63,7 @@ INSERT INTO meta(key, value) VALUES ('dim', '4');
 `;
 
 /** 临时库 + 真 store。 */
-function makeStore() {
+async function makeStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-observation-binding-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -86,7 +89,7 @@ function makeStore() {
     pipeline: { textLint: false, writeGate: false },
     observe: { enabled: false },
   };
-  return { store: createStore(cfg), dir };
+  return { store: await readyStore(cfg), dir };
 }
 
 /** 直接插一行证据：entities 传 null 就是空实体列的老记录（不走 store.save，免得粗实体回填）。 */
@@ -107,7 +110,7 @@ function edgesOf(store, id) {
 }
 
 test('空实体列 + 正文整词明确命中：接受，观察进 active，证据边照写', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   // 真库同形：vec_items 是实体，旧记录实体列为空但正文整词直指它
   insertEvidence(store, { id: 'm_old_vec', text: 'memory/memory.db 的 vec_items 共 5308 条 1024 维向量' });
   insertEvidence(store, { id: 'm_keyed_vec', text: 'vec_items 存 embedding，vec_map 存 id', entities: JSON.stringify(['vec_items']) });
@@ -126,7 +129,7 @@ test('空实体列 + 正文整词明确命中：接受，观察进 active，证�
 });
 
 test('空实体列 + 正文只泛泛提及（裸子串）：照旧拒绝，零写入', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   // 'read' 只出现在 'readonly' 里，不是整词；观察实体就是 read
   insertEvidence(store, { id: 'm_generic', text: 'readonly 打开数据库，没有写权限' });
   const before = count(store, 'SELECT count(*) AS n FROM memories');
@@ -143,7 +146,7 @@ test('空实体列 + 正文只泛泛提及（裸子串）：照旧拒绝，零�
 });
 
 test('空实体列 + 片段过短（歧义）：不拒，转 pending_review + needsModelReview', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   // 正文只有实体词本身，定位不到上下文
   insertEvidence(store, { id: 'm_tiny', text: 'vec_items' });
   const res = await store.saveObservation({
@@ -162,7 +165,7 @@ test('空实体列 + 片段过短（歧义）：不拒，转 pending_review + ne
 });
 
 test('空实体列 + 同一词命中多个候选实体（歧义）：转 pending_review', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   insertEvidence(store, { id: 'm_two', text: 'alpha 和 beta 都在同一段正文里，分不清这条证据说的是谁' });
   const res = await store.saveObservation({
     text: 'alpha 与 beta 的关系待复核',
@@ -181,7 +184,7 @@ test('空实体列 + 同一词命中多个候选实体（歧义）：转 pending
 });
 
 test('有实体列的老路径不变：正文提到也不算，照旧拒绝', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   insertEvidence(store, {
     id: 'm_keyed_other',
     text: '树莓派 第二天重启后温度回到 45 度',
@@ -198,7 +201,7 @@ test('有实体列的老路径不变：正文提到也不算，照旧拒绝', as
 });
 
 test('带进来的 basis 不能伪造通过：事务按最新行重新判定', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   insertEvidence(store, { id: 'm_plain', text: 'readonly 打开数据库，没有写权限' });
   await assert.rejects(
     store.saveObservation({

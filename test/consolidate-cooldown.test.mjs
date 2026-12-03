@@ -105,7 +105,7 @@ test('量不够才不跑：没到 triggerTokens 就挡掉（这不是时间闸�
   assert.equal(handler({ sessionId: SESSION, messages: bigMessages() }, () => SENTINEL), SENTINEL, '1000 token < 5000 不该触发');
 });
 
-test('老 state 只有 lastRunAt 时按 lastAttemptAt 处理', () => {
+test('老 state 只有 lastRunAt 时按 lastAttemptAt 处理', async () => {
   const legacy = normalizeCooldownState({ lastRunAt: 1_700_000_000_000, runs: 3 });
   assert.equal(legacy.lastAttemptAt, 1_700_000_000_000);
   assert.equal(legacy.lastSuccessAt, 0);

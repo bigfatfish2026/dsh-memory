@@ -115,7 +115,7 @@ test('判定缓存：同一正文第二轮不再调模型，命中仍回 pending
   const logs = [];
 
   // 第一轮：m_1 问一次模型，判不可拆 → 回 pending，写缓存。
-  enqueue(db, 'split_item', 'm_1', { source_id: 'm_1', text, type: 'world' });
+  await enqueue(db, 'split_item', 'm_1', { source_id: 'm_1', text, type: 'world' });
   const llm = fakeLlm({ unavoidableWords: ['风扇'] });
   const cache1 = createSplitVerdictCache(stateStore);
   const first = await consumeSplitOps({
@@ -145,7 +145,7 @@ test('判定缓存：同一正文第二轮不再调模型，命中仍回 pending
 
   // m_1 已回队并退避；把它推到很远的未来，隔离出「第二轮只领 m_2」。
   db.prepare("UPDATE pending_ops SET next_try_at = ? WHERE dedupe_key = 'm_1'").run(T0 + 999_999_999);
-  enqueue(db, 'split_item', 'm_2', { source_id: 'm_2', text, type: 'world' });
+  await enqueue(db, 'split_item', 'm_2', { source_id: 'm_2', text, type: 'world' });
 
   // 第二轮：新缓存实例从同一 state 文件加载（模拟下一轮/插件重载），命中不再调模型。
   const cache2 = createSplitVerdictCache(stateStore);
@@ -190,8 +190,8 @@ test('自动观察不进普通拆分（消费端）：不调模型、op 标 done
   const llm = fakeLlm();
   const logs = [];
 
-  enqueue(db, 'split_item', 'm_obs', { source_id: 'm_obs', text: obsText, type: 'observation' });
-  enqueue(db, 'split_item', 'm_manual', { source_id: 'm_manual', text: manualText, type: 'observation' });
+  await enqueue(db, 'split_item', 'm_obs', { source_id: 'm_obs', text: obsText, type: 'observation' });
+  await enqueue(db, 'split_item', 'm_manual', { source_id: 'm_manual', text: manualText, type: 'observation' });
 
   const stats = await consumeSplitOps({
     db, store, llm, concurrency: 2, maxChars: 200, log: (line) => logs.push(line),
@@ -289,8 +289,8 @@ test('一轮只打一行 verdict-cache：补扫那趟不再另打 hit=0（2026-1
   const llm = fakeLlm({ unavoidableWords: ['风扇', '机房'] });
 
   // 第一轮：两条都问模型、都判不可拆，把两条都写进缓存。
-  enqueue(db, 'split_item', 'a', { source_id: 'a', text: textA, type: 'world' });
-  enqueue(db, 'split_item', 'b', { source_id: 'b', text: textB, type: 'world' });
+  await enqueue(db, 'split_item', 'a', { source_id: 'a', text: textA, type: 'world' });
+  await enqueue(db, 'split_item', 'b', { source_id: 'b', text: textB, type: 'world' });
   await consumeSplitOps({
     db, store, llm, concurrency: 1, maxChars: 200, textLint: false, lintReview: false,
     verdictCache: createSplitVerdictCache(stateStore), log: () => {},
@@ -299,7 +299,7 @@ test('一轮只打一行 verdict-cache：补扫那趟不再另打 hit=0（2026-1
 
   // 两条回队；把它们推到未来，再造两条新 op 走「首趟 1 条 + 补扫 1 条」。
   db.prepare("UPDATE pending_ops SET next_try_at = ?").run(T0 + 999_999_999);
-  enqueue(db, 'split_item', 'a2', { source_id: 'a2', text: textA, type: 'world' });
+  await enqueue(db, 'split_item', 'a2', { source_id: 'a2', text: textA, type: 'world' });
   const cache = createSplitVerdictCache(stateStore);
   assert.equal(cache.size(), 2, '缓存跨轮存活，两条都在');
 
@@ -307,7 +307,7 @@ test('一轮只打一行 verdict-cache：补扫那趟不再另打 hit=0（2026-1
   let produced = 0;
   const awaitProducers = async () => {
     produced += 1;
-    if (produced === 1) enqueue(db, 'split_item', 'b2', { source_id: 'b2', text: textB, type: 'world' });
+    if (produced === 1) await enqueue(db, 'split_item', 'b2', { source_id: 'b2', text: textB, type: 'world' });
   };
   const { consumeSplitOpsWithRecheck } = await import('../lib/pipeline-split.js');
   const stats = await consumeSplitOpsWithRecheck({

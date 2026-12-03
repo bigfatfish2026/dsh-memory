@@ -45,7 +45,7 @@ const settledTogether = (...items) => {
   return out;
 };
 
-test('全同批只送一次：同一批一起审过（同 g）→ 0 条送审，整批扔掉', () => {
+test('全同批只送一次：同一批一起审过（同 g）→ 0 条送审，整批扔掉', async () => {
   const a = m('a', '树莓派温度四十五度');
   const b = m('b', '树莓派风扇三千转');
   const cache = settledTogether(a, b);
@@ -59,7 +59,7 @@ test('全同批只送一次：同一批一起审过（同 g）→ 0 条送审，
   assert.equal(plan.funnel.itemsSettled, 2);
 });
 
-test('回归 bug 1：A、B 各自在不同批判过无关 → {A,B} 第一次组对必须送审，不许跳过', () => {
+test('回归 bug 1：A、B 各自在不同批判过无关 → {A,B} 第一次组对必须送审，不许跳过', async () => {
   const a = m('a', '树莓派温度四十五度');
   const b = m('b', '树莓派风扇三千转');
   // 两条都命中缓存，但来自两个不同的旧批（g 不同），也没有任何 rel 指向对方
@@ -76,7 +76,7 @@ test('回归 bug 1：A、B 各自在不同批判过无关 → {A,B} 第一次组
   assert.equal(plan.funnel.itemSettledBatches || 0, 0);
 });
 
-test('回归 bug 1：同批审过的两条 + 一条新成员 → 新成员只带未审对手，同批那对继续复用', () => {
+test('回归 bug 1：同批审过的两条 + 一条新成员 → 新成员只带未审对手，同批那对继续复用', async () => {
   const a = m('a', '树莓派温度四十五度风扇正常');
   const b = m('b', '树莓派风扇三千转');
   const c = m('c', '今天换了个电源');
@@ -88,7 +88,7 @@ test('回归 bug 1：同批审过的两条 + 一条新成员 → 新成员只带
   assert.deepEqual(shrunk.skipped.map((x) => x.id), ['b']);
 });
 
-test('部分变化：只送变化项 + 它最相关的旧邻居（邻居上限 1）', () => {
+test('部分变化：只送变化项 + 它最相关的旧邻居（邻居上限 1）', async () => {
   const a = m('a', '树莓派温度四十五度风扇正常');
   const b = m('b', '今晚把日志目录清了一遍');
   const c = m('c', '树莓派温度四十五度风扇正常了'); // 与 a 字面高度相近
@@ -106,7 +106,7 @@ test('部分变化：只送变化项 + 它最相关的旧邻居（邻居上限 1
   assert.equal(plan.funnel.itemsSettled, 1);
 });
 
-test('缓存命中：同 id 同正文命中；成员数组变化不影响（这是整批指纹失效的根因）', () => {
+test('缓存命中：同 id 同正文命中；成员数组变化不影响（这是整批指纹失效的根因）', async () => {
   const a = m('a', '树莓派温度四十五度');
   const b = m('b', '树莓派风扇三千转');
   const c = m('c', '今天换了个电源');
@@ -119,7 +119,7 @@ test('缓存命中：同 id 同正文命中；成员数组变化不影响（这�
   assert.equal(itemReviewKey(a), itemReviewKey({ ...a, entities: ['别的'] }), '非正文字段不进键');
 });
 
-test('缓存失效：正文改一个字就换键，必须重送', () => {
+test('缓存失效：正文改一个字就换键，必须重送', async () => {
   const a = m('a', '树莓派温度四十五度');
   const changed = m('a', '树莓派温度四十六度');
   const cache = settled(a);
@@ -130,7 +130,7 @@ test('缓存失效：正文改一个字就换键，必须重送', () => {
   assert.deepEqual(shrunk.cluster.map((x) => x.id), ['a', 'b'], '全批都是变化项 → 整批原样送');
 });
 
-test('关系判定：acted 带对方条目键的 rel；显式空 ops 才整批记 noop；被拒/没提到的一条不记', () => {
+test('关系判定：acted 带对方条目键的 rel；显式空 ops 才整批记 noop；被拒/没提到的一条不记', async () => {
   const a = m('a', 'x');
   const b = m('b', 'y');
   const c = m('c', 'z');
@@ -157,7 +157,7 @@ test('关系判定：acted 带对方条目键的 rel；显式空 ops 才整批�
   assert.equal(Object.keys(merged).length, 2);
 });
 
-test('回归 bug 3：单 id update 记 acted 不记 noop；校验被拒不记；显式 noop 才记', () => {
+test('回归 bug 3：单 id update 记 acted 不记 noop；校验被拒不记；显式 noop 才记', async () => {
   const a = m('a', '树莓派温度四十五度');
   const b = m('b', '树莓派风扇三千转');
   // 单 id update：模型对这条有明确结论（改它），但没有「对方」，不许落成 noop
@@ -177,7 +177,7 @@ test('回归 bug 3：单 id update 记 acted 不记 noop；校验被拒不记；
   assert.equal(explicit[itemReviewKey(b)].v, 'noop');
 });
 
-test('state 落盘：字段名 itemReviewCache，坏数据当空，写回保留 t 最新的', () => {
+test('state 落盘：字段名 itemReviewCache，坏数据当空，写回保留 t 最新的', async () => {
   let state = { [ITEM_REVIEW_FIELD]: { bad: 1 } };
   const stateStore = {
     load: () => state,

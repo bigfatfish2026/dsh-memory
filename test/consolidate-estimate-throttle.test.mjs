@@ -213,7 +213,7 @@ test('有 pressure 的会话到 0.9 线照常触发，不受估算节流影响',
 
 // ------------------------------------------------------------ 4) 状态落盘
 
-test('状态文件默认跟 sleep.state.json 同目录，读写一致且坏文件不抛', () => {
+test('状态文件默认跟 sleep.state.json 同目录，读写一致且坏文件不抛', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'consolidate-state-'));
   const cfg = { stateFile: path.join(dir, 'sleep.state.json'), consolidateStateFile: '' };
   assert.equal(consolidateStatePath(cfg), path.join(dir, 'consolidate.state.json'));

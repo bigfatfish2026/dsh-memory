@@ -12,7 +12,7 @@ import {
   createToolLoopGuard, REPEAT_STREAK, NO_PROGRESS_STREAK,
 } from '../lib/agent-loop.js';
 
-test('同工具同参数连续 3 次 → 中断，日志写清原因', () => {
+test('同工具同参数连续 3 次 → 中断，日志写清原因', async () => {
   const logs = [];
   const guard = createToolLoopGuard({ log: (line) => logs.push(line), label: 'test' });
   const call = { name: 'read_file', args: { path: '/tmp/a' }, result: '内容 A' };
@@ -32,7 +32,7 @@ test('同工具同参数连续 3 次 → 中断，日志写清原因', () => {
   assert.equal(g2.record({ name: 'read_file', args: { path: '/c' } }).stop, false);
 });
 
-test('同一工具不同参数不算重复；换工具也算新调用', () => {
+test('同一工具不同参数不算重复；换工具也算新调用', async () => {
   const guard = createToolLoopGuard({});
   assert.equal(guard.record({ name: 'grep', args: 'a' }).stop, false);
   assert.equal(guard.record({ name: 'grep', args: 'b' }).stop, false);
@@ -40,7 +40,7 @@ test('同一工具不同参数不算重复；换工具也算新调用', () => {
   assert.equal(guard.record({ name: 'stat_path', args: 'c' }).stop, false);
 });
 
-test('连续 20 次返回内容全是旧的 → 无进展中断；中间有新内容就清零', () => {
+test('连续 20 次返回内容全是旧的 → 无进展中断；中间有新内容就清零', async () => {
   const logs = [];
   const guard = createToolLoopGuard({ log: (line) => logs.push(line), label: 'test' });
   // 每一轮工具名/参数都不同（不触发重复规则），但返回内容永远是同一段
@@ -73,7 +73,7 @@ test('连续 20 次返回内容全是旧的 → 无进展中断；中间有新�
   assert.equal(stopped, false, '清零后重新计数，19 次不该中断');
 });
 
-test('没有返回内容（result 缺省）不算无进展，只按重复规则判', () => {
+test('没有返回内容（result 缺省）不算无进展，只按重复规则判', async () => {
   const guard = createToolLoopGuard({});
   for (let i = 1; i <= NO_PROGRESS_STREAK + 5; i += 1) {
     assert.equal(guard.record({ name: 'list_dir', args: `p${i}` }).stop, false);

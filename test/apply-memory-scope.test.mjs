@@ -39,28 +39,28 @@ function makeDb() {
   return { dir, dbPath, db };
 }
 
-test('半角 speaker 能定 camp', () => {
+test('半角 speaker 能定 camp', async () => {
   const { db } = makeDb();
   const hit = campOfText(db, '旁白。\n角色A|鱼鱼: 走。');
   db.close();
   assert.equal(hit?.scope, 'c:camp1');
 });
 
-test('全角竖线+冒号也能定 camp（旧正则漏掉）', () => {
+test('全角竖线+冒号也能定 camp（旧正则漏掉）', async () => {
   const { db } = makeDb();
   const hit = campOfText(db, '角色A｜鱼鱼：走。');
   db.close();
   assert.equal(hit?.scope, 'c:camp1');
 });
 
-test('超过 12 字的角色名不被截断', () => {
+test('超过 12 字的角色名不被截断', async () => {
   const { db } = makeDb();
   const hit = campOfText(db, '一二三四五六七八九十壹贰叁肆伍|鱼鱼: 走。');
   db.close();
   assert.equal(hit?.scope, 'c:camp1');
 });
 
-test('没有 speaker 就 null', () => {
+test('没有 speaker 就 null', async () => {
   const { db } = makeDb();
   assert.equal(campOfText(db, '今天没有台词。'), null);
   db.close();

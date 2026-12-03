@@ -8,6 +8,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { createStore } from '../lib/store.js';
 import { dedupe, SUBMIT_VERDICT_TOOL } from '../lib/agents/dedupe.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -64,7 +67,7 @@ const brokenChunks = () => [
 ];
 
 /** store 夹具：真 createStore + 假 embed，4 维向量，避开远端 BGE。 */
-function makeStore({ writeGate = true, llm = null, threshold = 0.9, seedRows = [] } = {}) {
+async function makeStore({ writeGate = true, llm = null, threshold = 0.9, seedRows = [] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gate-store-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -103,7 +106,7 @@ function makeStore({ writeGate = true, llm = null, threshold = 0.9, seedRows = [
     pipeline: { writeGate, writeGateThreshold: threshold, textLint: false },
     logger: { info() {}, warn() {} },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   if (llm) store.attachLlm(llm);
   return { store, dir, dbPath };
 }
@@ -210,7 +213,7 @@ test('第一次坏、第二次好：重试后拿到工具通道裁决', async ()
 
 test('store 写入闸：DUPLICATE 落 discards，不落 memories', async () => {
   const llm = fakeLlm([() => brokenChunks()]);
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     seedRows: [{ id: 'm_dup', text: '树莓派温度 45 度' }],
     llm,
   });
@@ -227,7 +230,7 @@ test('store 写入闸：SUPERSEDES 旧条 archived、新条带 supersedes', asyn
   const llm = fakeLlm([
     () => toolChunks(JSON.stringify({ verdict: 'SUPERSEDES', matchedId: 'm_old', reason: '温度改成 50 度' })),
   ]);
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     seedRows: [{ id: 'm_old', text: '树莓派温度 45 度' }],
     llm,
   });

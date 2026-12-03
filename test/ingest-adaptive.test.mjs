@@ -23,7 +23,7 @@ import { Config } from '../lib/index.js';
 
 const GB = 1024 ** 3;
 
-test('低负载：4 核、load1=2.18、内存足、45℃ → 接近理论上限 64', () => {
+test('低负载：4 核、load1=2.18、内存足、45℃ → 接近理论上限 64', async () => {
   const pick = adaptIngestConcurrency({
     cap: 64, load1: 2.18, cores: 4, memAvailableBytes: 8 * GB, tempC: 45,
   });
@@ -32,7 +32,7 @@ test('低负载：4 核、load1=2.18、内存足、45℃ → 接近理论上限 
   assert.equal(pick.conc, 61, 'util=0.545 → 系数 0.955 → 64×0.955=61.12 → 61');
 });
 
-test('CPU 系数曲线：util 0.5/1/2/3 → 64/32/16/6', () => {
+test('CPU 系数曲线：util 0.5/1/2/3 → 64/32/16/6', async () => {
   const mk = (load1) => adaptIngestConcurrency({
     cap: 64, load1, cores: 4, memAvailableBytes: 8 * GB, tempC: 45,
   }).conc;
@@ -42,7 +42,7 @@ test('CPU 系数曲线：util 0.5/1/2/3 → 64/32/16/6', () => {
   assert.equal(mk(12), 6, 'util=3.0，系数 0.1，64×0.1=6.4 → 6');
 });
 
-test('高负载：load1 = cores×3 → 压到 6，绝不为 0', () => {
+test('高负载：load1 = cores×3 → 压到 6，绝不为 0', async () => {
   const pick = adaptIngestConcurrency({
     cap: 64, load1: 12, cores: 4, memAvailableBytes: 8 * GB, tempC: 45,
   });
@@ -50,7 +50,7 @@ test('高负载：load1 = cores×3 → 压到 6，绝不为 0', () => {
   assert.equal(pick.basis, 'cpu');
 });
 
-test('内存紧张：MemAvailable=1.2GB → 按内存项压低到 2', () => {
+test('内存紧张：MemAvailable=1.2GB → 按内存项压低到 2', async () => {
   const pick = adaptIngestConcurrency({
     cap: 64, load1: 1, cores: 4, memAvailableBytes: 1.2 * GB, tempC: 45,
   });
@@ -58,7 +58,7 @@ test('内存紧张：MemAvailable=1.2GB → 按内存项压低到 2', () => {
   assert.equal(pick.basis, 'mem');
 });
 
-test('内存连 1GB 保留都不够 → 兜到 1，不出 0', () => {
+test('内存连 1GB 保留都不够 → 兜到 1，不出 0', async () => {
   const pick = adaptIngestConcurrency({
     cap: 64, load1: 0, cores: 4, memAvailableBytes: 0.5 * GB, tempC: 45,
   });
@@ -66,7 +66,7 @@ test('内存连 1GB 保留都不够 → 兜到 1，不出 0', () => {
   assert.equal(pick.basis, 'mem');
 });
 
-test('温度 78℃ 对折、82℃ 压到 1', () => {
+test('温度 78℃ 对折、82℃ 压到 1', async () => {
   const base = { cap: 64, load1: 0, cores: 4, memAvailableBytes: 8 * GB };
   assert.equal(adaptIngestConcurrency({ ...base, tempC: 45 }).conc, 64, '常温先满 cap');
   const warm = adaptIngestConcurrency({ ...base, tempC: 78 });
@@ -77,7 +77,7 @@ test('温度 78℃ 对折、82℃ 压到 1', () => {
   assert.equal(hot.basis, 'temp80');
 });
 
-test('organizeIngestAdaptive=false：机器再忙再热也恒用配置值', () => {
+test('organizeIngestAdaptive=false：机器再忙再热也恒用配置值', async () => {
   const hot = { load1: 99, cores: 2, memAvailableBytes: 256 * 1024 * 1024, tempC: 90 };
   const off = selectIngestConcurrency({ organizeIngestConcurrency: 8, organizeIngestAdaptive: false }, hot);
   assert.equal(off.conc, 8);
@@ -87,7 +87,7 @@ test('organizeIngestAdaptive=false：机器再忙再热也恒用配置值', () =
   assert.equal(on.adaptive, true);
 });
 
-test('上限 64 不被突破：配置 999、128 核也只到 64', () => {
+test('上限 64 不被突破：配置 999、128 核也只到 64', async () => {
   assert.equal(ingestConcurrencyOf({ organizeIngestConcurrency: 999 }), 64);
   const pick = selectIngestConcurrency({ organizeIngestConcurrency: 999 }, {
     load1: 0, cores: 128, memAvailableBytes: 256 * GB, tempC: 45,
@@ -100,13 +100,13 @@ test('上限 64 不被突破：配置 999、128 核也只到 64', () => {
   );
 });
 
-test('Config 默认：adaptive=true、上限 64', () => {
+test('Config 默认：adaptive=true、上限 64', async () => {
   const cfg = Config({});
   assert.equal(cfg.organizeIngestAdaptive, true, '默认开着浮动');
   assert.equal(cfg.organizeIngestConcurrency, 64, '默认的理论上限仍是 64');
 });
 
-test('本机快照可读，日志行按票面格式', () => {
+test('本机快照可读，日志行按票面格式', async () => {
   const snap = ingestLoadSnapshot();
   assert.equal(typeof snap, 'object');
   assert.equal(typeof snap.cores, 'number');

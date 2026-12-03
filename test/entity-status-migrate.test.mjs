@@ -53,7 +53,7 @@ function runMigrate(dbPath) {
   return execFileSync(process.execPath, [SCRIPT, '--db', dbPath], { cwd: ROOT, encoding: 'utf8' });
 }
 
-test('migrate：NULL / 空串 status 落 active，archived / merged 原样保留', () => {
+test('migrate：NULL / 空串 status 落 active，archived / merged 原样保留', async () => {
   const dbPath = makeDb([
     ['m_null', '2026-11-01T00:00:00.000Z', ['cordis'], null],
     ['m_empty', '2026-11-02T00:00:00.000Z', ['jellyfin'], ''],
@@ -78,7 +78,7 @@ test('migrate：NULL / 空串 status 落 active，archived / merged 原样保留
   ], '空值转 active，archived / merged 一个都不许动');
 });
 
-test('migrate 重跑幂等：已存在的挂载不被改成 active', () => {
+test('migrate 重跑幂等：已存在的挂载不被改成 active', async () => {
   const dbPath = makeDb([
     ['m_a', '2026-11-05T00:00:00.000Z', ['cordis'], ''],
     ['m_b', '2026-11-06T00:00:00.000Z', ['home assistant'], 'archived'],

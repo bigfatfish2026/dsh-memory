@@ -15,6 +15,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { createStore } from '../lib/store.js';
 import { normalizeItems, runSplitPass } from '../lib/split-pass.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -31,7 +34,7 @@ const SOURCE = `${longText(80)}。${longText(219)}`;
 const SHORT_PART = `${SENTENCE.slice(0, 80)}。`;
 const LONG_PART = longText(260);
 
-function makeStore() {
+async function makeStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-pass-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -66,7 +69,7 @@ function makeStore() {
     logger: { info() {}, warn() {} },
     pipeline: { writeGate: false },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   return { store, dir, dbPath, cfg };
 }
 
@@ -79,7 +82,7 @@ function rows(dbPath, sql, ...params) {
   }
 }
 
-test('normalizeItems 不再丢弃超长子段，打 tooLong 标记带出去', () => {
+test('normalizeItems 不再丢弃超长子段，打 tooLong 标记带出去', async () => {
   const source = { id: 'm_src', text: SOURCE, tags: [], entities: [], type: 'world', validFrom: '' };
   const items = normalizeItems(
     [
@@ -96,7 +99,7 @@ test('normalizeItems 不再丢弃超长子段，打 tooLong 标记带出去', ()
 });
 
 test('runSplitPass：260 字子段入 pending_ops 继续拆，源条保持 active', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const llm = {
     calls: [],
     stream(options) {

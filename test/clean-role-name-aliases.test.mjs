@@ -54,7 +54,7 @@ function q(dbPath, sql, ...args) {
   try { return db.prepare(sql).get(...args); } finally { db.close(); }
 }
 
-test('预览与删除同事务：预览后补硬键的那行不再删', () => {
+test('预览与删除同事务：预览后补硬键的那行不再删', async () => {
   const { dbPath } = makeDb();
   const preview = previewRoleNameAliases(dbPath);
   assert.equal(preview.rows.length, 2, JSON.stringify(preview.rows));
@@ -67,14 +67,14 @@ test('预览与删除同事务：预览后补硬键的那行不再删', () => {
   assert.equal(q(dbPath, 'SELECT id FROM person_names WHERE id=10')?.id, undefined, '没硬键的詹妮要删');
 });
 
-test('人工源不自动清', () => {
+test('人工源不自动清', async () => {
   const { dbPath } = makeDb();
   const out = cleanRoleNameAliases(dbPath, { apply: true, logger: () => {} });
   assert.equal(out.deleted, 2);
   assert.equal(Number(q(dbPath, 'SELECT id FROM person_names WHERE id=12')?.id), 12, 'evidence=manual 的行保留');
 });
 
-test('删除证据与备份落盘，备份可打开', () => {
+test('删除证据与备份落盘，备份可打开', async () => {
   const { dbPath } = makeDb();
   const out = cleanRoleNameAliases(dbPath, { apply: true, logger: () => {} });
   assert.ok(fs.existsSync(out.deletedFile), out.deletedFile);
@@ -89,7 +89,7 @@ test('删除证据与备份落盘，备份可打开', () => {
   }
 });
 
-test('干跑不写文件、不删行', () => {
+test('干跑不写文件、不删行', async () => {
   const { dir, dbPath } = makeDb();
   const out = cleanRoleNameAliases(dbPath, { logger: () => {} });
   assert.equal(out.deleted, 0);

@@ -54,7 +54,7 @@ import { bumpObservationEpoch, observationEvidence } from '../store/observation-
 import { entityKeysOf } from '../store/observe-notify.js';
 import { isActive, MEMORY_COLUMNS, rowToRecord } from '../store/rows.js';
 import { dateOnly, entityList } from '../store/types.js';
-import { withTransaction } from '../shared/tx.js';
+import { backendTarget } from '../store/backend-target.js';
 import { normalizeEntity } from '../shared/entity-normalize.js';
 import type { EntityEvidenceHit, EvidenceBasis, EvidenceLink, SourceRoots } from './observation-sources.js';
 import type { AcceptedObservationOp, ExistingObservationForValidation } from './observation-parse.js';
@@ -155,31 +155,34 @@ function observeCfgOf(cfg: SleepCfg): ObservationCfg {
  * 非实体类（file/config/tool/unknown）按与 claim 相同的口径滤掉；dryRun 不写状态，
  * 所以这些脏行本轮只是不出现，等实跑那一轮才由 claim 标 done，期间仍占候选窗口。
  */
-function peekObserveTasks(db: DatabaseSync, limit: number, now: number): ObserveTask[] {
-  const rows = backendOf(db).queues.observeTaskPending(now, limit) as Array<{
+async function peekObserveTasks(db: DatabaseSync, limit: number, now: number): Promise<ObserveTask[]> {
+  const rows = await backendOf(db).queues.observeTaskPending(now, limit) as Array<{
     entity_key?: unknown;
     entity_id?: unknown;
     version?: unknown;
     reason?: unknown;
     tries?: unknown;
   }>;
-  return rows
-    .filter((row) => !SKIP_OBSERVE_ETYPES.has(entityEtypeOf(db, String(row.entity_key ?? ''))))
-    .map((row) => ({
+  const out: ObserveTask[] = [];
+  for (const row of rows) {
+    if (SKIP_OBSERVE_ETYPES.has(await entityEtypeOf(db, String(row.entity_key ?? '')))) continue;
+    out.push({
       entityKey: String(row.entity_key ?? ''),
       entityId: String(row.entity_id ?? ''),
       version: Math.trunc(Number(row.version) || 0),
       reason: String(row.reason ?? ''),
       tries: Math.trunc(Number(row.tries) || 0),
-    }));
+    });
+  }
+  return out;
 }
 
 /** entities.display；查不到退回规范化键。 */
-function displayOf(db: DatabaseSync, entityId: string, entityKey: string): string {
+async function displayOf(db: DatabaseSync, entityId: string, entityKey: string): Promise<string> {
   const id = Number(entityId);
   if (entityId && Number.isFinite(id)) {
     try {
-      const display = String(backendOf(db).entities.findById(id)?.display ?? '').trim();
+      const display = String((await backendOf(db).entities.findById(id))?.display ?? '').trim();
       if (display) return display;
     } catch {
       /* entities 表不在就退回 entity_key */
@@ -194,10 +197,10 @@ function recordHasEntity(record: MemoryRecord, entityNorm: string): boolean {
 }
 
 /** 证据 id 相关的边：两个方向都取（合并产物的 merged_into 是成员 → 产物）。 */
-function evidenceLinksOf(db: DatabaseSync, ids: string[]): EvidenceLink[] {
+async function evidenceLinksOf(db: DatabaseSync, ids: string[]): Promise<EvidenceLink[]> {
   if (!ids.length) return [];
   try {
-    return backendOf(db).links.touching(ids).map((row) => ({
+    return (await backendOf(db).links.touching(ids)).map((row) => ({
       src: String(row.src ?? ''),
       dst: String(row.dst ?? ''),
       rel: String(row.rel ?? ''),
@@ -216,15 +219,15 @@ function evidenceBasisOf(hits: Iterable<EntityEvidenceHit>): Map<string, Evidenc
 }
 
 /** 该实体本批证据：active world/experience，按时间倒序取 limit 条，带上来源根。 */
-function evidenceFor(
+async function evidenceFor(
   store: ObservationPassStore,
   db: DatabaseSync,
   entityNorm: string,
   limit: number,
-): { selection: ReturnType<typeof selectEntityEvidence>; rootsMap: Map<string, SourceRoots> } {
+): Promise<{ selection: ReturnType<typeof selectEntityEvidence>; rootsMap: Map<string, SourceRoots> }> {
   const records = store.metas();
   const first = selectEntityEvidence(records, { entityNorm, limit });
-  const links = evidenceLinksOf(db, first.items.map((item) => item.id));
+  const links = await evidenceLinksOf(db, first.items.map((item) => item.id));
   const rootsMap = sourceRootsOf(records, links);
   // 第二遍带上 rootsMap：返回的 items 与 allowedEvidenceIds 是同一批（同一 limit、同一排序）
   const selection = selectEntityEvidence(records, { entityNorm, limit, rootsMap });
@@ -237,14 +240,14 @@ function evidenceFor(
  * 直接读库、不读 store.metas()：复核分支会就地改状态行，内存视图可能还停在旧状态；
  * 模型输入里的 existing 必须反映库里此刻的真实状态（尤其是「已归档的不许再被拉回来」）。
  */
-function existingObservationsOf(
+async function existingObservationsOf(
   db: DatabaseSync,
   entityNorm: string,
-): Array<ObservationExistingRecord & ExistingObservationForValidation> {
+): Promise<Array<ObservationExistingRecord & ExistingObservationForValidation>> {
   const out: Array<ObservationExistingRecord & ExistingObservationForValidation> = [];
   let rows: Row[] = [];
   try {
-    rows = backendOf(db).memories.rowsByTypeStatus('observation', ['active', 'pending_review']);
+    rows = await backendOf(db).memories.rowsByTypeStatus('observation', ['active', 'pending_review']);
   } catch {
     return out; // 老库没有 memories / type 列异常：当作没有已有观察，不挡流程
   }
@@ -258,7 +261,7 @@ function existingObservationsOf(
       text: String(meta.text || ''),
       status,
       confidence: typeof meta.confidence === 'number' ? meta.confidence : null,
-      evidenceIds: observationEvidence(db, String(meta.id)),
+      evidenceIds: await observationEvidence(db, String(meta.id)),
     });
   }
   // 稳定顺序：先 active 后 pending_review，同状态按 id，prompt 两轮之间不抖
@@ -358,11 +361,11 @@ interface ReviewDecision {
  * 直接查库：本文件可能刚在上一个任务里直接改过状态行，store 内存视图不进这条判定。
  * 手工 observation 没有 autoObservation 标记，一律不碰。
  */
-function pendingObservationsOf(db: DatabaseSync, entityNorm: string): ReviewTarget[] {
+async function pendingObservationsOf(db: DatabaseSync, entityNorm: string): Promise<ReviewTarget[]> {
   const out: ReviewTarget[] = [];
   let rows: Row[] = [];
   try {
-    rows = backendOf(db).memories.rowsByTypeStatus('observation', ['pending_review']);
+    rows = await backendOf(db).memories.rowsByTypeStatus('observation', ['pending_review']);
   } catch {
     return out; // 老库没有 memories：没有待复核观察
   }
@@ -375,7 +378,7 @@ function pendingObservationsOf(db: DatabaseSync, entityNorm: string): ReviewTarg
     out.push({
       id,
       needsModelReview: rec.needsModelReview === true,
-      evidenceIds: observationEvidence(db, id),
+      evidenceIds: await observationEvidence(db, id),
       entityNorms: entityKeysOf(entityList(rec.entities)),
       text: String(rec.text || ''),
       confidence: typeof rec.confidence === 'number' ? rec.confidence : null,
@@ -385,11 +388,11 @@ function pendingObservationsOf(db: DatabaseSync, entityNorm: string): ReviewTarg
 }
 
 /** 这批 id 里还 active 的（以库为准：store 内存视图可能还没跟上别人的归档）。 */
-function activeIdsOf(db: DatabaseSync, ids: string[]): Set<string> {
+async function activeIdsOf(db: DatabaseSync, ids: string[]): Promise<Set<string>> {
   const out = new Set<string>();
   if (!ids.length) return out;
   try {
-    for (const id of backendOf(db).memories.activeIdsOf(ids)) out.add(id);
+    for (const id of await backendOf(db).memories.activeIdsOf(ids)) out.add(id);
   } catch {
     /* 查不到就当这条不算活来源 */
   }
@@ -406,12 +409,12 @@ function activeIdsOf(db: DatabaseSync, ids: string[]): Set<string> {
  *
  * 判据与 observation-review.ts 的写侧复核同一口径（来源根 + 独立来源计数）。
  */
-function planReviewOf(targets: ReviewTarget[], records: MemoryRecord[], db: DatabaseSync): ReviewPlan {
+async function planReviewOf(targets: ReviewTarget[], records: MemoryRecord[], db: DatabaseSync): Promise<ReviewPlan> {
   const plan: ReviewPlan = { archive: [], restore: [], needModel: [], rootsMap: new Map() };
   if (!targets.length) return plan;
   const edgeIds = [...new Set(targets.flatMap((target) => target.evidenceIds))];
-  const activeIds = activeIdsOf(db, edgeIds);
-  const rootsMap = sourceRootsOf(records, evidenceLinksOf(db, edgeIds));
+  const activeIds = await activeIdsOf(db, edgeIds);
+  const rootsMap = sourceRootsOf(records, await evidenceLinksOf(db, edgeIds));
   plan.rootsMap = rootsMap;
 
   for (const target of targets) {
@@ -483,24 +486,25 @@ function extraOf(record: MemoryRecord): Row {
  * 每行都带 `status='pending_review'` 条件（CAS）：期间被别人改过就不覆盖。
  * 整批放在一笔 BEGIN IMMEDIATE 里；调用方必须已经 complete 成功——版本冲突时这段根本不执行。
  */
-function applyReviewDecisions(
+async function applyReviewDecisions(
   db: DatabaseSync,
   decisions: ReviewDecision[],
   at: number,
   log: (line: string) => void,
   skipIds: Set<string> = new Set(),
-): { archived: number; restored: number } {
+): Promise<{ archived: number; restored: number }> {
   const out = { archived: 0, restored: 0 };
   if (!decisions.length) return out;
   const stamp = new Date(at).toISOString();
   const today = dateOnly(stamp);
   try {
-    withTransaction(db, (tx) => {
+    const backend = backendTarget(db);
+    await backend.transaction(async () => {
       let changed = 0;
       for (const decision of decisions) {
         const id = decision.target.id;
         if (skipIds.has(id)) continue; // 已由 saveObservation(replaces) 归档，别再写一遍
-        const row = backendOf(tx).memories.rowsByIds([id])[0];
+        const row = (await backend.memories.rowsByIds([id]))[0];
         if (!row) continue;
         const current = rowToRecord(row);
         if (String(current.status || 'active').toLowerCase() !== 'pending_review') continue;
@@ -511,7 +515,7 @@ function applyReviewDecisions(
           ? REVIEW_ARCHIVE_REASON
           : (decision.action === 'restore-keep' ? REVIEW_KEEP_REASON : REVIEW_RESTORE_REASON);
         const validTo = archive ? today : dateOnly(current.validTo);
-        const changedRows = backendOf(tx).memories.reviewObservation(id, {
+        const changedRows = await backend.memories.reviewObservation(id, {
           status: archive ? 'archived' : 'active',
           reason,
           validTo: validTo || null,
@@ -524,7 +528,7 @@ function applyReviewDecisions(
           else out.restored += 1;
         }
       }
-      if (changed > 0) bumpObservationEpoch(tx);
+      if (changed > 0) await bumpObservationEpoch(backend);
     });
   } catch (error) {
     log(`[observe] 复核写库失败（本轮状态未改）：${textOf(error)}`);
@@ -559,7 +563,7 @@ export async function runObservationPass(
     return { skipped: true };
   }
   const db = deps.db ?? deps.store.db();
-  if (!hasObserveTaskTable(db)) {
+  if (!(await hasObserveTaskTable(db))) {
     log('[observe] 库里没有 observe_task，跳过（先跑 scripts/apply-observe-schema.mjs）');
     return { skipped: true };
   }
@@ -570,8 +574,8 @@ export async function runObservationPass(
   const maxInput = intOf(cfg.maxInput, DEFAULT_MAX_INPUT, 1);
   const owner = String(deps.owner || 'observe-pass');
   const tasks: ObserveTask[] = dryRun
-    ? peekObserveTasks(db, limit, now())
-    : claimObserveTasks(db, { limit, owner, leaseMs: deps.leaseMs ?? OBSERVE_LEASE_MS, now: now(), log });
+    ? await peekObserveTasks(db, limit, now())
+    : await claimObserveTasks(db, { limit, owner, leaseMs: deps.leaseMs ?? OBSERVE_LEASE_MS, now: now(), log });
 
   const result: ObservationPassResult = {
     processed: 0, created: 0, updated: 0, failed: 0, dryRun, versionMismatch: 0,
@@ -600,15 +604,15 @@ export async function runObservationPass(
         continue;
       }
 
-      const display = displayOf(db, task.entityId, entityKey);
-      const evidence = evidenceFor(deps.store, db, entityNorm, maxInput);
+      const display = await displayOf(db, task.entityId, entityKey);
+      const evidence = await evidenceFor(deps.store, db, entityNorm, maxInput);
       const allowed = evidence.selection.items.map((item) => item.id);
 
       // ── 复核分支（在正常提炼之前）：先消费该实体的 pending_review 自动观察 ──
-      const pending = pendingObservationsOf(db, entityNorm);
+      const pending = await pendingObservationsOf(db, entityNorm);
       if (pending.length) {
         result.review += 1;
-        const plan = planReviewOf(pending, deps.store.metas(), db);
+        const plan = await planReviewOf(pending, deps.store.metas(), db);
         const needModel = plan.needModel;
         const archiveIds = new Set(plan.archive.map((target) => target.id));
         const restoreIds = new Set(plan.restore.map((target) => target.id));
@@ -622,7 +626,7 @@ export async function runObservationPass(
         for (const [id, roots] of plan.rootsMap) mergedRoots.set(id, roots);
 
         // 模型看到的已有观察按本轮计划显示真实去向：要归档的不出现，要恢复的显示 active
-        const existing = existingObservationsOf(db, entityNorm)
+        const existing = (await existingObservationsOf(db, entityNorm))
           .filter((item) => !archiveIds.has(String(item.id)))
           .map((item) => (restoreIds.has(String(item.id)) ? { ...item, status: 'active' } : item));
 
@@ -642,7 +646,7 @@ export async function runObservationPass(
 
           const parsed = parseObservationOps(asked?.text);
           if (parsed.parseError) {
-            if (!dryRun) failObserveTask(db, entityKey, task.version, `parse:${parsed.parseError}`, { now: now(), owner });
+            if (!dryRun) await failObserveTask(db, entityKey, task.version, `parse:${parsed.parseError}`, { now: now(), owner });
             result.failed += 1;
             log(`${tag} entity=${entityKey} version=${task.version} review=1 FAIL parse=${parsed.parseError} calls=${calls} ms=${now() - started}`);
             continue;
@@ -688,13 +692,13 @@ export async function runObservationPass(
           : { saved: [] as SavedObservation[], saveError: null as unknown };
         const saved = saveResult.saved;
         if (accepted.length && !saved.length) {
-          failObserveTask(db, entityKey, task.version, saveResult.saveError ?? 'save-rejected', { now: now(), owner });
+          await failObserveTask(db, entityKey, task.version, saveResult.saveError ?? 'save-rejected', { now: now(), owner });
           result.failed += 1;
           log(`${tag} entity=${entityKey} version=${task.version} review=1 FAIL 落库全失败 accepted=${acceptedCount} rejected=${rejectedCount} calls=${calls} ms=${now() - started}`);
           continue;
         }
 
-        const done = completeObserveTask(db, entityKey, task.version, { now: now(), owner });
+        const done = await completeObserveTask(db, entityKey, task.version, { now: now(), owner });
         if (!done) {
           for (const item of saved) {
             if (!item.created) continue; // 命中去重返回的是既有观察，不能归档
@@ -720,7 +724,7 @@ export async function runObservationPass(
             .filter((target) => !coveredIds.has(target.id))
             .map((target) => ({ target, action: 'restore-keep' as const })),
         ];
-        const applied = applyReviewDecisions(db, decisions, now(), log, coveredIds);
+        const applied = await applyReviewDecisions(db, decisions, now(), log, coveredIds);
         result.archived += applied.archived;
         result.restored += applied.restored;
         for (const item of saved) {
@@ -735,14 +739,14 @@ export async function runObservationPass(
       // 没有 active 证据：不花模型调用，正常收尾。证据回来时写侧会重新 enqueue。
       if (!allowed.length) {
         if (!dryRun) {
-          const done = completeObserveTask(db, entityKey, task.version, { now: now(), owner });
+          const done = await completeObserveTask(db, entityKey, task.version, { now: now(), owner });
           if (!done) result.versionMismatch += 1;
         }
         log(`${tag} entity=${entityKey} version=${task.version} 证据=0 calls=0 ms=${now() - started} 无 active 证据，跳过`);
         continue;
       }
 
-      const existing = existingObservationsOf(db, entityNorm);
+      const existing = await existingObservationsOf(db, entityNorm);
 
       const user = buildObservationUserMessage({
         entity: display,
@@ -757,7 +761,7 @@ export async function runObservationPass(
       const parsed = parseObservationOps(asked?.text);
       if (parsed.parseError) {
         // 空响应 / 坏 JSON 都算一次尝试（AGENTS：不许当 noop 静默吞掉）
-        if (!dryRun) failObserveTask(db, entityKey, task.version, `parse:${parsed.parseError}`, { now: now(), owner });
+        if (!dryRun) await failObserveTask(db, entityKey, task.version, `parse:${parsed.parseError}`, { now: now(), owner });
         result.failed += 1;
         log(`${tag} entity=${entityKey} version=${task.version} FAIL parse=${parsed.parseError} calls=${calls} promptChars=${promptChars} completionChars=${completionChars} ms=${now() - started}`);
         continue;
@@ -794,14 +798,14 @@ export async function runObservationPass(
       );
 
       if (!saved.length && validated.accepted.length) {
-        failObserveTask(db, entityKey, task.version, saveError ?? 'save-rejected', { now: now(), owner });
+        await failObserveTask(db, entityKey, task.version, saveError ?? 'save-rejected', { now: now(), owner });
         result.failed += 1;
         log(`${tag} entity=${entityKey} version=${task.version} FAIL 落库全失败 accepted=${acceptedCount} rejected=${rejectedCount} calls=${calls} ms=${now() - started}`);
         continue;
       }
 
       // 提交：版本在模型跑/落库期间被写侧 enqueue 顶掉 → 不认这份结果，任务留 pending
-      const done = completeObserveTask(db, entityKey, task.version, { now: now(), owner });
+      const done = await completeObserveTask(db, entityKey, task.version, { now: now(), owner });
       if (!done) {
         for (const item of saved) {
           if (!item.created) continue; // 命中去重返回的是既有观察，不能归档
@@ -826,7 +830,7 @@ export async function runObservationPass(
       // 模型/embedding/意外异常：记 trys 账，不让一条坏任务带崩整轮整理
       if (!dryRun) {
         try {
-          failObserveTask(db, entityKey, task.version, error, { now: now(), owner });
+          await failObserveTask(db, entityKey, task.version, error, { now: now(), owner });
         } catch {
           /* fail 也失败时只剩这一条日志，任务由租约过期兜底 */
         }

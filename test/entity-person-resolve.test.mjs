@@ -19,6 +19,9 @@ import { enqueueEntityExtract } from '../lib/entity-queue.js';
 import { runEntityQueueOnce } from '../lib/entity-worker.js';
 import { normalizeEntity } from '../lib/shared/entity-normalize.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const DDL = (scope) => `
@@ -61,7 +64,7 @@ INSERT INTO meta(key, value) VALUES ('dim', '4'), ('person_schema_version', '1')
 
 const norm = (s) => normalizeEntity(String(s)).norm;
 
-function makeStore() {
+async function makeStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-entity-person-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -95,7 +98,7 @@ function makeStore() {
       coarseMaxWords: 4000, coarseBudgetMs: 3, logFile: path.join(dir, 'entity.log'),
     },
   };
-  return { store: createStore(cfg), cfg, dir, dbPath };
+  return { store: await readyStore(cfg), cfg, dir, dbPath };
 }
 
 function fakeLlm(reply, seen = []) {
@@ -120,7 +123,7 @@ function q(dbPath, sql, ...params) {
 }
 
 test('person 抽取先 resolve：c:sky-post 的「鱼鱼」挂 Jellyfish，证据链进 attrs', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const mem = await store.save('2026-11-28 鱼鱼在天空邮局里跑了詹妮', ['trpg'], 'agent', { type: 'world', scope: 'c:sky-post' });
   await store.flushEntityQueue();
   await runEntityQueueOnce({
@@ -140,7 +143,7 @@ test('person 抽取先 resolve：c:sky-post 的「鱼鱼」挂 Jellyfish，证�
 });
 
 test('库里没有的 person：不建实体，entity_issue + 待审名字行', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const mem = await store.save('2026-11-28 阿猫说周末一起吃饭', ['日常'], 'agent', { type: 'world', scope: 'g:GROUPA' });
   await store.flushEntityQueue();
   await runEntityQueueOnce({
@@ -158,7 +161,7 @@ test('库里没有的 person：不建实体，entity_issue + 待审名字行', a
 });
 
 test('非 person 不受影响：device 照旧 upsertEntity 并挂载', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const mem = await store.save('2026-11-28 树莓派温度 45 度', ['infra'], 'agent', { type: 'world', scope: 's:session-x' });
   await store.flushEntityQueue();
   await runEntityQueueOnce({
@@ -174,7 +177,7 @@ test('非 person 不受影响：device 照旧 upsertEntity 并挂载', async () 
 });
 
 test('歧义：两个同名候选、场合都对不上 → entity_issue 记 person_ambiguous', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const db = new DatabaseSync(dbPath);
   db.exec("INSERT INTO entities(id, norm, display, etype) VALUES (777, '阿明', '阿明', 'person')");
   db.prepare(

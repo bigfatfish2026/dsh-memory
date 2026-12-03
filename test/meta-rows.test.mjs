@@ -20,6 +20,9 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { createStore } from '../lib/store.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -29,7 +32,7 @@ const MEMORY_DDL = `CREATE TABLE memories (
 );`;
 
 /** 建一个假库；metaRows 给了就预置成这个值（模拟重建脚本写下的「向量条数」）。 */
-function makeStore({ metaRows = null, withMeta = true } = {}) {
+async function makeStore({ metaRows = null, withMeta = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-meta-rows-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -60,7 +63,7 @@ function makeStore({ metaRows = null, withMeta = true } = {}) {
     logger: { info() {}, warn() {} },
     pipeline: { writeGate: false },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   return { store, dir, dbPath, cfg };
 }
 
@@ -92,7 +95,7 @@ function storeLog(cfg) {
 
 test('save / update / merge 之后 meta.rows 等于 memories 真实行数', async () => {
   // 预置一个「陈旧」的向量条数：7 → 真实 0，启动就该被拉回来
-  const { store, dbPath } = makeStore({ metaRows: 7 });
+  const { store, dbPath } = await makeStore({ metaRows: 7 });
   assert.equal(memoryCount(dbPath), 0);
   assert.equal(metaValue(dbPath, 'rows'), '0', '启动诊断把 7 校准成真实 0');
   assert.equal(metaValue(dbPath, 'rows_basis'), 'memories', '打上新口径标记');
@@ -113,8 +116,8 @@ test('save / update / merge 之后 meta.rows 等于 memories 真实行数', asyn
   assert.equal(metaValue(dbPath, 'rows'), String(memoryCount(dbPath)), '口径：等于 memories 行数');
 });
 
-test('启动诊断：meta.rows 陈旧 → WARN 校准，日志带前后值；一致时只报 INFO', () => {
-  const { cfg, dbPath } = makeStore({ metaRows: 0 });
+test('启动诊断：meta.rows 陈旧 → WARN 校准，日志带前后值；一致时只报 INFO', async () => {
+  const { cfg, dbPath } = await makeStore({ metaRows: 0 });
   // 造两条正文（绕开 store 直插，模拟老库/脚本插入），meta.rows 还是旧的 0
   const db = new DatabaseSync(dbPath);
   const ins = db.prepare('INSERT INTO memories (id, text, rowSeq) VALUES (?, ?, ?)');
@@ -124,7 +127,7 @@ test('启动诊断：meta.rows 陈旧 → WARN 校准，日志带前后值；一
   assert.equal(metaValue(dbPath, 'rows'), '0');
 
   // 重开一次 store = 走一遍启动诊断
-  const second = createStore(cfg);
+  const second = await readyStore(cfg);
   assert.ok(second);
   assert.equal(metaValue(dbPath, 'rows'), '2', '陈旧值被校准回真实行数');
   assert.equal(metaValue(dbPath, 'rows_basis'), 'memories');
@@ -133,12 +136,12 @@ test('启动诊断：meta.rows 陈旧 → WARN 校准，日志带前后值；一
   assert.match(log, /meta\.rows 0→2（memories 实际 2 条/, '日志带前后值');
 
   // 第三次启动：一致就只报 INFO，不再校准
-  createStore(cfg).db().close();
+  (await readyStore(cfg)).db().close();
   assert.match(storeLog(cfg), /meta\.rows 与 memories 一致/, '一致时报 INFO');
 });
 
 test('没有 meta 表的老库/测试库：不建表、不写，正文照常落库', async () => {
-  const { store, dbPath } = makeStore({ withMeta: false });
+  const { store, dbPath } = await makeStore({ withMeta: false });
   const rec = await store.save('树莓派温度 45 度', ['树莓派'], 'test');
   assert.ok(rec.id);
   assert.equal(memoryCount(dbPath), 1);

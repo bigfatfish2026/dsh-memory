@@ -144,13 +144,13 @@ test.afterEach(() => {
 
 // ── 纯函数层：判据注入 ─────────────────────────────────────────────
 
-test('没有接判据：isCheapNow 一律便宜（行为跟改动前一模一样）', () => {
+test('没有接判据：isCheapNow 一律便宜（行为跟改动前一模一样）', async () => {
   resetCheapNowProbe();
   assert.equal(isCheapNow(new Date('2026-11-11T10:00:00+08:00')), true, '工作日 10 点也放行');
   assert.equal(isCheapNow(new Date('2026-11-11T15:00:00+08:00')), true);
 });
 
-test('注入判据后按它说：false = 贵，true = 便宜；拔掉后回到默认', () => {
+test('注入判据后按它说：false = 贵，true = 便宜；拔掉后回到默认', async () => {
   setCheapNowProbe(() => false);
   assert.equal(isCheapNow(new Date()), false);
   setCheapNowProbe(() => true);
@@ -159,7 +159,7 @@ test('注入判据后按它说：false = 贵，true = 便宜；拔掉后回到�
   assert.equal(isCheapNow(new Date('2026-11-11T10:00:00+08:00')), true);
 });
 
-test('判据抛错按便宜处理（fail-open：不许判据一坏就把整理停掉）', () => {
+test('判据抛错按便宜处理（fail-open：不许判据一坏就把整理停掉）', async () => {
   setCheapNowProbe(() => {
     throw new Error('价档表炸了');
   });
@@ -168,13 +168,13 @@ test('判据抛错按便宜处理（fail-open：不许判据一坏就把整理�
 
 // ── 纯函数层：补跑判定与边界分钟 ───────────────────────────────────
 
-test('slotKey 解析：合法 key 给出那一档的本地时刻，坏 key 给 undefined', () => {
+test('slotKey 解析：合法 key 给出那一档的本地时刻，坏 key 给 undefined', async () => {
   assert.equal(slotTimeOf('2026-11-14 12:30').getTime(), new Date('2026-11-14T12:30:00+08:00').getTime());
   assert.equal(slotTimeOf('坏 key'), undefined);
   assert.equal(slotTimeOf(undefined), undefined);
 });
 
-test('补跑判定：正好 grace 不算，多 1ms 才算', () => {
+test('补跑判定：正好 grace 不算，多 1ms 才算', async () => {
   const at = new Date('2026-11-14T12:30:00+08:00');
   const key = '2026-11-14 12:30';
   assert.equal(isCatchUpSlot({ key, now: at }), false, '准点触发不是补跑');
@@ -187,7 +187,7 @@ test('补跑判定：正好 grace 不算，多 1ms 才算', () => {
   assert.equal(isCatchUpSlot({ key: '坏 key', now: at }), false);
 });
 
-test('半个价档边界：便宜开始那一分钟放行，前一分钟仍推迟', () => {
+test('半个价档边界：便宜开始那一分钟放行，前一分钟仍推迟', async () => {
   // 假表：14:00 从贵切到便宜（模拟「峰价结束 / 半价开始」那一分钟）
   const switchAt = new Date('2026-11-11T14:00:00+08:00').getTime();
   setCheapNowProbe((now) => now.getTime() >= switchAt);
@@ -199,7 +199,7 @@ test('半个价档边界：便宜开始那一分钟放行，前一分钟仍推�
   assert.equal(planSlotRun({ key, cheap: isCheapNow(new Date(switchAt)), catchUp: true }), 'run');
 });
 
-test('价档边界：贵时段的最后一分钟仍推迟，下一秒放行', () => {
+test('价档边界：贵时段的最后一分钟仍推迟，下一秒放行', async () => {
   // 假表：贵到 18:00 为止（18:00 起便宜）
   const endAt = new Date('2026-11-11T18:00:00+08:00').getTime();
   setCheapNowProbe((now) => now.getTime() >= endAt);
@@ -209,13 +209,13 @@ test('价档边界：贵时段的最后一分钟仍推迟，下一秒放行', ()
   assert.equal(planSlotRun({ key, cheap: isCheapNow(new Date(endAt)), catchUp: true }), 'run');
 });
 
-test('准点定时档撞贵时段：这轮先不改定时器行为，仍放行', () => {
+test('准点定时档撞贵时段：这轮先不改定时器行为，仍放行', async () => {
   assert.equal(planSlotRun({ key: '2026-11-11 12:30', cheap: false, catchUp: false }), 'run');
   assert.equal(planSlotRun({ key: '2026-11-11 12:30', cheap: false, catchUp: true }), 'defer');
   assert.equal(planSlotRun({ key: '', cheap: false, catchUp: true }), 'none');
 });
 
-test('待补槽分堆：今天的留下、跨天的丢、积压超 2 天标 expired', () => {
+test('待补槽分堆：今天的留下、跨天的丢、积压超 2 天标 expired', async () => {
   const now = new Date('2026-11-14T13:00:00+08:00');
   const { today, dropped } = splitOwedSlots(
     {
@@ -238,7 +238,7 @@ test('待补槽分堆：今天的留下、跨天的丢、积压超 2 天标 expi
 
 // ── 集成层：真起 setupSleep，看 state 和日志 ───────────────────────
 
-test('贵时段 + 有待补的档：不跑、记 owedSlots、日志写明推迟', () => {
+test('贵时段 + 有待补的档：不跑、记 owedSlots、日志写明推迟', async () => {
   const dir = tmpDir();
   const now = new Date();
   const key = slotKey(now, now.getHours(), now.getMinutes()); // 档口就是现在，必然过点
@@ -266,7 +266,7 @@ test('贵时段 + 有待补的档：不跑、记 owedSlots、日志写明推迟'
   }
 });
 
-test('owner 是空（老 state / 正常退出）：过点很久的补跑一样推迟', () => {
+test('owner 是空（老 state / 正常退出）：过点很久的补跑一样推迟', async () => {
   // 00:00-00:05 之间「2 小时前」落不进今天，这个时段本身没法构造补跑场景，跳过。
   const now = new Date();
   if (now.getHours() === 0 && now.getMinutes() < 6) return;
@@ -288,7 +288,7 @@ test('owner 是空（老 state / 正常退出）：过点很久的补跑一样�
   }
 });
 
-test('贵时段同一档连判两拍：只记一次推迟日志，不刷屏', () => {
+test('贵时段同一档连判两拍：只记一次推迟日志，不刷屏', async () => {
   const dir = tmpDir();
   const now = new Date();
   const cfg = makeCfg(dir, [{ hour: now.getHours(), minute: now.getMinutes() }]);
@@ -388,7 +388,7 @@ test('同一个槽补跑两次：第二次被 slots 标记挡住，不再跑', a
   }
 });
 
-test('待补槽积压超过 2 天：醒目日志作废，不静默丢', () => {
+test('待补槽积压超过 2 天：醒目日志作废，不静默丢', async () => {
   const dir = tmpDir();
   const now = new Date();
   const cfg = makeCfg(dir, [{ hour: 23, minute: 59 }]); // 深夜档，进来只看清理不看跑
@@ -406,7 +406,7 @@ test('待补槽积压超过 2 天：醒目日志作废，不静默丢', () => {
   }
 });
 
-test('待补槽跨天（未超 2 天）：作废不补，别隔天白跑一遍', () => {
+test('待补槽跨天（未超 2 天）：作废不补，别隔天白跑一遍', async () => {
   const dir = tmpDir();
   const now = new Date();
   const cfg = makeCfg(dir, [{ hour: 23, minute: 59 }]);

@@ -17,26 +17,26 @@ import { splitQueueKey } from '../lib/split-queue.js';
 
 const direct = (s) => crypto.createHash('sha1').update(s, 'utf8').digest('hex');
 
-test('sha1Hex：与 crypto 直算一致，len 只截前几位', () => {
+test('sha1Hex：与 crypto 直算一致，len 只截前几位', async () => {
   assert.equal(sha1Hex('树莓派'), direct('树莓派'));
   assert.equal(sha1Hex('abc', { len: 8 }), direct('abc').slice(0, 8));
   assert.equal(sha1Hex('abc', { len: 0 }), direct('abc'), 'len=0 不截断');
   assert.equal(sha1Hex(null), direct(''), 'null/undefined 当空串，不炸');
 });
 
-test('digestParts：分隔符防撞（ab+c ≠ a+bc）', () => {
+test('digestParts：分隔符防撞（ab+c ≠ a+bc）', async () => {
   assert.notEqual(digestParts(['ab', 'c']), digestParts(['a', 'bc']));
   assert.equal(digestParts(['a', 'b'], { sep: '' }), sha1Hex('ab'));
   assert.equal(digestParts([1, 2], { len: 6 }).length, 6);
 });
 
-test('digestSorted：属性顺序不同也得到同一个键', () => {
+test('digestSorted：属性顺序不同也得到同一个键', async () => {
   assert.equal(digestSorted({ a: 1, b: 2 }), digestSorted({ b: 2, a: 1 }));
   assert.notEqual(digestSorted({ a: 1 }), digestSorted({ a: 2 }));
   assert.equal(digestSorted({ z: 1, a: 2 }), sha1Hex(JSON.stringify([['a', 2], ['z', 1]])), '键按字典序排');
 });
 
-test('batchFingerprint 回归锁：与改造前的字节序逐位一致', () => {
+test('batchFingerprint 回归锁：与改造前的字节序逐位一致', async () => {
   const cluster = [
     { id: 'm_b', text: '第二条' },
     { id: 'm_a', text: '第一条' },
@@ -50,7 +50,7 @@ test('batchFingerprint 回归锁：与改造前的字节序逐位一致', () => 
   assert.notEqual(batchFingerprint(cluster), batchFingerprint([{ id: 'm_a', text: '第一条改过' }].concat(cluster[0])), '正文变了键就变');
 });
 
-test('splitQueueKey：sourceId 优先；无 id 时用原始正文（不归一化）', () => {
+test('splitQueueKey：sourceId 优先；无 id 时用原始正文（不归一化）', async () => {
   assert.equal(splitQueueKey({ sourceId: 'm_1', text: 'x' }), 'm_1');
   const a = splitQueueKey({ text: '温度 45 度' });
   const b = splitQueueKey({ text: '温度45度' });
@@ -58,7 +58,7 @@ test('splitQueueKey：sourceId 优先；无 id 时用原始正文（不归一化
   assert.ok(a.startsWith('split:') && a.length === 'split:'.length + 16);
 });
 
-test('原语兜底：非数组/非对象输入不炸，按空处理', () => {
+test('原语兜底：非数组/非对象输入不炸，按空处理', async () => {
   assert.equal(digestParts(null), sha1Hex(''));
   assert.equal(digestSorted(null), sha1Hex('[]'));
   assert.equal(sha1Hex(undefined), sha1Hex(''));

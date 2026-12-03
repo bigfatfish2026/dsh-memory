@@ -175,7 +175,7 @@ async function legacySleepPass({ dryRun = false, sinceHours = 0 }: { dryRun?: bo
   if (!env.scheduler.beginPass()) return { skipped: 'busy' };
   const started = Date.now();
   // 「拒绝」只认 discards 落账（轮首/轮尾行数差）；提案打回不是同一口径。
-  const discardsBefore = discardCountOf(store as unknown as GateStore);
+  const discardsBefore = await discardCountOf(store as unknown as GateStore);
   try {
     const st = stateStore.load();
     const since =
@@ -310,7 +310,7 @@ async function legacySleepPass({ dryRun = false, sinceHours = 0 }: { dryRun?: bo
       });
     }
 
-    const discardsAdded = Math.max(0, discardCountOf(store as unknown as GateStore) - discardsBefore);
+    const discardsAdded = Math.max(0, await discardCountOf(store as unknown as GateStore) - discardsBefore);
     log(
       cfg,
       `睡觉完成 dryRun=${dryRun} 新增${result.added.length} 合并${result.merged.length}` +

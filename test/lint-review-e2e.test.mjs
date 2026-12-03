@@ -18,6 +18,9 @@ import { createStore } from '../lib/store.js';
 import { merge, validateOps } from '../lib/agents/merge.js';
 import { lintMarksOf, lintReviewMeta } from '../lib/lint-review.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -38,7 +41,7 @@ function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lint-e2e-'));
 }
 
-function makeStore({ writeGate = false } = {}) {
+async function makeStore({ writeGate = false } = {}) {
   const workDir = tmpDir();
   const dbPath = path.join(workDir, 'memory.db');
   const db = new DatabaseSync(dbPath);
@@ -70,7 +73,7 @@ function makeStore({ writeGate = false } = {}) {
     pipeline: writeGate ? { writeGate: true, writeGateThreshold: 0.9 } : {},
     logger: { info() {}, warn() {} },
   };
-  return { store: createStore(cfg), dbPath, workDir };
+  return { store: await readyStore(cfg), dbPath, workDir };
 }
 
 function fakeLlm(handlers) {
@@ -119,7 +122,7 @@ function badUpdateOp(id) {
   }];
 }
 
-test('lintMarksOf：复核理由字符串和 true 两种形态都原样透传', () => {
+test('lintMarksOf：复核理由字符串和 true 两种形态都原样透传', async () => {
   assert.deepEqual(lintMarksOf({ __lintKept: KEEP_REASON }), { __lintKept: KEEP_REASON });
   assert.deepEqual(lintMarksOf({ __lintKept: true }), { __lintKept: true });
   assert.deepEqual(lintMarksOf({}), {}, '没标记就是空对象，别凭空造一个');
@@ -129,7 +132,7 @@ test('lintMarksOf：复核理由字符串和 true 两种形态都原样透传', 
   assert.deepEqual(lintMarksOf(meta), meta);
 });
 
-test('validateOps 不许吞 __lintKept：字符串理由要活到 store 那一步', () => {
+test('validateOps 不许吞 __lintKept：字符串理由要活到 store 那一步', async () => {
   const items = [{ id: 'm_1', text: SOURCE }];
   const ops = badUpdateOp('m_1').map((op) => ({ ...op, __lintKept: KEEP_REASON }));
   const checked = validateOps(ops, items, { log: () => {} });
@@ -142,7 +145,7 @@ test('validateOps 不许吞 __lintKept：字符串理由要活到 store 那一�
 });
 
 test('端到端：复核 keep → validateOps → store 放行 → memories 增行、原文一字不改', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const saved = await store.save(SOURCE, [], 'test', { type: 'world' });
   assert.ok(saved?.id, '基线条目要先入库');
   const before = readAll(dbPath, 'SELECT count(*) AS n FROM memories')[0].n;
@@ -184,7 +187,7 @@ test('端到端：复核 keep → validateOps → store 放行 → memories 增�
 });
 
 test('反例：同一段正文丢了 keep 标记，store 照样拒并落 discards', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const saved = await store.save(SOURCE, [], 'test', { type: 'world' });
   await assert.rejects(store.update(String(saved.id), { text: BAD }), { code: 'LINT_REJECT' });
   const row = readAll(dbPath, 'SELECT text FROM memories WHERE id = ?', saved.id)[0];
@@ -197,7 +200,7 @@ test('反例：同一段正文丢了 keep 标记，store 照样拒并落 discard
 });
 
 test('端到端：复核判 redo → 不带 keep 标记，重做后仍不过就落 discards', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const saved = await store.save(SOURCE, [], 'test', { type: 'world' });
   const items = [{ id: String(saved.id), text: SOURCE }];
   // 落 discards 要 db：merge 不传 db 就不落账
@@ -222,7 +225,7 @@ test('端到端：复核判 redo → 不带 keep 标记，重做后仍不过就�
 });
 
 test('写入闸未决落账时把复核结论一起带走：重放才不会再判死一次', async () => {
-  const { store, dbPath } = makeStore({ writeGate: true });
+  const { store, dbPath } = await makeStore({ writeGate: true });
   // 判重 llm 两次都吐垃圾 → store 抛 WRITE_GATE_PENDING，候选落 pending_ops
   const badJudge = {
     stream() {
@@ -253,7 +256,7 @@ test('写入闸未决落账时把复核结论一起带走：重放才不会再�
 });
 
 test('写入闸未决但没复核结论时，账里不留 review 字段（别凭空造标记）', async () => {
-  const { store, dbPath } = makeStore({ writeGate: true });
+  const { store, dbPath } = await makeStore({ writeGate: true });
   const badJudge = {
     stream() {
       return (async function* chunks() {

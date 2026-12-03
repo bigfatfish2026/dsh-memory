@@ -12,6 +12,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { createStore, registerStoreTools } from '../lib/store.js';
 import { scopeOfSession, scopeKindOf, inheritScope, sessionIdOf } from '../lib/shared/scope.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = (scope) => `CREATE TABLE memories (
@@ -43,7 +46,7 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 INSERT INTO meta(key, value) VALUES ('dim', '4');
 `;
 
-function makeStore({ withScope = true } = {}) {
+async function makeStore({ withScope = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memscope-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -64,7 +67,7 @@ function makeStore({ withScope = true } = {}) {
     pipeline: { writeGate: false },
     entityQueue: { enqueue: false },
   };
-  return { store: createStore(cfg), cfg, dir, dbPath };
+  return { store: await readyStore(cfg), cfg, dir, dbPath };
 }
 
 function readScope(dbPath, id) {
@@ -77,7 +80,7 @@ function readScope(dbPath, id) {
 }
 
 test('写入落 scope：meta.scope 原样进 memories.scope', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const rec = await store.save('2026-11-28 群里说的一句话', [], 'agent', { type: 'world', scope: 'g:BD816D36C5D621AB29FFB148BC33A175' });
   assert.ok(!rec.discarded);
   assert.equal(readScope(dbPath, rec.id), 'g:BD816D36C5D621AB29FFB148BC33A175');
@@ -85,13 +88,13 @@ test('写入落 scope：meta.scope 原样进 memories.scope', async () => {
 });
 
 test('没给 scope 时落 unknown，不留空', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const rec = await store.save('2026-11-28 后台轮写的一条', [], 'sleep');
   assert.equal(readScope(dbPath, rec.id), 'unknown');
 });
 
 test('合并继承：源条 scope 一致就跟着，不一致落 unknown', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const a = await store.save('2026-11-28 团里第一句', [], 'agent', { type: 'world', scope: 'c:sky-post' });
   const b = await store.save('2026-11-28 团里第二句', [], 'agent', { type: 'world', scope: 'c:sky-post' });
   const merged = await store.merge([a.id, b.id], '2026-11-28 团里两句合成一句', [], { type: 'world' });
@@ -105,7 +108,7 @@ test('合并继承：源条 scope 一致就跟着，不一致落 unknown', async
 });
 
 test('老库没有 scope 列：写入照常成功，不因为缺列失败', async () => {
-  const { store, dbPath } = makeStore({ withScope: false });
+  const { store, dbPath } = await makeStore({ withScope: false });
   const rec = await store.save('2026-11-28 老库写一条', [], 'agent', { type: 'world', scope: 'g:GROUPA' });
   assert.ok(!rec.discarded);
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -118,7 +121,7 @@ test('老库没有 scope 列：写入照常成功，不因为缺列失败', asyn
   assert.equal(store.metas().length, 1, '读侧也照常');
 });
 
-test('会话判据：群 / 私聊 / 本机会话 / 无会话', () => {
+test('会话判据：群 / 私聊 / 本机会话 / 无会话', async () => {
   const prefs = {
     get(name) {
       if (name !== 'qqbot/prefs') return undefined;
@@ -145,7 +148,7 @@ test('会话判据：群 / 私聊 / 本机会话 / 无会话', () => {
 });
 
 test('memory_save 工具：按 qqbot/prefs 的会话来源填 scope', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const tools = [];
   const ctx = {
     tools: { register: (t) => tools.push(t) },

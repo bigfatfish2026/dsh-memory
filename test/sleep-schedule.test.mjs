@@ -135,7 +135,7 @@ function build({ slots = [{ hour: 5, minute: 0 }, { hour: 12, minute: 30 }], ser
   return { driver, runs, logs, ctx: ctx ?? makeCtx(), clock: clock ?? makeClock() };
 }
 
-test('多时段映射成多条 cron 规则：id/topic/catchUp 全对，且注册齐了才停自己的定时器', () => {
+test('多时段映射成多条 cron 规则：id/topic/catchUp 全对，且注册齐了才停自己的定时器', async () => {
   const { service, rules, calls } = makeService();
   const clock = makeClock();
   const { driver, logs } = build({ service: service, events: service, clock });
@@ -165,7 +165,7 @@ test('多时段映射成多条 cron 规则：id/topic/catchUp 全对，且注册
   assert.match(logs.info.join('\n'), /memory\.sleep\.0500、memory\.sleep\.1230/);
 });
 
-test('重复 reconcile 不重注册、不算 DUP：同一 id 已存在就复用', () => {
+test('重复 reconcile 不重注册、不算 DUP：同一 id 已存在就复用', async () => {
   const { service, calls } = makeService();
   const { driver } = build({ service: service, events: service });
   driver.start();
@@ -175,7 +175,7 @@ test('重复 reconcile 不重注册、不算 DUP：同一 id 已存在就复用'
   assert.equal(driver.mode(), 'tick');
 });
 
-test('单条失败整体回落：已注册的撤干净，回原生定时器，冷却期不重试', () => {
+test('单条失败整体回落：已注册的撤干净，回原生定时器，冷却期不重试', async () => {
   const { service, rules, calls } = makeService({
     failOn(def) {
       if (def.id === 'memory.sleep.1230') {
@@ -208,7 +208,7 @@ test('单条失败整体回落：已注册的撤干净，回原生定时器，�
   assert.equal(runs.length, 2);
 });
 
-test('EV-006 的 code 记进 warn，且不进 tick 模式', () => {
+test('EV-006 的 code 记进 warn，且不进 tick 模式', async () => {
   const { service } = makeService({
     failOn() {
       const error = new Error('没有注册这个 topic');
@@ -222,7 +222,7 @@ test('EV-006 的 code 记进 warn，且不进 tick 模式', () => {
   assert.match(logs.warn.join('\n'), /EV-006/);
 });
 
-test('schedule 服务缺失：保持原生定时器，服务出现后下一拍就切过去并整套重挂', () => {
+test('schedule 服务缺失：保持原生定时器，服务出现后下一拍就切过去并整套重挂', async () => {
   const ctx = makeCtx();
   const clock = makeClock();
   const { service, rules } = makeService();
@@ -252,7 +252,7 @@ test('schedule 服务缺失：保持原生定时器，服务出现后下一拍�
   driver.dispose();
 });
 
-test('internal/service 销毁：清标记并当场回落原生定时器', () => {
+test('internal/service 销毁：清标记并当场回落原生定时器', async () => {
   const ctx = makeCtx();
   const clock = makeClock();
   const { service } = makeService();
@@ -284,7 +284,7 @@ test('internal/service 销毁：清标记并当场回落原生定时器', () => 
   off();
 });
 
-test('监听器抛错不冒出去（只 warn）', () => {
+test('监听器抛错不冒出去（只 warn）', async () => {
   const ctx = makeCtx();
   const warns = [];
   const driver = {
@@ -299,7 +299,7 @@ test('监听器抛错不冒出去（只 warn）', () => {
   off();
 });
 
-test('tick 断流：3 个最短周期没来就退订、撤规则、回落定时器并 warn 一次', () => {
+test('tick 断流：3 个最短周期没来就退订、撤规则、回落定时器并 warn 一次', async () => {
   const { service, rules, calls } = makeService();
   const clock = makeClock('2026-11-09T05:00:00+08:00');
   const { driver, runs, logs } = build({ service: service, events: service, clock });
@@ -324,7 +324,7 @@ test('tick 断流：3 个最短周期没来就退订、撤规则、回落定时�
   assert.ok(runs.some((r) => r.source === 'interval'));
 });
 
-test('同 periodKey 重复 tick 幂等：done 里有 key 就不再跑，业务判定只命中一次', () => {
+test('同 periodKey 重复 tick 幂等：done 里有 key 就不再跑，业务判定只命中一次', async () => {
   const now = new Date('2026-11-09T12:30:10+08:00');
   const slots = [{ hour: 5, minute: 0 }, { hour: 12, minute: 30 }];
   // 05:00 那拍今天已经跑过，所以 12:30 的 tick 只该命中 12:30
@@ -337,7 +337,7 @@ test('同 periodKey 重复 tick 幂等：done 里有 key 就不再跑，业务�
   assert.equal(second, undefined);
 });
 
-test('中午档边界：12:29 不跑、12:30 跑、12:31 已跑过不再跑', () => {
+test('中午档边界：12:29 不跑、12:30 跑、12:31 已跑过不再跑', async () => {
   const slots = [{ hour: 5, minute: 0 }, { hour: 12, minute: 30 }];
   const done = { '2026-11-09 05:00': 1 };
   const at = (hms) => new Date(`2026-11-09T${hms}+08:00`);
@@ -350,7 +350,7 @@ test('中午档边界：12:29 不跑、12:30 跑、12:31 已跑过不再跑', ()
   assert.equal(pickDueSleepSlot({ slots, done, now: at('12:31:00'), lastRunAt: 0 }), undefined, '12:31 已跑过不再跑');
 });
 
-test('时段从 13:00 提前到 12:30：当天老 key「… 13:00」要认，不许同一天跑两遍', () => {
+test('时段从 13:00 提前到 12:30：当天老 key「… 13:00」要认，不许同一天跑两遍', async () => {
   const slots = [{ hour: 5, minute: 0 }, { hour: 12, minute: 30 }];
   // 部署当天 13:00 那轮刚跑完，sleep.state.json 里只有老 key
   const done = { '2026-11-09 05:00': 1, '2026-11-09 13:00': 1 };
@@ -381,7 +381,7 @@ test('时段从 13:00 提前到 12:30：当天老 key「… 13:00」要认，不
   );
 });
 
-test('当天已跑过 / 没到点：不跑；minGap 删了，到点且有未跑档就直接判 due', () => {
+test('当天已跑过 / 没到点：不跑；minGap 删了，到点且有未跑档就直接判 due', async () => {
   const slots = [{ hour: 5, minute: 0 }, { hour: 12, minute: 30 }];
   // 当天 05:00 已经跑过，12:30 还没到
   assert.equal(
@@ -409,14 +409,14 @@ test('当天已跑过 / 没到点：不跑；minGap 删了，到点且有未跑�
   );
 });
 
-test('tick payload 的 periodKey 能反解回时段，handler 知道是哪一拍', () => {
+test('tick payload 的 periodKey 能反解回时段，handler 知道是哪一拍', async () => {
   const slots = [{ hour: 5, minute: 0 }, { hour: 12, minute: 30 }];
   assert.deepEqual(slotFromPeriodKey('memory.sleep.1230.daily.2026-11-09', slots), { hour: 12, minute: 30 });
   assert.equal(slotFromPeriodKey('memory.sleep.9999.daily.2026-11-09', slots), undefined);
   assert.equal(slotFromPeriodKey('', slots), undefined);
 });
 
-test('真实 tick 只带 name/firedAt/periodKey，schema 卡住畸形 payload', () => {
+test('真实 tick 只带 name/firedAt/periodKey，schema 卡住畸形 payload', async () => {
   assert.equal(SLEEP_EVENT_DEF.name, TOPIC);
   assert.equal(SLEEP_EVENT_DEF.version, 1);
   assert.equal(SLEEP_EVENT_DEF.durability, 'volatile');
@@ -427,7 +427,7 @@ test('真实 tick 只带 name/firedAt/periodKey，schema 卡住畸形 payload', 
   assert.equal(SLEEP_EVENT_DEF.payloadSchema({ name: TOPIC, firedAt: 'x' }), false);
 });
 
-test('cron 映射与最短周期：单时段一天，多时段取环形最短间隔', () => {
+test('cron 映射与最短周期：单时段一天，多时段取环形最短间隔', async () => {
   assert.equal(cronOf({ hour: 5, minute: 0 }), '0 5 * * *');
   assert.equal(cronOf({ hour: 12, minute: 30 }), '30 12 * * *');
   assert.equal(minGapMsOf([{ hour: 5, minute: 0 }]), 24 * 60 * 60 * 1000);
@@ -440,7 +440,7 @@ test('cron 映射与最短周期：单时段一天，多时段取环形最短间
   assert.deepEqual(normalizeSlots([{ hour: 5, minute: 0 }, { hour: 5, minute: 0 }, null]), [{ hour: 5, minute: 0 }]);
 });
 
-test('订阅失败就不装规则，仍走原生定时器', () => {
+test('订阅失败就不装规则，仍走原生定时器', async () => {
   const { service, rules } = makeService({ subscribeFails: true });
   const { driver, logs } = build({ service: service, events: service });
   driver.start();
@@ -449,7 +449,7 @@ test('订阅失败就不装规则，仍走原生定时器', () => {
   assert.match(logs.warn.join('\n'), /订阅/);
 });
 
-test('schedule 换实例：规则在新实例上重挂，旧实例的规则不重复算', () => {
+test('schedule 换实例：规则在新实例上重挂，旧实例的规则不重复算', async () => {
   const first = makeService();
   const second = makeService();
   const clock = makeClock();
@@ -485,7 +485,7 @@ test('schedule 换实例：规则在新实例上重挂，旧实例的规则不�
   assert.ok(warns.length === 0);
 });
 
-test('driver 串真实判定：两个时段各跑一次，同日同一拍补发 tick 不再跑', () => {
+test('driver 串真实判定：两个时段各跑一次，同日同一拍补发 tick 不再跑', async () => {
   const slots = [{ hour: 5, minute: 0 }, { hour: 12, minute: 30 }];
   const done = {};
   const runs = [];
@@ -515,7 +515,7 @@ test('driver 串真实判定：两个时段各跑一次，同日同一拍补发 
   driver.dispose();
 });
 
-test('过点启动立刻补判一次：不等 60 秒定时器，也不等 dsh-timer 补发 tick', () => {
+test('过点启动立刻补判一次：不等 60 秒定时器，也不等 dsh-timer 补发 tick', async () => {
   const clock = makeClock('2026-11-09T12:35:00+08:00');
   const { service } = makeService();
   const runs = [];
@@ -534,7 +534,7 @@ test('过点启动立刻补判一次：不等 60 秒定时器，也不等 dsh-ti
   driver.dispose();
 });
 
-test('同一 slot 第二次 start 不补跑：done 里已标，静默不动', () => {
+test('同一 slot 第二次 start 不补跑：done 里已标，静默不动', async () => {
   const slots = [{ hour: 5, minute: 0 }, { hour: 12, minute: 30 }];
   const done = {};
   const runs = [];

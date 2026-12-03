@@ -18,7 +18,7 @@ function tmpDb() {
   return { dir, dbPath };
 }
 
-test('dry-run 只打印 DDL，不建表', () => {
+test('dry-run 只打印 DDL，不建表', async () => {
   const { dbPath } = tmpDb();
   const lines = [];
   const result = applySchema(dbPath, { dryRun: true, logger: (line) => lines.push(line) });
@@ -30,7 +30,7 @@ test('dry-run 只打印 DDL，不建表', () => {
   assert.ok(lines.some((line) => line.includes('CREATE TABLE IF NOT EXISTS ingest_files')));
 });
 
-test('真实执行建三张表与索引，二次执行幂等', () => {
+test('真实执行建三张表与索引，二次执行幂等', async () => {
   const { dbPath } = tmpDb();
   const first = applySchema(dbPath, { logger: () => {} });
   assert.equal(first.applied, true);
@@ -57,7 +57,7 @@ test('真实执行建三张表与索引，二次执行幂等', () => {
   assert.equal(report.integrity, 'ok');
 });
 
-test('verify 能指出缺表', () => {
+test('verify 能指出缺表', async () => {
   const { dbPath } = tmpDb();
   const report = verifySchema(dbPath);
   for (const table of TABLES) assert.equal(report.tables[table].exists, false);

@@ -97,7 +97,7 @@ function seedBasic(dbPath) {
   db.close();
 }
 
-test('P0-3 缺 pc_player.json：已有硬键/饰演不掉，只 warn', () => {
+test('P0-3 缺 pc_player.json：已有硬键/饰演不掉，只 warn', async () => {
   const { dir, dbPath } = makeDb();
   seedBasic(dbPath);
   const members = tmpJson(dir, 'members.json', MEMBERS);
@@ -121,7 +121,7 @@ test('P0-3 缺 pc_player.json：已有硬键/饰演不掉，只 warn', () => {
   assert.equal(Number(q(dbPath, "SELECT count(*) AS n FROM person_plays WHERE source='pc_player.json'").n), before.plays);
 });
 
-test('P0-3 缺 kb：speaker 名与饰演不掉，只 warn', () => {
+test('P0-3 缺 kb：speaker 名与饰演不掉，只 warn', async () => {
   const { dir, dbPath } = makeDb();
   seedBasic(dbPath);
   const members = tmpJson(dir, 'members.json', MEMBERS);
@@ -142,7 +142,7 @@ test('P0-3 缺 kb：speaker 名与饰演不掉，只 warn', () => {
   assert.equal(Number(q(dbPath, "SELECT count(*) AS n FROM person_plays WHERE source='speaker'").n), before.plays);
 });
 
-test('幂等：同源连跑两次，三表数字与首跑一致', () => {
+test('幂等：同源连跑两次，三表数字与首跑一致', async () => {
   const { dir, dbPath } = makeDb();
   seedBasic(dbPath);
   const members = tmpJson(dir, 'members.json', MEMBERS);
@@ -157,7 +157,7 @@ test('幂等：同源连跑两次，三表数字与首跑一致', () => {
   assert.deepEqual(counts2, counts1, `${JSON.stringify(first.bySource)} vs ${JSON.stringify(second.bySource)}`);
 });
 
-test('P0-8 墓碑沿合并链挂到活终点', () => {
+test('P0-8 墓碑沿合并链挂到活终点', async () => {
   const { dir, dbPath } = makeDb();
   const db = new DatabaseSync(dbPath);
   db.exec(`INSERT INTO entities(id, norm, display, etype, status) VALUES
@@ -173,7 +173,7 @@ test('P0-8 墓碑沿合并链挂到活终点', () => {
   assert.equal(Number(row?.entity_id), 99, '鱼鱼 override 到 Jellyfish，墓碑 141 要沿链回到 99');
 });
 
-test('P0-8 墓碑无合并链：不挂名字，记 skipReason', () => {
+test('P0-8 墓碑无合并链：不挂名字，记 skipReason', async () => {
   const { dir, dbPath } = makeDb();
   const db = new DatabaseSync(dbPath);
   db.exec(`INSERT INTO entities(id, norm, display, etype, status) VALUES
@@ -188,7 +188,7 @@ test('P0-8 墓碑无合并链：不挂名字，记 skipReason', () => {
   assert.ok(Object.keys(out.bySource.pcPlayer.skipReasons).some((k) => k.startsWith('player_no_entity')), JSON.stringify(out.bySource.pcPlayer.skipReasons));
 });
 
-test('P0-8 异类 actor（unknown）不挂硬键', () => {
+test('P0-8 异类 actor（unknown）不挂硬键', async () => {
   const { dir, dbPath } = makeDb();
   const db = new DatabaseSync(dbPath);
   db.exec(`INSERT INTO entities(id, norm, display, etype, status) VALUES
@@ -203,7 +203,7 @@ test('P0-8 异类 actor（unknown）不挂硬键', () => {
   assert.ok(Object.keys(out.bySource.pcPlayer.skipReasons).some((k) => k === 'player_no_entity:etype_unknown'), JSON.stringify(out.bySource.pcPlayer.skipReasons));
 });
 
-test('P1 硬键：qq openid 统一大写并校验 32 位 hex', () => {
+test('P1 硬键：qq openid 统一大写并校验 32 位 hex', async () => {
   const { dir, dbPath } = makeDb();
   seedBasic(dbPath);
   const members = tmpJson(dir, 'members.json', {

@@ -5,7 +5,7 @@
  * 模块级 WeakMap 上。现在收进 EntityGraph 类：
  *   - #surface  entity_surface 整表缓存（version + byNorm/bySurface/conflicts）；
  *   - #origin   memory_entity 有没有 origin 列的探测结果；
- *   - #db       每个实例认一个连接，不另开库。
+ *   - #backend  每个实例认一个异步后端，不另开库。
  * 每库一个实例（entityGraphOf 的 WeakMap 注册表），跟原来的 WeakMap 缓存同一生命周期。
  * 纯函数（entity-normalize 的 fold/normalize、bump 的增减语义）不包成方法。
  *
@@ -21,8 +21,10 @@
  * 落库一律 INSERT OR IGNORE；去重口径是 (memory_id, entity_id)——表上 PK 还带 role
  * （历史 schema 不动），代码层先查后插，同一记忆同一实体只留一行，重跑不加行。
  */
-import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from './store/sqlite-backend.js';
+import type { BackendAsync } from './store/backend-async.js';
+import type { StoreDb } from './store/sql/types.js';
+import { backendTarget } from './store/backend-target.js';
+import type { BackendTarget } from './store/backend-target.js';
 import { E_TYPES, foldForMatch, normalizeEntity, isGenericName } from './shared/entity-normalize.js';
 import { entityKeyOfId, notifyEntitiesChanged } from './store/observe-notify.js';
 import { reviewObservationsOnEvidenceChange } from './store/observation-review.js';
@@ -128,7 +130,7 @@ export const ROLES = ['about', 'subject', 'object', 'mentioned'];
 export const KNOWN_ETYPES = E_TYPES.filter((t) => t !== 'unknown');
 
 export class EntityGraph {
-  #db: DatabaseSync;
+  #backend: BackendAsync<StoreDb>;
 
   /** memory_entity 有没有 origin 列（老库可能还没跑 apply-curate-schema.mjs）。 */
   #origin: boolean | null = null;
@@ -139,8 +141,8 @@ export class EntityGraph {
   /** 待观察登记开关（observe.enabled）；装配处按配置设，默认关 = 一行不写。 */
   #observe = false;
 
-  constructor(db: DatabaseSync) {
-    this.#db = db;
+  constructor(target: BackendTarget) {
+    this.#backend = backendTarget(target);
   }
 
   /** 装配处按 cfg.observe.enabled 调；records 写路径读同一份配置，口径一致。 */
@@ -152,26 +154,25 @@ export class EntityGraph {
     return this.#observe;
   }
 
-  get db(): DatabaseSync {
-    return this.#db;
+  get backend(): BackendAsync<StoreDb> {
+    return this.#backend;
   }
 
   /** memory_entity 有没有 origin 列（老库可能还没跑 apply-curate-schema.mjs）。 */
-  hasOriginColumn(): boolean {
-    if (!this.#db) return false;
+  async hasOriginColumn(): Promise<boolean> {
     if (this.#origin !== null) return this.#origin;
-    const ok = backendOf(this.#db).entities.hasOriginColumn();
+    const ok = await this.#backend.entities.hasOriginColumn();
     this.#origin = ok;
     return ok;
   }
 
-  activeMemoryCount(): number {
-    return backendOf(this.#db).entities.activeMemoryCount();
+  activeMemoryCount(): Promise<number> {
+    return this.#backend.entities.activeMemoryCount();
   }
 
   /** 某实体的 df：在 memory_entity 里出现多少次。 */
-  entityDf(entityId: number): number {
-    return backendOf(this.#db).entities.df(entityId);
+  entityDf(entityId: number): Promise<number> {
+    return this.#backend.entities.df(entityId);
   }
 
   /**
@@ -179,16 +180,16 @@ export class EntityGraph {
    * 加最小次数是因为小库（或刚建的新库）里 1 条 active 记忆配 1 条 memory_entity 就是 100%，
    * 只按比例判会把所有实体一刀切成泛词。
    */
-  isGenericEntity(entityId: number, genericDf = 0.05, genericDfMin = 20): boolean {
-    const active = this.activeMemoryCount();
+  async isGenericEntity(entityId: number, genericDf = 0.05, genericDfMin = 20): Promise<boolean> {
+    const active = await this.activeMemoryCount();
     if (!active) return false;
-    const df = this.entityDf(entityId);
+    const df = await this.entityDf(entityId);
     if (df < genericDfMin) return false;
     return df / active > genericDf;
   }
 
-  entityIssue({ memoryId, norm, raw, reason, detail, now = Date.now() }: EntityIssueOptions): void {
-    backendOf(this.#db).entities.entityIssue({ memoryId, norm, raw, reason, detail, now });
+  async entityIssue({ memoryId, norm, raw, reason, detail, now = Date.now() }: EntityIssueOptions): Promise<void> {
+    await this.#backend.entities.entityIssue({ memoryId, norm, raw, reason, detail, now });
   }
 
   /**
@@ -199,24 +200,24 @@ export class EntityGraph {
    * 早先写死 0 又不累加，这列就永远追不上（当天全表重算 151 条，3 分钟漂 17 条）。
    * 表/列不在就静默跳过：计数不许挡住记忆写入。
    */
-  bumpEntityMemCount(entityId: number, delta = 1): number {
-    return backendOf(this.#db).entities.bumpMemCount(entityId, delta);
+  bumpEntityMemCount(entityId: number, delta = 1): Promise<number> {
+    return this.#backend.entities.bumpMemCount(entityId, delta);
   }
 
-  #surfaceSchemaVersion(): string {
-    return backendOf(this.#db).entities.surfaceVersion();
+  #surfaceSchemaVersion(): Promise<string> {
+    return this.#backend.entities.surfaceVersion();
   }
 
   /**
    * 读整张 entity_surface 进内存缓存。版本没变就复用；force=true 强制重读。
    * @returns {{version:string, byNorm:Map, bySurface:Map, conflicts:Map}}
    */
-  loadSurfaceCache({ force = false }: { force?: boolean } = {}): SurfaceCache {
-    const version = this.#surfaceSchemaVersion();
+  async loadSurfaceCache({ force = false }: { force?: boolean } = {}): Promise<SurfaceCache> {
+    const version = await this.#surfaceSchemaVersion();
     const cached = this.#surface;
     if (!force && cached && cached.version === version) return cached;
     // 故意不 catch：表不在/库坏了必须炸，不许拿空表顶上。
-    const rows = backendOf(this.#db).entities.surfaceRows();
+    const rows = await this.#backend.entities.surfaceRows();
     const cache: SurfaceCache = { version, byNorm: new Map(), bySurface: new Map(), conflicts: new Map() };
     for (const r of rows) {
       const norm = String(r.norm);
@@ -255,8 +256,8 @@ export class EntityGraph {
   }
 
   /** 命中已有 surface 行：只累加计数，绝不动既有行的 norm（2841 行不迁移）。 */
-  #touchSurface({ surface, stamp }: { surface: string; stamp: string }): void {
-    backendOf(this.#db).entities.touchSurface(surface, stamp);
+  async #touchSurface({ surface, stamp }: { surface: string; stamp: string }): Promise<void> {
+    await this.#backend.entities.touchSurface(surface, stamp);
   }
 
   /**
@@ -264,9 +265,9 @@ export class EntityGraph {
    * seedCount 是这一行落库时自带的出现次数：正常建行=1；异步补写且随后 memory_entity
    * 会统一计数时给 0（否则一次出现会被记两遍）。
    */
-  #insertSurface({ surface, norm, entityId, stamp, seedCount = 1 }: { surface: string; norm: string; entityId: number; stamp: string; seedCount?: number }): void {
-    const changes = backendOf(this.#db).entities.insertSurface({ surface, norm, entityId, stamp, seedCount });
-    if (changes === 0) this.#touchSurface({ surface, stamp });
+  async #insertSurface({ surface, norm, entityId, stamp, seedCount = 1 }: { surface: string; norm: string; entityId: number; stamp: string; seedCount?: number }): Promise<void> {
+    const changes = await this.#backend.entities.insertSurface({ surface, norm, entityId, stamp, seedCount });
+    if (changes === 0) await this.#touchSurface({ surface, stamp });
   }
 
   /**
@@ -282,8 +283,8 @@ export class EntityGraph {
    * insertMemoryEntity，计数统一由那边在「memory_entity 真插进一行」时做，避免同一次出现
    * 被 upsert 和 insert 各记一遍。这里仍负责把 surface 行建出来（seedCount=0，等 insert 记账）。
    */
-  upsertEntity({ norm, display, etype, attrs = {}, ts = '', now = Date.now(), log = null, countSurface = true }: UpsertEntityOptions): UpsertEntityResult {
-    const db = this.#db;
+  async upsertEntity({ norm, display, etype, attrs = {}, ts = '', now = Date.now(), log = null, countSurface = true }: UpsertEntityOptions): Promise<UpsertEntityResult> {
+    const backend = this.#backend;
     const stamp = ts || new Date(now).toISOString();
     const key = String(norm);
     const surface = String(display || key).trim() || key;
@@ -293,7 +294,7 @@ export class EntityGraph {
     const emit = typeof log === 'function' ? log : () => {};
     let cache: SurfaceCache;
     try {
-      cache = this.loadSurfaceCache();
+      cache = await this.loadSurfaceCache();
     } catch (error) {
       emit(`[surface] 加载失败，entity_surface 读不到、实体写入中止：${String((error && (error as { message?: unknown }).message) || error)}`);
       throw error;
@@ -305,7 +306,7 @@ export class EntityGraph {
 
     if (conflictIds && conflictIds.length > 1) {
       const resolved = knownId !== undefined ? knownId : normEntry ? normEntry.entityId : conflictIds[0];
-      this.entityIssue({
+      await this.entityIssue({
         memoryId: '',
         norm: key,
         raw: surface,
@@ -321,28 +322,28 @@ export class EntityGraph {
     if (knownId !== undefined) {
       // ① 原文写过：沿用它指的实体，只加计数（countSurface=false 时留给 insertMemoryEntity 记）。
       entityId = knownId;
-      if (countSurface) this.#touchSurface({ surface, stamp });
+      if (countSurface) await this.#touchSurface({ surface, stamp });
       this.#rememberSurface(cache, { surface, norm: key, entityId });
     } else if (normEntry) {
       // ② norm 认过：新写法挂到同一个实体上，不另建。
       entityId = normEntry.entityId;
-      this.#insertSurface({ surface, norm: key, entityId, stamp, seedCount: countSurface ? 1 : 0 });
+      await this.#insertSurface({ surface, norm: key, entityId, stamp, seedCount: countSurface ? 1 : 0 });
       this.#rememberSurface(cache, { surface, norm: key, entityId });
     } else {
       // ③ 都没认过：建实体（norm 双写），再建 surface 行。老实体没 surface 行时复用不重造。
-      let row = backendOf(db).entities.findByNorm(key);
+      let row = await backend.entities.findByNorm(key);
       if (!row) {
         // mem_count 建行给 0，真正的计数由 insertMemoryEntity 落行时 +1（不在这里猜）。
-        backendOf(db).entities.upsert({ norm: key, display: surface, etype, attrs: attrs || {}, now: Date.parse(stamp) || Date.now() });
-        row = backendOf(db).entities.findByNorm(key);
+        await backend.entities.upsert({ norm: key, display: surface, etype, attrs: attrs || {}, now: Date.parse(stamp) || Date.now() });
+        row = await backend.entities.findByNorm(key);
       }
       entityId = Number(row!.id);
-      this.#insertSurface({ surface, norm: key, entityId, stamp, seedCount: countSurface ? 1 : 0 });
+      await this.#insertSurface({ surface, norm: key, entityId, stamp, seedCount: countSurface ? 1 : 0 });
       this.#rememberSurface(cache, { surface, norm: key, entityId });
     }
 
-    const row = backendOf(db).entities.findById(Number(entityId));
-    if (row) backendOf(db).entities.touch(Number(entityId), Date.parse(stamp) || Date.now());
+    const row = await backend.entities.findById(Number(entityId));
+    if (row) await backend.entities.touch(Number(entityId), Date.parse(stamp) || Date.now());
     return { id: Number(entityId), etype: String(row?.etype || etype) };
   }
 
@@ -360,12 +361,12 @@ export class EntityGraph {
    * 不查全表：按 id 取 entities 一行拿 norm/display，然后复用 upsertEntity 那份 surface 缓存。
    * @returns {'touch'|'insert'|'conflict'|'no_entity'}
    */
-  maintainSurfaceForEntity({ entityId, stamp = '', log = null }: MaintainSurfaceOptions = {}): MaintainSurfaceResult {
-    const db = this.#db;
+  async maintainSurfaceForEntity({ entityId, stamp = '', log = null }: MaintainSurfaceOptions = {}): Promise<MaintainSurfaceResult> {
+    const backend = this.#backend;
     const emit = typeof log === 'function' ? log : () => {};
     let row: { norm: string; display: string } | undefined;
     try {
-      row = backendOf(db).entities.normDisplayOf(Number(entityId));
+      row = await backend.entities.normDisplayOf(Number(entityId));
     } catch (error) {
       emit(`[surface] 维护失败，entities 读不到 id=${entityId}：${String((error && (error as { message?: unknown }).message) || error)}`);
       return 'no_entity';
@@ -377,16 +378,16 @@ export class EntityGraph {
     const key = String(row.norm);
     const surface = String(row.display || key).trim() || key;
     const at = stamp || new Date().toISOString();
-    const cache = this.loadSurfaceCache();
+    const cache = await this.loadSurfaceCache();
     const known = cache.bySurface.get(surface);
     if (known === Number(entityId)) {
-      this.#touchSurface({ surface, stamp: at });
+      await this.#touchSurface({ surface, stamp: at });
       this.#rememberSurface(cache, { surface, norm: key, entityId: Number(entityId) });
       return 'touch';
     }
     if (known !== undefined) {
       // 这个原文已经指向别的实体：不抢它的计数，冲突照旧落 entity_issue + 一行日志
-      this.entityIssue({
+      await this.entityIssue({
         memoryId: '',
         norm: key,
         raw: surface,
@@ -398,7 +399,7 @@ export class EntityGraph {
       return 'conflict';
     }
     // 这个实体还没有自己的 surface 行：建一行并记 1 次（INSERT OR IGNORE 撞键时内部会转成 touch）
-    this.#insertSurface({ surface, norm: key, entityId: Number(entityId), stamp: at, seedCount: 1 });
+    await this.#insertSurface({ surface, norm: key, entityId: Number(entityId), stamp: at, seedCount: 1 });
     this.#rememberSurface(cache, { surface, norm: key, entityId: Number(entityId) });
     return 'insert';
   }
@@ -407,8 +408,8 @@ export class EntityGraph {
    * 过四道闸 + df 闸，返回能不能落库。
    * @returns {{ok:boolean, reason:string, norm:string, display:string, etype:string, attrs:object}}
    */
-  gateEntityName({ memoryId, text, rawName, etype, attrs = {}, genericDf = 0.05, genericDfMin = 20 }: GateEntityOptions): GateVerdict {
-    const db = this.#db;
+  async gateEntityName({ memoryId, text, rawName, etype, attrs = {}, genericDf = 0.05, genericDfMin = 20 }: GateEntityOptions): Promise<GateVerdict> {
+    const backend = this.#backend;
     const raw = String(rawName || '').trim();
     const failed = (reason: string, extra: Partial<GateVerdict> = {}): GateVerdict => ({ ok: false, reason, norm: '', display: raw, etype: 'unknown', attrs: {}, ...extra });
     if (!raw) return failed('empty');
@@ -424,7 +425,7 @@ export class EntityGraph {
     // A3：可追溯
     let exists: { ok?: unknown } | null | undefined = null;
     try {
-      exists = backendOf(db).memories.findById(String(memoryId), ['id']) as { ok?: unknown } | undefined;
+      exists = await backend.memories.findById(String(memoryId), ['id']) as { ok?: unknown } | undefined;
     } catch {
       exists = null;
     }
@@ -438,8 +439,8 @@ export class EntityGraph {
     // df 闸：太泛的 norm 不落库。只拦 concept —— agent 抽到「树莓派」(df 642/4139=15.5%)
     // 或「dsh-memory」(1131/4139=27%) 是正确结果，不能因为库里这类专名本来就高频就拒掉。
     // 票面四要拦的是「合并/拆分/去重/op/agent/ask」这一类概念词，它们都归 concept/unknown。
-    const existing = backendOf(db).entities.findByNorm(n.norm);
-    if (existing && type === 'concept' && this.isGenericEntity(Number(existing.id), genericDf, genericDfMin)) {
+    const existing = await backend.entities.findByNorm(n.norm);
+    if (existing && type === 'concept' && await this.isGenericEntity(Number(existing.id), genericDf, genericDfMin)) {
       return failed('generic', { norm: n.norm, display: n.display || raw, etype: type, attrs: merged });
     }
     return { ok: true, reason: '', norm: n.norm, display: n.display || raw, etype: type, attrs: merged };
@@ -457,18 +458,17 @@ export class EntityGraph {
    * 同步路径和异步路径都走这里，重复计数没有第二个入口。
    * @returns {boolean} 新插入了返回 true（已有行/IGNORE 掉就是 false）
    */
-  insertMemoryEntity({ memoryId, entityId, ts = '', attrs = {}, origin = 'agent', role = 'about', log = null }: InsertMemoryEntityOptions): boolean {
-    const db = this.#db;
-    const backend = backendOf(db);
+  async insertMemoryEntity({ memoryId, entityId, ts = '', attrs = {}, origin = 'agent', role = 'about', log = null }: InsertMemoryEntityOptions): Promise<boolean> {
+    const backend = this.#backend;
     // (memory_id, entity_id) 已有一行就不动：多 role 只是同一次挂载的不同说法
-    const inserted = backend.entities.insertMount({
+    const inserted = await backend.entities.insertMount({
       memoryId: String(memoryId), entityId: Number(entityId), role, ts: String(ts || ''),
       attrs: attrs || {}, origin: String(origin || ''),
     });
     if (inserted) {
-      this.bumpEntityMemCount(entityId, 1);
+      await this.bumpEntityMemCount(entityId, 1);
       try {
-        this.maintainSurfaceForEntity({ entityId, stamp: String(ts || ''), log });
+        await this.maintainSurfaceForEntity({ entityId, stamp: String(ts || ''), log });
       } catch (error) {
         // surface 是派生数据，坏了不许回滚记忆本身；留一行给排障
         const emit = typeof log === 'function' ? log : () => {};
@@ -478,9 +478,9 @@ export class EntityGraph {
       // 后补的挂载也要让该实体重算观察。origin='rule' 是同步粗实体，records 写路径已按
       // new-memory / rewrite 登记过，这里不重复，免得 reason 被覆盖成 mount-late。
       if (this.#observe && origin !== 'rule') {
-        const key = entityKeyOfId(db, entityId);
+        const key = await entityKeyOfId(backend, entityId);
         if (key) {
-          notifyEntitiesChanged(db, [key], 'mount-late', {
+          await notifyEntitiesChanged(backend, [key], 'mount-late', {
             log: typeof log === 'function' ? log : undefined,
             entityIdByKey: new Map([[key, String(Number(entityId))]]),
           });
@@ -502,21 +502,20 @@ export class EntityGraph {
    * 一次，别把一条记忆记成两次。surface 没有对应行（老库/冲突行）就静默跳过。
    * @returns {number} 实际删掉的行数
    */
-  deleteMemoryEntity({ memoryId, origin = null, skipReview = false }: DeleteMemoryEntityOptions = {}): number {
-    const db = this.#db;
-    const backend = backendOf(db);
-    const ids = backend.entities.mountEntityIds(String(memoryId), origin);
+  async deleteMemoryEntity({ memoryId, origin = null, skipReview = false }: DeleteMemoryEntityOptions = {}): Promise<number> {
+    const backend = this.#backend;
+    const ids = await backend.entities.mountEntityIds(String(memoryId), origin);
     if (!ids.length) return 0;
-    const removed = backend.entities.deleteMounts(String(memoryId), origin);
+    const removed = await backend.entities.deleteMounts(String(memoryId), origin);
     for (const entityId of ids) {
-      this.bumpEntityMemCount(entityId, -1);
-      this.bumpSurfaceCount(entityId, -1);
+      await this.bumpEntityMemCount(entityId, -1);
+      await this.bumpSurfaceCount(entityId, -1);
     }
     // 独立解挂：这条记忆与实体的关系没了，引用它的自动观察转 pending_review 等复核。
     // 正文改写 / 合并里的解挂由调用方传 skipReview=true 跳过，别和 rewrite / merge 重复触发。
     if (!skipReview && removed > 0 && memoryId) {
       try {
-        reviewObservationsOnEvidenceChange(db, {
+        await reviewObservationsOnEvidenceChange(backend, {
           kind: 'unmount',
           evidenceIds: [String(memoryId)],
         });
@@ -532,19 +531,20 @@ export class EntityGraph {
    * 只动「属于这个实体」的 surface 行（surface 主键可能被 norm 冲突的另一个实体占着，
    * 那种行不动）。表/列不在就静默跳过：计数不许挡住删挂载。
    */
-  bumpSurfaceCount(entityId: number, delta = -1): number {
-    return backendOf(this.#db).entities.bumpSurfaceCount(entityId, delta);
+  bumpSurfaceCount(entityId: number, delta = -1): Promise<number> {
+    return this.#backend.entities.bumpSurfaceCount(entityId, delta);
   }
 }
 
 /** 每库一张实体图：surface/origin 缓存跟实例走，和原来的模块级 WeakMap 同一生命周期。 */
-const GRAPHS = new WeakMap<DatabaseSync, EntityGraph>();
+const GRAPHS = new WeakMap<object, EntityGraph>();
 
-export function entityGraphOf(db: DatabaseSync): EntityGraph {
-  let graph = GRAPHS.get(db);
+export function entityGraphOf(target: BackendTarget): EntityGraph {
+  const key = target as object;
+  let graph = GRAPHS.get(key);
   if (!graph) {
-    graph = new EntityGraph(db);
-    GRAPHS.set(db, graph);
+    graph = new EntityGraph(target);
+    GRAPHS.set(key, graph);
   }
   return graph;
 }

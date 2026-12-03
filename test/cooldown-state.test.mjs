@@ -11,7 +11,7 @@ import {
   createCooldownState, normalizeCooldownState, ESTIMATE_TRIGGER_MIN_INTERVAL_MS,
 } from '../lib/cooldown-state.js';
 
-test('分桶隔离：写 c2c 会话的基线/待定，群聊会话一格都不动', () => {
+test('分桶隔离：写 c2c 会话的基线/待定，群聊会话一格都不动', async () => {
   const st = createCooldownState({ raw: { lastTokens: { group: 10000 }, lastTokensAt: { group: 1000 } } });
   assert.equal(st.baselineOf('group'), 10000);
   st.setBaseline('c2c', 3000);
@@ -25,7 +25,7 @@ test('分桶隔离：写 c2c 会话的基线/待定，群聊会话一格都不�
   assert.equal(st.baselineOf('c2c'), 3000);
 });
 
-test('冷启动与 id 归一：空 raw 不炸，undefined 会话进 (no-session)', () => {
+test('冷启动与 id 归一：空 raw 不炸，undefined 会话进 (no-session)', async () => {
   const st = createCooldownState({});
   assert.equal(st.baselineOf('x'), 0);
   assert.equal(st.keyOf(undefined), '(no-session)');
@@ -33,7 +33,7 @@ test('冷启动与 id 归一：空 raw 不炸，undefined 会话进 (no-session)
   assert.equal(st.keyOf('abc'), 'abc');
 });
 
-test('字段类型错容错：字符串/负数/NaN 一律当没有，不抛', () => {
+test('字段类型错容错：字符串/负数/NaN 一律当没有，不抛', async () => {
   const bad = normalizeCooldownState({
     lastTokens: { a: '500', b: '不是数字', c: -3 },
     lastTokensAt: { a: 'oops' },
@@ -49,7 +49,7 @@ test('字段类型错容错：字符串/负数/NaN 一律当没有，不抛', ()
   assert.equal(bad.estimateDone, true, '缺字段默认已收尾');
 });
 
-test('老结构：单个数字 lastTokens 只被第一个会话认领一次', () => {
+test('老结构：单个数字 lastTokens 只被第一个会话认领一次', async () => {
   const st = createCooldownState({ raw: { lastTokens: 4000 } });
   st.adoptLegacyBaseline('first');
   assert.equal(st.baselineOf('first'), 4000);
@@ -58,7 +58,7 @@ test('老结构：单个数字 lastTokens 只被第一个会话认领一次', ()
   assert.equal(st.get().legacyLastTokens, 0);
 });
 
-test('TTL 回收：超 7 天删格；没时间戳补现在不立刻删', () => {
+test('TTL 回收：超 7 天删格；没时间戳补现在不立刻删', async () => {
   const now = 1_000_000_000_000;
   const day = 86400000;
   const st = createCooldownState({
@@ -77,7 +77,7 @@ test('TTL 回收：超 7 天删格；没时间戳补现在不立刻删', () => {
   assert.equal(st.get().lastTokensAt.fresh, now - day, '已有时间戳不动');
 });
 
-test('30 分钟节流：时间戳只有一个来源，running/窗口内/放行三种原因', () => {
+test('30 分钟节流：时间戳只有一个来源，running/窗口内/放行三种原因', async () => {
   const now = 1_000_000_000_000;
   const st = createCooldownState({ now: () => now });
   assert.equal(st.estimateBlockReason(now), '', '从没触发过就放行');
@@ -89,7 +89,7 @@ test('30 分钟节流：时间戳只有一个来源，running/窗口内/放行�
   assert.equal(st.estimateBlockReason(now + ESTIMATE_TRIGGER_MIN_INTERVAL_MS + 1), '', '过窗口放行');
 });
 
-test('save：落盘回调抛错也只当没写，状态本身照旧生效', () => {
+test('save：落盘回调抛错也只当没写，状态本身照旧生效', async () => {
   let calls = 0;
   const st = createCooldownState({
     persist: () => { calls += 1; throw new Error('disk full'); },

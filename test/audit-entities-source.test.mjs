@@ -35,7 +35,7 @@ function dryRun(dbPath) {
   return JSON.parse(r.stdout);
 }
 
-test('名字在别的挂载记忆正文里出现过就算有出处，不记 issue', () => {
+test('名字在别的挂载记忆正文里出现过就算有出处，不记 issue', async () => {
   // m1 正文有 jellyfin；m2 也挂了 jellyfin 但正文没提它——旧判据会误报 m2 这一条
   const dbPath = makeDb([
     { id: 'm1', text: 'jellyfin 在 8096 端口跑着', entities: ['jellyfin'] },
@@ -46,7 +46,7 @@ test('名字在别的挂载记忆正文里出现过就算有出处，不记 issu
   assert.equal(out.sourceFound.viaMounts, 1, 'm2 这一条是靠挂载记忆找到出处的');
 });
 
-test('该实体所有挂载记忆正文都找不到时才记 issue', () => {
+test('该实体所有挂载记忆正文都找不到时才记 issue', async () => {
   const dbPath = makeDb([
     { id: 'm1', text: 'jellyfin 在 8096 端口跑着', entities: ['jellyfin'] },
     { id: 'm2', text: '这条只是上下文，没提那个服务', entities: ['jellyfin', 'qqbot'] },

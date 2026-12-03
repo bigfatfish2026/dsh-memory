@@ -132,7 +132,7 @@ test('maxTokens 一律不传：参数给什么都不进请求，由 provider 封
   db2.close();
 });
 
-test('提示词模板逐字替换：clusterId / 两段 JSON 都落地，改动上限已删', () => {
+test('提示词模板逐字替换：clusterId / 两段 JSON 都落地，改动上限已删', async () => {
   const prompt = buildMergePrompt({ items: ITEMS, candidates: [{ id: 'm_9', text: '旧条', score: 0.83 }], clusterId: 'fp_8f3a', maxChanges: 4 });
   assert.match(prompt, /^本批 fp_8f3a。/, '不再写本轮改动上限（动作数不设限）');
   assert.equal(prompt.includes('maxChanges'), false);
@@ -161,7 +161,7 @@ test('两条通道都坏：同批同输入只原地重问 1 次，再坏就交�
   assert.equal(llm.calls.length, 2, '首问 + 原地重问 1 次，仍失败就交 pending_ops 下一轮');
 });
 
-test('证据校验正例：数字、日期、路径都在 quote 里 → valid', () => {
+test('证据校验正例：数字、日期、路径都在 quote 里 → valid', async () => {
   const { valid, invalid } = validateOps(GOOD_OPS, ITEMS);
   assert.equal(invalid.length, 0);
   assert.equal(valid.length, 1);
@@ -170,7 +170,7 @@ test('证据校验正例：数字、日期、路径都在 quote 里 → valid', 
   assert.equal(valid[0].text, GOOD_OPS[0].text);
 });
 
-test('反例一：quote 不是源文子串 → invalid 并落 pending_ops(merge_op)', () => {
+test('反例一：quote 不是源文子串 → invalid 并落 pending_ops(merge_op)', async () => {
   const { dbPath, db } = tmpDb();
   const ops = [{
     op: 'update',
@@ -194,7 +194,7 @@ test('反例一：quote 不是源文子串 → invalid 并落 pending_ops(merge_
   assert.deepEqual(payload.ids, ['m_1']);
 });
 
-test('反例二：evidence 的 id 不在本批 → invalid，不修不猜', () => {
+test('反例二：evidence 的 id 不在本批 → invalid，不修不猜', async () => {
   const ops = [{
     op: 'merge',
     ids: ['m_1', 'm_2'],
@@ -207,7 +207,7 @@ test('反例二：evidence 的 id 不在本批 → invalid，不修不猜', () =
   assert.equal(invalid[0].id, 'm_404');
 });
 
-test('反例三：merge 只给 1 个 id → invalid', () => {
+test('反例三：merge 只给 1 个 id → invalid', async () => {
   const ops = [{
     op: 'merge',
     ids: ['m_1'],
@@ -219,7 +219,7 @@ test('反例三：merge 只给 1 个 id → invalid', () => {
   assert.equal(invalid[0].reason, 'merge_ids_lt_2');
 });
 
-test('反例四：正文里的数字改了、证据里找不到 → fact_not_in_evidence', () => {
+test('反例四：正文里的数字改了、证据里找不到 → fact_not_in_evidence', async () => {
   const ops = [{
     op: 'update',
     ids: ['m_1'],
@@ -232,7 +232,7 @@ test('反例四：正文里的数字改了、证据里找不到 → fact_not_in_
   assert.equal(invalid[0].fact, '46');
 });
 
-test('超长正文：强制 needsSplit=true，一个字都没截', () => {
+test('超长正文：强制 needsSplit=true，一个字都没截', async () => {
   const sentence = '树莓派温度 45 度。';
   const longText = sentence.repeat(26);
   assert.equal(longText.length > 200, true);
@@ -251,7 +251,7 @@ test('超长正文：强制 needsSplit=true，一个字都没截', () => {
   assert.equal(valid[0].text, longText);
 });
 
-test('archive 允许空正文，但 evidence 仍要能对上源文', () => {
+test('archive 允许空正文，但 evidence 仍要能对上源文', async () => {
   const ops = [{
     op: 'archive',
     ids: ['m_2'],
@@ -265,7 +265,7 @@ test('archive 允许空正文，但 evidence 仍要能对上源文', () => {
   assert.equal(valid[0].op, 'archive');
 });
 
-test('三层校验①：quote 被截断、事实落在源文里 → 现在通过（首跑误杀 4 条）', () => {
+test('三层校验①：quote 被截断、事实落在源文里 → 现在通过（首跑误杀 4 条）', async () => {
   // 模型把前缀截掉了：quote 只有后半句，日期和路径本来在源文 m_1 里
   const ops = [{
     op: 'update',
@@ -279,7 +279,7 @@ test('三层校验①：quote 被截断、事实落在源文里 → 现在通过
   assert.equal(valid[0].text, ops[0].text);
 });
 
-test('三层校验②：quote 凭空捏造（源文里也没有）→ 仍然 invalid', () => {
+test('三层校验②：quote 凭空捏造（源文里也没有）→ 仍然 invalid', async () => {
   const ops = [{
     op: 'update',
     ids: ['m_1'],
@@ -292,7 +292,7 @@ test('三层校验②：quote 凭空捏造（源文里也没有）→ 仍然 inv
   assert.equal(invalid[0].reason, 'evidence_quote_not_substring');
 });
 
-test('三层校验③：quote 是真子串，但事实两层都找不到 → invalid fact_not_in_evidence', () => {
+test('三层校验③：quote 是真子串，但事实两层都找不到 → invalid fact_not_in_evidence', async () => {
   const ops = [{
     op: 'update',
     ids: ['m_1'],
@@ -443,7 +443,7 @@ test('正常单对象行为不变：严格解析先命中', async () => {
   assert.deepEqual(failures, []);
 });
 
-test('配平要跳过字符串里的花括号，只取第一个顶层对象', () => {
+test('配平要跳过字符串里的花括号，只取第一个顶层对象', async () => {
   const ops = normalizeOps('{"ops":[],"note":"}"}{"ops":[{"op":"add"}]}');
   assert.deepEqual(ops, [], '字符串里的 } 不算顶层结束');
 });
@@ -493,7 +493,7 @@ test('宿主抛错且输出真坏：不吞错，仍 call_fail，trace 保留已�
   assert.match(failures[0].summary, /tool=8字:"/, '已收到的 partials 原文留在摘要里');
 });
 
-test('提示词：版本规则段与证据写法保留句都在 MERGE_SYSTEM 里', () => {
+test('提示词：版本规则段与证据写法保留句都在 MERGE_SYSTEM 里', async () => {
   assert.equal(MERGE_SYSTEM.includes('版本规则'), true);
   assert.equal(MERGE_SYSTEM.includes('合并前先核对对象、事件、版本和适用范围'), true);
   assert.equal(MERGE_SYSTEM.includes('改稿后的复核不得借用上一版的理由'), true);
@@ -503,7 +503,7 @@ test('提示词：版本规则段与证据写法保留句都在 MERGE_SYSTEM 里
   assert.equal(MERGE_SYSTEM.includes('证据里的路径、行号和单位先按原文写法保留'), true);
 });
 
-test('事实校验：文件名与行号同句出现 → 放行（不再拼成单个 token 比）', () => {
+test('事实校验：文件名与行号同句出现 → 放行（不再拼成单个 token 比）', async () => {
   const items = [{
     id: 'm_fl',
     type: 'world',
@@ -520,7 +520,7 @@ test('事实校验：文件名与行号同句出现 → 放行（不再拼成单
   assert.equal(valid.length, 1);
 });
 
-test('事实校验：文件名与行号分属两句 → 仍拒 fact_not_in_evidence', () => {
+test('事实校验：文件名与行号分属两句 → 仍拒 fact_not_in_evidence', async () => {
   const items = [{
     id: 'm_fl2',
     type: 'world',

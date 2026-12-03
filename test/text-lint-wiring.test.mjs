@@ -8,6 +8,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { createStore } from '../lib/store.js';
 import { split } from '../lib/agents/split.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -34,7 +37,7 @@ function makeDb(dir) {
 }
 
 /** 最小 store：够 save / update / merge / archive 走完写入路径。 */
-function makeStore({ textLint, dir } = {}) {
+async function makeStore({ textLint, dir } = {}) {
   const workDir = dir || tmpDir();
   const dbPath = makeDb(workDir);
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -61,7 +64,7 @@ function makeStore({ textLint, dir } = {}) {
     pipeline: textLint === undefined ? {} : { textLint },
     logger: { info() {}, warn() {} },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   return { store, cfg, dbPath, dir: workDir };
 }
 
@@ -77,7 +80,7 @@ function readAll(dbPath, sql, ...params) {
 /* ─────────────── store 层：最后一道闸 ─────────────── */
 
 test('store.save：正文不过 lint 就抛 LINT_REJECT，并落一行 lint_reject', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   await assert.rejects(store.save(BAD, [], 'test', { type: 'world' }), (error) => {
     assert.equal(error.code, 'LINT_REJECT');
     assert.equal(Array.isArray(error.violations), true);
@@ -94,7 +97,7 @@ test('store.save：正文不过 lint 就抛 LINT_REJECT，并落一行 lint_reje
 });
 
 test('store.save：合格正文照常入库，字数与内容不改', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const rec = await store.save(GOOD1, [], 'test', { type: 'world' });
   assert.ok(rec && rec.id);
   const rows = readAll(dbPath, 'SELECT text FROM memories WHERE id = ?', rec.id);
@@ -102,7 +105,7 @@ test('store.save：合格正文照常入库，字数与内容不改', async () =
 });
 
 test('store.save：cfg.pipeline.textLint=false 时同一段短正文照旧入库', async () => {
-  const { store, dbPath } = makeStore({ textLint: false });
+  const { store, dbPath } = await makeStore({ textLint: false });
   const rec = await store.save(BAD, [], 'test', { type: 'world' });
   assert.ok(rec && rec.id);
   assert.equal(readAll(dbPath, 'SELECT id FROM memories').length, 1);
@@ -110,7 +113,7 @@ test('store.save：cfg.pipeline.textLint=false 时同一段短正文照旧入库
 });
 
 test('store.update：新正文不过 lint 就拒，旧正文一个字不动', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const rec = await store.save(GOOD1, [], 'test', { type: 'world' });
   await assert.rejects(store.update(rec.id, { text: BAD }), { code: 'LINT_REJECT' });
   const row = readAll(dbPath, 'SELECT text, status FROM memories WHERE id = ?', rec.id)[0];
@@ -120,7 +123,7 @@ test('store.update：新正文不过 lint 就拒，旧正文一个字不动', as
 });
 
 test('store.merge：合并后的正文不过 lint 就拒，源条一条不动', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const a = await store.save(GOOD1, [], 'test', { type: 'world' });
   const b = await store.save(GOOD2, [], 'test', { type: 'world' });
   await assert.rejects(store.merge([a.id, b.id], BAD), { code: 'LINT_REJECT' });
@@ -167,7 +170,7 @@ function fakeLlm(handlers) {
 const cutsOf = (cuts) => JSON.stringify({ cuts, unavoidable: false, reason: '' });
 
 test('split：两轮都切出残句 → 只重发一次，二次失败记 lint_reject，不入库（lintReview=false 走旧路径）', async () => {
-  const { dbPath, dir } = makeStore();
+  const { dbPath, dir } = await makeStore();
   const db = new DatabaseSync(dbPath);
   // 两轮都给同一份切分方案：第一轮 lint 拒 → 重切一次 → 仍拒
   const llm = fakeLlm([
@@ -197,7 +200,7 @@ test('split：两轮都切出残句 → 只重发一次，二次失败记 lint_r
 });
 
 test('split：重切后的版本合格 → 两段都入库，不记 lint_reject（lintReview=false 走旧路径）', async () => {
-  const { dbPath, dir } = makeStore();
+  const { dbPath, dir } = await makeStore();
   const db = new DatabaseSync(dbPath);
   const llm = fakeLlm([
     () => toolChunks(cutsOf(SHORT_CUTS)),

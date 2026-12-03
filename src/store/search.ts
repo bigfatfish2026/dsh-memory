@@ -155,18 +155,18 @@ function corpusStats(state: StoreState): DfCache {
  * 语义通道：active 只取前 max(limit*8, 128) 条，非 active 只留 max(limit*4, 32) 条影子。
  * 真库 9024 条全量塞 Map 一次约 190ms，Pi 上同步跑会把召回链路卡住（审计存储中-4）。
  */
-function semanticHits(state: StoreState, qvec: Float32Array, limit: number): Map<string, number> {
+async function semanticHits(state: StoreState, qvec: Float32Array, limit: number): Promise<Map<string, number>> {
   const activeIds: string[] = [];
   const inactiveIds: string[] = [];
   for (const m of state.metas) (isActive(m) ? activeIds : inactiveIds).push(m.id);
   const semById = new Map<string, number>();
   if (activeIds.length) {
     const semK = Math.min(activeIds.length, Math.max(limit * 8, 128));
-    for (const h of state.vecDb!.knn(qvec, semK, { allow: activeIds })) semById.set(h.id, h.similarity);
+    for (const h of await state.backend.vectors.search(qvec, semK, { allow: activeIds })) semById.set(h.id, h.similarity);
   }
   if (inactiveIds.length) {
     const shadowK = Math.min(inactiveIds.length, Math.max(limit * 4, 32));
-    for (const h of state.vecDb!.knn(qvec, shadowK, { allow: inactiveIds })) semById.set(h.id, h.similarity);
+    for (const h of await state.backend.vectors.search(qvec, shadowK, { allow: inactiveIds })) semById.set(h.id, h.similarity);
   }
   return semById;
 }
@@ -178,12 +178,12 @@ function semanticHits(state: StoreState, qvec: Float32Array, limit: number): Map
  * 不依赖 memories.entities 那列老标签（它只记抽出来的写法，认不出别名）。
  * 三表不在 / 老库没跑 S1：返回空集，召回行为与今天完全一致。
  */
-function personMountedIds(state: StoreState, query: unknown): Set<string> {
+async function personMountedIds(state: StoreState, query: unknown): Promise<Set<string>> {
   try {
-    const resolver = personResolverOf(state.connect());
-    const ids = resolver.entityIdsForQuery(query);
+    const resolver = personResolverOf(state.backend);
+    const ids = await resolver.entityIdsForQuery(query);
     if (!ids.length) return new Set();
-    return new Set(resolver.memoryIdsOf(ids));
+    return new Set(await resolver.memoryIdsOf(ids));
   } catch {
     return new Set();
   }
@@ -355,9 +355,9 @@ async function recallCore(
   // 实体通道按查询原文匹配
   const scoreInput = {
     query: q, wantType, dates, qTokens, tokenWeight, qWeightSum,
-    semById: semanticHits(state, qvec, limit),
+    semById: await semanticHits(state, qvec, limit),
     includeHidden: opts.includeHidden === true,
-    personMounted: personMountedIds(state, q),
+    personMounted: await personMountedIds(state, q),
   };
   const rows = scoreCandidates(state, scoreInput);
   if (rows.length === 0) return [];

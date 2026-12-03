@@ -32,6 +32,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { applyCurateSchema } from '../scripts/apply-curate-schema.mjs';
 import { applyObserveSchema } from '../scripts/apply-observe-schema.mjs';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -70,7 +73,7 @@ INSERT INTO meta(key, value) VALUES ('dim', '4');
 `;
 
 /** 临时库 + 真 store；observe 段给 pass 与写侧共用。 */
-function makeStore(observe) {
+async function makeStore(observe) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-observation-concurrency-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -102,7 +105,7 @@ function makeStore(observe) {
     sleepTools: false,
     observe,
   };
-  return { store: createStore(cfg), cfg, dir, dbPath };
+  return { store: await readyStore(cfg), cfg, dir, dbPath };
 }
 
 /**
@@ -169,7 +172,7 @@ function baseDeps({ store, cfg, logs, model, owner = 'test:1:1' }) {
 /* ── ① 模型跑着的时候证据被归档 ── */
 
 test('模型跑期间证据被归档：落库按 EVIDENCE_INACTIVE 拒绝，无观察、无边、任务 pending', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const a = await store.save('2026-11-21 树莓派温度 45 度，风扇转速正常', ['infra'], 'agent', {
     type: 'world', entities: ['树莓派'],
   });
@@ -178,7 +181,7 @@ test('模型跑期间证据被归档：落库按 EVIDENCE_INACTIVE 拒绝，无�
   });
   assert.ok(!a.discarded && !b.discarded, '证据必须落库成功');
   cfg.observe.enabled = true; // 播种时关着，免得写侧登记把 version 抬高
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
 
   const logs = [];
   let archived = false;
@@ -232,7 +235,7 @@ function markPendingReview(store, id) {
 }
 
 test('复核分支问模型时 user message 末尾带 OBSERVATION_REVIEW_NOTE', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const a = await store.save('2026-11-21 树莓派温度 45 度，风扇转速正常', ['infra'], 'agent', {
     type: 'world', entities: ['树莓派'],
   });
@@ -244,7 +247,7 @@ test('复核分支问模型时 user message 末尾带 OBSERVATION_REVIEW_NOTE', 
   });
   markPendingReview(store, obs.id);
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
 
   const logs = [];
   const { model, calls } = fakeModel(store, cfg, logs, {
@@ -260,7 +263,7 @@ test('复核分支问模型时 user message 末尾带 OBSERVATION_REVIEW_NOTE', 
 /* ── ② 端到端版本冲突：从写记忆触发登记开始 ── */
 
 test('写记忆触发的版本冲突：模型跑期间同实体再登记 → 结果作废、任务 pending、不留活观察', async () => {
-  const { store, cfg } = makeStore({ enabled: true }); // 开着：写记忆就登记
+  const { store, cfg } = await makeStore({ enabled: true }); // 开着：写记忆就登记
   const a = await store.save('2026-11-21 树莓派温度 45 度，风扇转速正常', ['infra'], 'agent', {
     type: 'world', entities: ['树莓派'],
   });
@@ -305,11 +308,11 @@ test('写记忆触发的版本冲突：模型跑期间同实体再登记 → 结
 /* ── ③ 租约过期重领 ── */
 
 test('租约过期：重领涨 version、换 owner；旧 owner 在新 owner 完成前后提交都返回 false', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const db = store.db();
-  enqueueObserveTask(db, '树莓派', { reason: 'lease', now: 1000 });
+  await enqueueObserveTask(db, '树莓派', { reason: 'lease', now: 1000 });
 
-  const [first] = claimObserveTasks(db, { limit: 1, owner: 'owner-a', leaseMs: 60000, now: 2000 });
+  const [first] = await claimObserveTasks(db, { limit: 1, owner: 'owner-a', leaseMs: 60000, now: 2000 });
   assert.ok(first, '第一次 claim 要拿到任务');
   assert.equal(String(taskRow(store).lease_owner), 'owner-a');
   assert.equal(Number(taskRow(store).lease_until), 62000);
@@ -317,7 +320,7 @@ test('租约过期：重领涨 version、换 owner；旧 owner 在新 owner 完�
   // 模拟进程卡死：租约被改到过去
   db.prepare('UPDATE observe_task SET lease_until = ? WHERE entity_key = ?').run(1500, '树莓派');
 
-  const [again] = claimObserveTasks(db, { limit: 1, owner: 'owner-b', leaseMs: 60000, now: 3000 });
+  const [again] = await claimObserveTasks(db, { limit: 1, owner: 'owner-b', leaseMs: 60000, now: 3000 });
   assert.ok(again, '租约过期后必须能重新领取');
   assert.equal(again.entityKey, '树莓派');
   assert.equal(again.version, first.version + 1, '重领涨 version，旧 claim 的版本立即失效');
@@ -329,12 +332,12 @@ test('租约过期：重领涨 version、换 owner；旧 owner 在新 owner 完�
   // 旧 owner 赶在新 owner 完成之前提交：版本不符（owner 也不符），必须落不进去
   const beforeNewOwner = taskRow(store);
   assert.equal(
-    completeObserveTask(db, '树莓派', first.version, { now: 3500, owner: 'owner-a' }),
+    await completeObserveTask(db, '树莓派', first.version, { now: 3500, owner: 'owner-a' }),
     false,
     '旧 owner 在新 owner 完成前提交必须 false',
   );
   assert.equal(
-    failObserveTask(db, '树莓派', first.version, '旧 owner 超时', { now: 3500, owner: 'owner-a' }),
+    await failObserveTask(db, '树莓派', first.version, '旧 owner 超时', { now: 3500, owner: 'owner-a' }),
     false,
     '旧 owner 的 fail 也不能清掉新租约',
   );
@@ -342,12 +345,12 @@ test('租约过期：重领涨 version、换 owner；旧 owner 在新 owner 完�
   assert.equal(String(taskRow(store).status), 'leased', '任务仍在新 owner 手里');
 
   // 新 owner 先跑完：任务置 done
-  assert.equal(completeObserveTask(db, '树莓派', again.version, { now: 4000, owner: 'owner-b' }), true);
+  assert.equal(await completeObserveTask(db, '树莓派', again.version, { now: 4000, owner: 'owner-b' }), true);
   assert.equal(String(taskRow(store).status), 'done');
 
   // 旧 owner 的迟到结果：任务已不是 leased，必须落不进去
   assert.equal(
-    completeObserveTask(db, '树莓派', first.version, { now: 5000, owner: 'owner-a' }),
+    await completeObserveTask(db, '树莓派', first.version, { now: 5000, owner: 'owner-a' }),
     false,
     '旧 owner 的迟到 complete 返回 false（任务已是 done）',
   );
@@ -357,7 +360,7 @@ test('租约过期：重领涨 version、换 owner；旧 owner 在新 owner 完�
 /* ── ④ 端到端正向：写记忆 → 登记 → 提炼 → 落库 → 召回 / 实体视图 ── */
 
 test('端到端：两条独立来源记忆 → create 落 active + 2 条 derived_from + 任务 done → recall / memory_entity 可见证据链', async () => {
-  const { store, cfg } = makeStore({ enabled: true });
+  const { store, cfg } = await makeStore({ enabled: true });
   const a = await store.save('2026-11-21 树莓派温度 45 度，风扇转速正常', ['infra'], 'agent:chat-a', {
     type: 'world', entities: ['树莓派'],
   });
@@ -418,7 +421,7 @@ test('端到端：两条独立来源记忆 → create 落 active + 2 条 derived
 /* ── ⑤ 端到端负例：同一来源根的两条记忆凑不出独立来源 ── */
 
 test('端到端负例：两条记忆同 sleep:split 父根 → create 被 INSUFFICIENT_INDEPENDENT 拒，无观察落库', async () => {
-  const { store, cfg } = makeStore({ enabled: true });
+  const { store, cfg } = await makeStore({ enabled: true });
   const parent = 'm_parent_split_1';
   const a = await store.save('2026-11-21 树莓派温度 45 度，风扇转速正常', ['infra'], `sleep:split:${parent}`, {
     type: 'world', entities: ['树莓派'],

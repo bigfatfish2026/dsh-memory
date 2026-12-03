@@ -833,7 +833,7 @@ export async function merge(opts: MergeOptions = {}): Promise<MergeResult | unde
       if (linted.rejected.length) {
         // 已经重做过一次：仍不过就落 discards，两轮 violations + 复核理由都留着，**不再循环**
         const rejects = mergeReviewRejects(linted.rejected, redoSuspects);
-        recordLintRejects(db, rejects.map((entry) => ({ ...entry, sourceId: (entry as { ids: string[] }).ids.join('+') })), {
+        await recordLintRejects(db, rejects.map((entry) => ({ ...entry, sourceId: (entry as { ids: string[] }).ids.join('+') })), {
           action: 'merge', log,
         });
         log?.(

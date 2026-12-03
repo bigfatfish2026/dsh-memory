@@ -160,7 +160,7 @@ async function executeSave(ctx: ToolContextLike, store: MemoryStore, cfg: StoreC
   if (needsSplitText(text)) {
     let pendingDbHandle = null;
     try { pendingDbHandle = store.db(); } catch { pendingDbHandle = null; }
-    const queued = enqueueSplitItem(pendingDbHandle, {
+    const queued = await enqueueSplitItem(pendingDbHandle, {
       sourceId: '',
       text,
       tags: args.tags ? String(args.tags).split(',').map((s) => s.trim()).filter(Boolean) : [],
@@ -436,7 +436,7 @@ function registerMerge(ctx: ToolContextLike, store: MemoryStore, cfg: StoreConfi
           // 没有 pending_ops 时 enqueueSplitItem 自己会 catch 并返回 null
           let pendingDbHandle = null;
           try { pendingDbHandle = store.db(); } catch { pendingDbHandle = null; }
-          const queued = enqueueSplitItem(pendingDbHandle, {
+          const queued = await enqueueSplitItem(pendingDbHandle, {
             sourceId: '',
             text,
             ids,
@@ -813,8 +813,8 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore, cfg: Store
         const resolver = store.personResolver();
         const current = scopeOfSession(ctx, sessionIdOf(ctx, exec as unknown as RecallExecLike));
         const scope = String(args.scope || '').trim() || current.scope;
-        const resolved = resolver.resolve(name, scope);
-        const profile = resolved.entityId !== null ? resolver.profile(resolved.entityId) : null;
+        const resolved = await resolver.resolve(name, scope);
+        const profile = resolved.entityId !== null ? await resolver.profile(resolved.entityId) : null;
         // 歧义时按当前场合的排序取第一个，但把全部候选列出来；不静默只留一个。
         // none 的 candidates 是近似写法（没有 entityId），不算歧义，仍走原文匹配那条路。
         // 不歧义时走老的 entityView（文本包含 + 人物索引反查两条并集），
@@ -825,9 +825,9 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore, cfg: Store
           ? [resolved.entityId]
           : resolved.candidates.map((c) => c.entityId).filter((n): n is number => n !== null);
         const view = ambiguous
-          ? store.entityViewOf(chosenIds, profile?.display || name, limit)
-          : store.entityView(profile?.display || name, limit);
-        const counts = resolver.memCounts(resolved.candidates.map((c) => c.entityId));
+          ? await store.entityViewOf(chosenIds, profile?.display || name, limit)
+          : await store.entityView(profile?.display || name, limit);
+        const counts = await resolver.memCounts(resolved.candidates.map((c) => c.entityId));
         const identity: EntityIdentityOut = {
           path: resolved.path,
           scope,
@@ -856,11 +856,11 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore, cfg: Store
           const db = store.db();
           const entityId = Number(resolved.entityId);
           try {
-            const fishId = resolveFishEntity(db).entityId;
+            const fishId = (await resolveFishEntity(db)).entityId;
             const ent = backendOf(db).entities.findById(entityId);
-            const self = isFishSelfEntity(db, entityId, fishId);
+            const self = await isFishSelfEntity(db, entityId, fishId);
             if (!self && String(ent?.etype ?? '') === 'person' && String(ent?.status ?? '') === 'active') {
-              const a = whoisAttitudeOf(db, entityId, { fishId, at: atRaw || null });
+              const a = await whoisAttitudeOf(db, entityId, { fishId, at: atRaw || null });
               identity.attitude = a ? attitudeOutOf(a) : missingAttitudeOut();
             }
           } catch {
@@ -885,11 +885,11 @@ function registerEntityTool(ctx: ToolContextLike, store: MemoryStore, cfg: Store
         }
         // 证据链在这里补：observationEvidence 读 memory_link 的 derived_from 边，
         // 库里没有边（老观察 / 缺表）就返回空数组，条目不因此消失。
-        const items: EntityOutputItem[] = view.items.map((it) => (
+        const items: EntityOutputItem[] = await Promise.all(view.items.map(async (it) => (
           it.type === 'observation'
-            ? { ...it, evidence: observationEvidence(store.db(), it.id) }
+            ? { ...it, evidence: await observationEvidence(store.db(), it.id) }
             : it
-        ));
+        )));
         const out: EntityOutputValue = {
           name: view.name,
           total: view.total,

@@ -87,7 +87,7 @@ function makeDb() {
   return db;
 }
 
-test('nearBasisOf：前缀 / 包含 / 编辑距离各认一种，两字串不蹭长度差 3 倍以上的名字', () => {
+test('nearBasisOf：前缀 / 包含 / 编辑距离各认一种，两字串不蹭长度差 3 倍以上的名字', async () => {
   assert.equal(nearBasisOf('肥黄姐姐姐', '肥黄姐姐')?.basis, 'prefix');
   assert.equal(nearBasisOf('jellyfish也是魚', 'jellyfish也是鱼')?.basis, 'edit');
   assert.equal(nearBasisOf('xx肥黄xx', '肥黄')?.basis, 'contains');
@@ -98,29 +98,29 @@ test('nearBasisOf：前缀 / 包含 / 编辑距离各认一种，两字串不蹭
   assert.equal(nearBasisOf('同名', '同名'), null);
 });
 
-test('resolve 未命中给近似 top3，命中时不带近似候选', () => {
+test('resolve 未命中给近似 top3，命中时不带近似候选', async () => {
   const db = makeDb();
   const r = personResolverOf(db);
-  const miss = r.resolve('肥黄姐姐姐', 'global');
+  const miss = await r.resolve('肥黄姐姐姐', 'global');
   assert.equal(miss.path, 'none');
   assert.ok(miss.candidates.length >= 1 && miss.candidates.length <= 3);
   assert.equal(miss.candidates[0].entityId, 141);
   assert.equal(miss.candidates[0].near, 'prefix');
-  const far = r.resolve('zzzzqqq', 'global');
+  const far = await r.resolve('zzzzqqq', 'global');
   assert.equal(far.path, 'none');
   assert.equal(far.candidates.length, 0);
-  const hit = r.resolve('肥黄', 'global');
+  const hit = await r.resolve('肥黄', 'global');
   assert.equal(hit.path, 'hit_name');
   assert.equal(hit.entityId, 141);
   assert.equal(hit.candidates[0].near, undefined);
   // 待审行自身不能把解析卡成 ambiguous（夜间重算的前提）
-  const again = r.resolve('肥黄姐姐姐', 'global');
+  const again = await r.resolve('肥黄姐姐姐', 'global');
   assert.equal(again.path, 'none');
 });
 
-test('resolvePendingNames：命中改指、解析不出的留待审，连跑两次数字不变', () => {
+test('resolvePendingNames：命中改指、解析不出的留待审，连跑两次数字不变', async () => {
   const db = makeDb();
-  const first = resolvePendingNames(db, { now: Date.now() });
+  const first = await resolvePendingNames(db, { now: Date.now() });
   assert.equal(first.scanned, 4); // 鱼鱼(c:) / zzzzqqq / 肥黄姐姐姐 / 低置信待审
   assert.equal(first.resolved, 1); // scope 内「鱼鱼」命中 Jellyfish
   assert.equal(first.unresolved, 3);
@@ -128,26 +128,26 @@ test('resolvePendingNames：命中改指、解析不出的留待审，连跑两�
     'SELECT id, entity_id, confidence, evidence FROM person_names ORDER BY id',
   ).all();
   const afterFirst = snapshot();
-  const second = resolvePendingNames(db, { now: Date.now() });
+  const second = await resolvePendingNames(db, { now: Date.now() });
   assert.equal(second.scanned, 3, '已解掉的不再算待审');
   assert.equal(second.resolved, 0);
   assert.deepEqual(snapshot(), afterFirst, '第二次跑表内容不变');
   assert.equal(afterFirst.filter((r) => r.entity_id === 141 && r.evidence.startsWith('pending_resolve')).length, 1);
 });
 
-test('resolvePendingNames dryRun 只算不写', () => {
+test('resolvePendingNames dryRun 只算不写', async () => {
   const db = makeDb();
   const before = db.prepare('SELECT count(*) AS n FROM person_names WHERE entity_id IS NULL').get().n;
-  const out = resolvePendingNames(db, { dryRun: true });
+  const out = await resolvePendingNames(db, { dryRun: true });
   assert.equal(out.resolved, 1);
   assert.equal(db.prepare('SELECT count(*) AS n FROM person_names WHERE entity_id IS NULL').get().n, before);
 });
 
-test('P0-7 外层事务里重算待审名字：不重复 BEGIN，失败只回滚重算这一段', () => {
+test('P0-7 外层事务里重算待审名字：不重复 BEGIN，失败只回滚重算这一段', async () => {
   const db = makeDb();
   db.exec('BEGIN IMMEDIATE');
   db.exec("INSERT INTO meta(key,value) VALUES('outer_marker','1')");
-  const out = resolvePendingNames(db, { now: Date.now() });
+  const out = await resolvePendingNames(db, { now: Date.now() });
   assert.equal(out.resolved, 1);
   db.exec('COMMIT');
   assert.equal(String(db.prepare("SELECT value FROM meta WHERE key='outer_marker'").get().value), '1',
@@ -159,7 +159,7 @@ test('P0-7 外层事务里重算待审名字：不重复 BEGIN，失败只回滚
     BEGIN SELECT RAISE(ABORT,'boom'); END;`);
   db2.exec('BEGIN IMMEDIATE');
   db2.exec("INSERT INTO meta(key,value) VALUES('outer_marker2','1')");
-  assert.throws(() => resolvePendingNames(db2, { now: Date.now() }), /boom/);
+  await assert.rejects(async () => { await resolvePendingNames(db2, { now: Date.now() }); }, /boom/);
   assert.equal(db2.isTransaction, true, '外层事务不许被这次失败一起回滚');
   db2.exec('COMMIT');
   assert.equal(String(db2.prepare("SELECT value FROM meta WHERE key='outer_marker2'").get().value), '1');
@@ -167,10 +167,10 @@ test('P0-7 外层事务里重算待审名字：不重复 BEGIN，失败只回滚
   db2.close();
 });
 
-test('scanPendingNameIssues：四类各报一条，只读不写', () => {
+test('scanPendingNameIssues：四类各报一条，只读不写', async () => {
   const db = makeDb();
   const before = db.prepare('SELECT count(*) AS n FROM person_names').get().n;
-  const scan = scanPendingNameIssues(db);
+  const scan = await scanPendingNameIssues(db);
   assert.equal(scan.pending, 4);
   assert.equal(scan.counts.pending_low_confidence, 4); // 四条待审的 confidence 都 < 0.5
   assert.equal(scan.counts.scope_conflict, 1);          // g:g1/撞名 → 1 与 99
@@ -179,7 +179,7 @@ test('scanPendingNameIssues：四类各报一条，只读不写', () => {
   assert.equal(db.prepare('SELECT count(*) AS n FROM person_names').get().n, before);
 });
 
-test('周指标：四个数按结构化字段算，行格式固定可 grep', () => {
+test('周指标：四个数按结构化字段算，行格式固定可 grep', async () => {
   const db = makeDb();
   db.exec(`INSERT INTO memory_entity(memory_id, entity_id, attrs) VALUES
     ('m1', 141, '{"resolve":"ambiguous","resolve_confidence":"0.5"}'),

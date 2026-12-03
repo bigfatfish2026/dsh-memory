@@ -64,7 +64,7 @@ const brokenChunks = () => [
 const SRC = `${'A'.repeat(50)}。${'B'.repeat(50)}`;
 const CUTS = ['B'.repeat(8)];
 
-test('切分点协议：正文全来自原文，charsAfter === charsBefore，INFLATE_RATIO 就是 1', () => {
+test('切分点协议：正文全来自原文，charsAfter === charsBefore，INFLATE_RATIO 就是 1', async () => {
   assert.equal(INFLATE_RATIO, 1, '不是红线收紧了，是等值线：多一个字就该失败');
   const ok = validateParts({ cuts: CUTS }, SRC);
   assert.equal(ok.ok, true);
@@ -112,7 +112,7 @@ test('两次都切不出来：落 pending，attempts=1，原文不动', async ()
 
 test('消费端连续失败：attempts 递增、始终 pending，到第 5 次才 dead', async () => {
   const { dbPath, db } = tmpDb();
-  enqueue(db, 'split_item', 'm_src', { source_id: 'm_src', text: SRC, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', 'm_src', { source_id: 'm_src', text: SRC, type: 'world' }, { now: 1 });
   const store = { metas: () => [] };
   const llm = fakeLlm([brokenChunks]);
   const logs = [];
@@ -177,7 +177,7 @@ test('版本不符但库里正文已 ≤maxChars：done source_shrunk，dead 数
   const { dbPath, db } = tmpDb();
   const dbText = '合并后被改短的正文。';
   const store = versionStore([{ id: 'm_short', text: dbText }]);
-  enqueue(db, 'split_item', 'm_short', { source_id: 'm_short', text: SRC, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', 'm_short', { source_id: 'm_short', text: SRC, type: 'world' }, { now: 1 });
   const llm = fakeLlm([brokenChunks]);
   const logs = [];
   const stats = await consumeSplitOps({
@@ -201,7 +201,7 @@ test('版本不符但仍超长：按库里新正文拆，payload.text 已刷新�
   const oldText = `${'A'.repeat(120)}。${'B'.repeat(120)}`;
   const newText = `${'C'.repeat(120)}。${'D'.repeat(120)}`;
   const store = versionStore([{ id: 'm_refresh', text: newText }]);
-  enqueue(db, 'split_item', 'm_refresh', { source_id: 'm_refresh', text: oldText, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', 'm_refresh', { source_id: 'm_refresh', text: oldText, type: 'world' }, { now: 1 });
   const llm = fakeLlm([() => cutsChunks(['D'.repeat(8)])]);
   const logs = [];
   const stats = await consumeSplitOps({

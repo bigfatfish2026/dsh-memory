@@ -25,7 +25,7 @@ interface AgentOpsEnv {
   cfg: KeyLogConfig;
   log: (line: string) => void;
   actions: { tagsOf: (m: MemoryClusterItem) => string[] };
-  ledger: { queueMergeAgentSplit: (op: AgentOp, fp: string, opts?: { dryRun?: boolean }) => string | null };
+  ledger: { queueMergeAgentSplit: (op: AgentOp, fp: string, opts?: { dryRun?: boolean }) => Promise<string | null> };
 }
 
 /** 本批的一个成员：在 MemoryClusterItem 上补 tags/status（运行时本来就有）。 */
@@ -97,7 +97,7 @@ async function applySplitOp(op: AgentOp, ctx: OpsCtx): Promise<void> {
   const { result, dryRun, fp } = ctx;
     if (op.needsSplit) {
       const sourceId = op.ids[0] || `merge:${fp}:${op.index}`;
-      const queuedId = queueMergeAgentSplit(op, fp, { dryRun });
+      const queuedId = await queueMergeAgentSplit(op, fp, { dryRun });
       result.split.push({ id: sourceId, op: op.op, length: String(op.text || '').length, queued: Boolean(queuedId) });
       if (!queuedId) {
         result.rejected.push({ kind: op.op, reason: '超 200 字且入队失败（没有 pending_ops 可落）', ids: op.ids });

@@ -269,7 +269,7 @@ test('老 state 只有一个数字：第一条会话认领一次，第二个会�
   await drain(handler(request(B), passthrough));
 });
 
-test('normalizeCooldownState：坏结构不抛，读不出的当没有', () => {
+test('normalizeCooldownState：坏结构不抛，读不出的当没有', async () => {
   const legacy = normalizeCooldownState({ lastTokens: 95000 });
   assert.deepEqual(legacy.lastTokens, {});
   assert.equal(legacy.legacyLastTokens, 95000);

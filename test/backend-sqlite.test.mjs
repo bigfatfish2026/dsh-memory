@@ -32,7 +32,7 @@ function tmpDb() {
   return { db, dbPath };
 }
 
-test('backendOf：同一连接返回同一个后端，裸连接也能用仓储', () => {
+test('backendOf：同一连接返回同一个后端，裸连接也能用仓储', async () => {
   const { db } = tmpDb();
   const a = backendOf(db);
   const b = backendOf(db);
@@ -43,7 +43,7 @@ test('backendOf：同一连接返回同一个后端，裸连接也能用仓储',
   db.close();
 });
 
-test('memories 仓储：upsert / loadAll / allocRowSeq 口径与旧路径一致', () => {
+test('memories 仓储：upsert / loadAll / allocRowSeq 口径与旧路径一致', async () => {
   const { db } = tmpDb();
   const backend = backendOf(db);
   const columns = backend.memories.columns().filter((c) => c !== 'scope');
@@ -61,7 +61,7 @@ test('memories 仓储：upsert / loadAll / allocRowSeq 口径与旧路径一致'
   db.close();
 });
 
-test('transaction：fn 抛错整笔回滚', () => {
+test('transaction：fn 抛错整笔回滚', async () => {
   const { db } = tmpDb();
   const backend = backendOf(db);
   const columns = backend.memories.columns().filter((c) => c !== 'scope');
@@ -78,7 +78,7 @@ test('transaction：fn 抛错整笔回滚', () => {
   db.close();
 });
 
-test('vectorSearch：vec0 的读取收在后端，allow 白名单仍然生效', () => {
+test('vectorSearch：vec0 的读取收在后端，allow 白名单仍然生效', async () => {
   const { db, dbPath } = tmpDb();
   db.loadExtension(VEC_SO);
   db.exec("INSERT INTO meta(key, value) VALUES ('dim', '4')");

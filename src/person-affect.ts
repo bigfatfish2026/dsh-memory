@@ -257,8 +257,8 @@ export function decayWeight(atMs: number, nowMs: number, halfLifeDays = AFFECT_H
  * 从库里解析鱼鱼实体：只走 person_names / person_identifiers 的解析链（person-resolve）。
  * 解析不到、指向已合并实体、不是 person 都报错——不许硬编码 id（票面口径）。
  */
-export function resolveFishEntity(db: DatabaseSync): { entityId: number; display: string; norm: string } {
-  const r = personResolverOf(db).resolve('鱼鱼', 'global');
+export async function resolveFishEntity(db: DatabaseSync): Promise<{ entityId: number; display: string; norm: string }> {
+  const r = await personResolverOf(db).resolve('鱼鱼', 'global');
   if (!r.entityId) throw new Error(`recalcAffect：解析不到鱼鱼实体（person_names/identifiers 里没有「鱼鱼」：${r.reason}）`);
   const row = backendOf(db).people.entityBrief(r.entityId);
   if (!row) throw new Error(`recalcAffect：鱼鱼实体 ${r.entityId} 在 entities 里不存在`);
@@ -289,14 +289,14 @@ export function fishSelfIds(db: DatabaseSync, fish: { entityId: number; norm: st
  * person_affect 里 src=141、dst=99 的那条其实是同一个人对同一个人，别展示成自我评价。
  * 只认硬键，不按 display 猜——角色名/别名都可能撞「鱼鱼」。
  */
-export function isFishSelfEntity(
+export async function isFishSelfEntity(
   db: DatabaseSync,
   entityId: number,
   fishId?: number | null,
-): boolean {
+): Promise<boolean> {
   const id = Number(entityId);
   if (!id) return false;
-  const fish = Number(fishId) || resolveFishEntity(db).entityId;
+  const fish = Number(fishId) || (await resolveFishEntity(db)).entityId;
   if (id === fish) return true;
   const fishRow = backendOf(db).people.entityBrief(fish);
   const keys = new Set<string>();
@@ -588,16 +588,16 @@ export interface WhoisAttitude {
  *   公式只此一份，别在调用点复制衰减/置信度规则。
  * - 没有 affect 行、或 at 之前一条事件都没有 → null（调用方写「还没有足够记录」）。
  */
-export function whoisAttitudeOf(
+export async function whoisAttitudeOf(
   db: DatabaseSync,
   personId: number,
   { fishId = null, at = null }: { fishId?: number | null; at?: string | null } = {},
-): WhoisAttitude | null {
+): Promise<WhoisAttitude | null> {
   const id = Number(personId);
   if (!id) return null;
-  const fish = Number(fishId) || resolveFishEntity(db).entityId;
+  const fish = Number(fishId) || (await resolveFishEntity(db)).entityId;
   // 鱼鱼自己：不读 affect 行（并发票会剔自边，读侧也兜一道，别把自评当态度）。
-  if (isFishSelfEntity(db, id, fish)) return null;
+  if (await isFishSelfEntity(db, id, fish)) return null;
   const row = readAffect(db, id, fish);
   if (!row) return null;
   const atRaw = String(at ?? '').trim();
@@ -770,7 +770,7 @@ export async function recalcAffect(opts: RecalcAffectOptions): Promise<RecalcAff
   if (!backendOf(db).people.affectTableExists()) {
     throw new Error('recalcAffect：person_affect 表不在，先跑 scripts/apply-person-schema.mjs --apply');
   }
-  const fish = resolveFishEntity(db);
+  const fish = await resolveFishEntity(db);
   const selfIds = fishSelfIds(db, fish);
   const surfaces = fishSurfaces(db, fish.entityId, fish.display);
   emit(`[affect] 鱼鱼实体=${fish.entityId}（${fish.display}）写法池=${surfaces.length} 版本=${AFFECT_ALGO_VERSION} dryRun=${dryRun}`);

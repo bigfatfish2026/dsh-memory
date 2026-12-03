@@ -53,19 +53,19 @@ const DETAIL_LIMIT = 20;
  * 待审名字重算。只动 person_names.entity_id / confidence / evidence / last_seen 四列。
  * @returns 账；dryRun 时只算不写，账的口径与真跑一致。
  */
-export function resolvePendingNames(
+export async function resolvePendingNames(
   db: DatabaseSync,
   { dryRun = false, now = Date.now(), log = null }: {
     dryRun?: boolean;
     now?: number;
     log?: ((line: string) => void) | null;
   } = {},
-): PendingResolveResult {
+): Promise<PendingResolveResult> {
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
   const out: PendingResolveResult = { scanned: 0, resolved: 0, ambiguous: 0, unresolved: 0, byPath: {} };
   let rows: Array<{ id: number; scope: string; display: string }>;
   try {
-    rows = backendOf(db).people.pendingNameRows() as unknown as Array<{ id: number; scope: string; display: string }>;
+    rows = await backendOf(db).people.pendingNameRows() as unknown as Array<{ id: number; scope: string; display: string }>;
   } catch (error) {
     // 三表没建的老库：安静跳过（维护 task 每天都会入队，不是错误）。
     emit(`[person-pending] 跳过：person_names 读不到（${String((error as Error | null)?.message || error)}）`);
@@ -77,7 +77,7 @@ export function resolvePendingNames(
     return out;
   }
   const resolver = personResolverOf(db);
-  const index = resolver.indexSnapshot();
+  const index = await resolver.indexSnapshot();
   if (!index) {
     emit('[person-pending] 跳过：人物索引不可用（person_schema_version 缺失）');
     out.unresolved = rows.length;
@@ -87,7 +87,7 @@ export function resolvePendingNames(
   const updates: Array<{ id: number; entityId: number; confidence: number; evidence: string; display: string; scope: string }> = [];
   for (const row of rows) {
     const scope = String(row.scope ?? '') || 'global';
-    const r = resolver.resolveWithIndex(index, row.display, scope, {
+    const r = await resolver.resolveWithIndex(index, row.display, scope, {
       campId: scope.startsWith('c:') ? scope.slice(2) : '',
     });
     out.byPath[r.path] = (out.byPath[r.path] || 0) + 1;
@@ -139,7 +139,7 @@ export function resolvePendingNames(
  * 1) entity_id 为空且置信度低；2) 同一 (scope, norm) 指向多个 actor；
  * 3) 同一个 actor 挂两个以上 global 名；4) 指向的 actor 已是 status='merged'。
  */
-export function scanPendingNameIssues(db: DatabaseSync, { log = null }: { log?: ((line: string) => void) | null } = {}): PendingNameScan {
+export async function scanPendingNameIssues(db: DatabaseSync, { log = null }: { log?: ((line: string) => void) | null } = {}): Promise<PendingNameScan> {
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
   const counts: Record<PendingNameIssue['kind'], number> = {
     pending_low_confidence: 0,

@@ -55,7 +55,7 @@ function fixture() {
   return { items, vecOf };
 }
 
-test('三组向量：近的成组、远的被丢、缺向量走实体回落', () => {
+test('三组向量：近的成组、远的被丢、缺向量走实体回落', async () => {
   const { items, vecOf } = fixture();
   const logs = [];
   const { clusters, stats } = clusterBySimilarGraph(items, { vectors: vecOf, log: (m) => logs.push(m) });
@@ -74,7 +74,7 @@ test('三组向量：近的成组、远的被丢、缺向量走实体回落', ()
   assert.equal(stats.singletons, 2);
 });
 
-test('封顶生效：40 条近似重复按 clusterMaxSize=30 切成 30+10', () => {
+test('封顶生效：40 条近似重复按 clusterMaxSize=30 切成 30+10', async () => {
   const items = [];
   const vecOf = new Map();
   for (let i = 0; i < 40; i += 1) {
@@ -92,7 +92,7 @@ test('封顶生效：40 条近似重复按 clusterMaxSize=30 切成 30+10', () =
   assert.equal(stats.maxComponent, 40);
 });
 
-test('单点分量不进候选：互不正交也不够近的条目全被丢掉', () => {
+test('单点分量不进候选：互不正交也不够近的条目全被丢掉', async () => {
   const items = [];
   const vecOf = new Map();
   for (let i = 0; i < 6; i += 1) {
@@ -106,7 +106,7 @@ test('单点分量不进候选：互不正交也不够近的条目全被丢掉',
   assert.equal(stats.groups, 0);
 });
 
-test('阈值生效：余弦 0.85 的两条在 0.79 成组、在 0.9 拆开', () => {
+test('阈值生效：余弦 0.85 的两条在 0.79 成组、在 0.9 拆开', async () => {
   const items = [item('m_p'), item('m_q')];
   const vecOf = new Map([
     ['m_p', axisVec(0)],
@@ -119,7 +119,7 @@ test('阈值生效：余弦 0.85 的两条在 0.79 成组、在 0.9 拆开', () 
   assert.equal(tight.stats.edges, 0);
 });
 
-test('缺向量才回落：有条目自带 vector 时也认', () => {
+test('缺向量才回落：有条目自带 vector 时也认', async () => {
   const items = [
     { id: 'm_x', vector: axisVec(0) },
     { id: 'm_y', vector: axisVec(0) },
@@ -128,7 +128,7 @@ test('缺向量才回落：有条目自带 vector 时也认', () => {
   assert.deepEqual(groupsOf(clusters), [['m_x', 'm_y']]);
 });
 
-test('幂等：同输入两次相等，打乱输入顺序结果不变', () => {
+test('幂等：同输入两次相等，打乱输入顺序结果不变', async () => {
   const { items, vecOf } = fixture();
   const a = clusterBySimilarGraph(items, { vectors: vecOf });
   const b = clusterBySimilarGraph(items, { vectors: vecOf });

@@ -87,9 +87,9 @@ function fakeStore({ metas = [], saveImpl = null } = {}) {
 }
 
 /** 无原条的拆分活：payload 里只有正文，source_id 留空，dedupe_key 用 split:<sha1 前16>。 */
-function enqueueNoSource(db, text, now = 1) {
+async function enqueueNoSource(db, text, now = 1) {
   const key = splitQueueKey({ text });
-  const row = enqueue(db, 'split_item', key, { text, type: 'world', source_id: '' }, { now });
+  const row = await enqueue(db, 'split_item', key, { text, type: 'world', source_id: '' }, { now });
   return { key, row };
 }
 
@@ -99,7 +99,7 @@ function opRow(db, key) {
 
 /* ─────────────── ① 无原条：去空白覆盖比对 ─────────────── */
 
-test('① op 10992 的形状：原文 402 字、产物 272 字、缺的 130 字没有承接 → 覆盖校验不通过', () => {
+test('① op 10992 的形状：原文 402 字、产物 272 字、缺的 130 字没有承接 → 覆盖校验不通过', async () => {
   const head = '甲'.repeat(272);
   const tail = '乙'.repeat(130);
   const parts = [{ text: head, start: 0, end: head.length }];
@@ -133,7 +133,7 @@ test('① 无原条 + lint 剔掉一段且无承接：op 标 dead，绝不 done'
   const source = `${S1}${S2}${S3}`;
   const llm = fakeLlm((src) => ({ cuts: [S2.slice(0, 12), S3.slice(0, 12)] }));
   const store = fakeStore();
-  const op = enqueueNoSource(db, source);
+  const op = await enqueueNoSource(db, source);
 
   const logs = [];
   const stats = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200, lintReview: false, log: (line) => logs.push(line) });
@@ -154,7 +154,7 @@ test('① 无原条 + 覆盖完整：两段落库、op 标 done', async () => {
   const source = '早上八点小林抄了机房温湿度，读数 23 度、41%。下午两点他又核对了一遍，数字没变。';
   const llm = fakeLlm();
   const store = fakeStore();
-  const op = enqueueNoSource(db, source);
+  const op = await enqueueNoSource(db, source);
 
   const stats = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200, textLint: false, lintReview: false });
 
@@ -173,14 +173,14 @@ test('② 第一轮领空后新入队的活，轮末补扫能领到（生产者�
   const { db } = tmpDb();
   const textA = '第一段话讲早上八点抄温湿度。第二段话讲下午两点复核数字。';
   const textB = '第三条讲风扇转速一千二百转。第四条讲机柜后面的灰没擦。';
-  enqueueNoSource(db, textA);
+  await enqueueNoSource(db, textA);
   const store = fakeStore();
   const llm = fakeLlm();
   let producerCalls = 0;
   // 生产者：split 领空之后，合并/入库池才把下一条活排进来
   const awaitProducers = async () => {
     producerCalls += 1;
-    enqueueNoSource(db, textB, 2);
+    await enqueueNoSource(db, textB, 2);
   };
 
   const logs = [];
@@ -202,14 +202,14 @@ test('② 第一轮领空后新入队的活，轮末补扫能领到（生产者�
 
 test('② 补扫扫不到新活就停；maxPasses 硬顶，不死等', async () => {
   const { db } = tmpDb();
-  enqueueNoSource(db, '第一条讲早上八点抄温湿度。第二条讲下午两点复核数字。');
+  await enqueueNoSource(db, '第一条讲早上八点抄温湿度。第二条讲下午两点复核数字。');
   const store = fakeStore();
   const llm = fakeLlm();
   let produced = 0;
   // 生产者每次都想再排一条：没有 maxPasses 就会永动
   const awaitProducers = async () => {
     produced += 1;
-    enqueueNoSource(db, `补扫第${produced}条正文讲别的事。再来一句收尾，凑够两段。`, produced + 10);
+    await enqueueNoSource(db, `补扫第${produced}条正文讲别的事。再来一句收尾，凑够两段。`, produced + 10);
   };
 
   const logs = [];
@@ -224,7 +224,7 @@ test('② 补扫扫不到新活就停；maxPasses 硬顶，不死等', async () 
 
   // 没有 awaitProducers 时行为与 consumeSplitOps 一致（不多扫）
   const { db: db2 } = tmpDb();
-  enqueueNoSource(db2, '第一条讲早上八点抄温湿度。第二条讲下午两点复核数字。');
+  await enqueueNoSource(db2, '第一条讲早上八点抄温湿度。第二条讲下午两点复核数字。');
   const only = await consumeSplitOpsWithRecheck({
     db: db2, store: fakeStore(), llm: fakeLlm(), limit: Infinity, maxChars: 200, textLint: false, lintReview: false,
   });
@@ -263,13 +263,13 @@ test('③ 分类计数与构造数据一致，且能和 pending_ops 的 done/dea
   });
   const llm = fakeLlm((src) => (src.startsWith('2026-11-20') ? { cuts: [GATE_S2.slice(0, 12), GATE_S3.slice(0, 12)] } : twoPartPlan(src)));
 
-  enqueue(db, 'split_item', 'm_ok', { source_id: 'm_ok', text: OK, type: 'world' }, { now: 1 });
-  enqueueNoSource(db, OK.replace('小林', '小周'));
-  enqueue(db, 'split_item', 'm_ver', { source_id: 'm_ver', text: VER_PAY, type: 'world' }, { now: 1 });
-  enqueue(db, 'split_item', 'm_dup', { source_id: 'm_dup', text: DUP, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', 'm_ok', { source_id: 'm_ok', text: OK, type: 'world' }, { now: 1 });
+  await enqueueNoSource(db, OK.replace('小林', '小周'));
+  await enqueue(db, 'split_item', 'm_ver', { source_id: 'm_ver', text: VER_PAY, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', 'm_dup', { source_id: 'm_dup', text: DUP, type: 'world' }, { now: 1 });
   // 没有 id、没有正文：终态 done，但算「跳过」，不算成功
-  enqueue(db, 'split_item', 'split:emptyop', { text: '', type: 'world' }, { now: 1 });
-  enqueue(db, 'split_item', 'm_gate', { source_id: 'm_gate', text: `${GATE_S1}${GATE_S2}${GATE_S3}`, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', 'split:emptyop', { text: '', type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', 'm_gate', { source_id: 'm_gate', text: `${GATE_S1}${GATE_S2}${GATE_S3}`, type: 'world' }, { now: 1 });
 
   const logs = [];
   const stats = await consumeSplitOps({ db, store, llm, limit: Infinity, maxChars: 200, lintReview: false, log: (line) => logs.push(line) });

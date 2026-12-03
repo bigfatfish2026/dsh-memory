@@ -6,8 +6,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from './store/sqlite-backend.js';
+import { backendTarget } from './store/backend-target.js';
+import type { BackendTarget } from './store/backend-target.js';
 import { isSessionFile, readSessionEvents, type SessionEvent } from './transcript.js';
 import type { Row } from './store/types.js';
 
@@ -93,8 +93,8 @@ export function scanSessions(sessionsRoot: string): SessionFileInfo[] {
   return out;
 }
 
-export function rowOf(db: DatabaseSync, filePath: string): Row | null {
-  return backendOf(db).queues.ingestFile(String(filePath));
+export function rowOf(target: BackendTarget, filePath: string): Promise<Row | null> {
+  return backendTarget(target).queues.ingestFile(String(filePath));
 }
 
 /**

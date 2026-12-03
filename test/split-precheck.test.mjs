@@ -120,7 +120,7 @@ test('无切点：consumeSplitOps 前置预检，tried=0、precheckSkipped=1、o
   const store = fakeStore([{ id: 'm_1', text }]);
   const llm = fakeLlm();
   const logs = [];
-  enqueue(db, 'split_item', 'm_1', { source_id: 'm_1', text, type: 'world' });
+  await enqueue(db, 'split_item', 'm_1', { source_id: 'm_1', text, type: 'world' });
 
   const stats = await consumeSplitOps({
     db, store, llm, concurrency: 2, maxChars: 200, log: (line) => logs.push(line),
@@ -151,7 +151,7 @@ test('无切点：连跑 6 轮 attempts 仍是 0、status 仍 pending，不会�
   const text = NO_CUT_TEXT;
   const store = fakeStore([{ id: 'm_loop', text }]);
   const llm = fakeLlm();
-  enqueue(db, 'split_item', 'm_loop', { source_id: 'm_loop', text, type: 'world' });
+  await enqueue(db, 'split_item', 'm_loop', { source_id: 'm_loop', text, type: 'world' });
 
   for (let round = 1; round <= 6; round += 1) {
     const stats = await consumeSplitOps({
@@ -179,7 +179,7 @@ test('有切点：照常送审，模型调用一次，precheckSkipped=0', async 
   const store = fakeStore([{ id: 'm_2', text }]);
   const llm = fakeLlm();
   const logs = [];
-  enqueue(db, 'split_item', 'm_2', { source_id: 'm_2', text, type: 'world' });
+  await enqueue(db, 'split_item', 'm_2', { source_id: 'm_2', text, type: 'world' });
 
   const stats = await consumeSplitOps({
     db, store, llm, concurrency: 1, maxChars: 200, log: (line) => logs.push(line),
@@ -194,7 +194,7 @@ test('有切点：照常送审，模型调用一次，precheckSkipped=0', async 
   db.close();
 });
 
-test('代码围栏内的换行/句号不算切点，围栏外的才算', () => {
+test('代码围栏内的换行/句号不算切点，围栏外的才算', async () => {
   const fencedOnly = [
     '把下面这段配置原样贴进配置文件再重启服务',
     '```',

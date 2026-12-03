@@ -53,7 +53,7 @@ function tmpJson(dir, name, doc) {
   return p;
 }
 
-test('dry-run 只打印，不建表也不加列', () => {
+test('dry-run 只打印，不建表也不加列', async () => {
   const { dbPath } = tmpMemoryDb();
   const lines = [];
   const out = applyPersonSchema(dbPath, { dryRun: true, logger: (l) => lines.push(l) });
@@ -69,7 +69,7 @@ test('dry-run 只打印，不建表也不加列', () => {
   assert.equal(cols.includes('scope'), false);
 });
 
-test('apply 建三表 + scope 列，二次执行幂等', () => {
+test('apply 建三表 + scope 列，二次执行幂等', async () => {
   const { dbPath } = tmpMemoryDb();
   const first = applyPersonSchema(dbPath, { logger: () => {} });
   assert.equal(first.applied, true);
@@ -90,7 +90,7 @@ test('apply 建三表 + scope 列，二次执行幂等', () => {
   assert.equal(report.ok, true);
 });
 
-test('缺 entity_surface 时 ensureScopeColumn 明确报错', () => {
+test('缺 entity_surface 时 ensureScopeColumn 明确报错', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-person-'));
   const dbPath = path.join(dir, 'm.db');
   const db = new DatabaseSync(dbPath);
@@ -99,7 +99,7 @@ test('缺 entity_surface 时 ensureScopeColumn 明确报错', () => {
   db.close();
 });
 
-test('种子四路 + 鱼鱼按 scope 分离 + 重跑幂等', () => {
+test('种子四路 + 鱼鱼按 scope 分离 + 重跑幂等', async () => {
   const { dir, dbPath } = tmpMemoryDb();
   applyPersonSchema(dbPath, { logger: () => {} });
   const db = new DatabaseSync(dbPath);
@@ -177,12 +177,12 @@ test('种子四路 + 鱼鱼按 scope 分离 + 重跑幂等', () => {
   assert.equal(second.removed.identifiers, countsFirst.person_identifiers);
 });
 
-test('缺表时种子脚本 fail-loud', () => {
+test('缺表时种子脚本 fail-loud', async () => {
   const { dbPath } = tmpMemoryDb();
   assert.throws(() => seedPersonIndex(dbPath, { logger: () => {} }), /缺表 person_identifiers/);
 });
 
-test('S6：关系两表 + 10 档 kind 种子，重跑幂等，dst_label 至少一个非空', () => {
+test('S6：关系两表 + 10 档 kind 种子，重跑幂等，dst_label 至少一个非空', async () => {
   const { dbPath } = tmpMemoryDb();
   applyPersonSchema(dbPath, { logger: () => {} });
   const q = new DatabaseSync(dbPath, { readOnly: true });
@@ -216,7 +216,7 @@ test('S6：关系两表 + 10 档 kind 种子，重跑幂等，dst_label 至少�
   db.close();
 });
 
-test('S8：person_affect 建表 / 索引 / 版本 3 / UNIQUE 幂等', () => {
+test('S8：person_affect 建表 / 索引 / 版本 3 / UNIQUE 幂等', async () => {
   const { dbPath } = tmpMemoryDb();
   applyPersonSchema(dbPath, { logger: () => {} });
   const q = new DatabaseSync(dbPath, { readOnly: true });

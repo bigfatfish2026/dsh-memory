@@ -94,7 +94,7 @@ function run(dbPath, opts = {}) {
   return backfillPersonS3(dbPath, { kb: opts.kb || '', dryRun: !!opts.dryRun, mapFile: opts.mapFile || '', statsFile: opts.statsFile || '', logger: (l) => process.stderr.write(`${l}\n`) });
 }
 
-test('P0-4 错库：dst 的 norm 与清单期望不符就拒绝，库不动', () => {
+test('P0-4 错库：dst 的 norm 与清单期望不符就拒绝，库不动', async () => {
   const { dbPath } = makeDb();
   const d = new DatabaseSync(dbPath);
   d.prepare("UPDATE entities SET norm='别人', display='别人' WHERE id=99").run();
@@ -105,7 +105,7 @@ test('P0-4 错库：dst 的 norm 与清单期望不符就拒绝，库不动', ()
   assert.equal(Number(q(dbPath, 'SELECT count(*) AS n FROM entity_merge').n), 0);
 });
 
-test('P0-4 单步失败：整批回滚，不留半截', () => {
+test('P0-4 单步失败：整批回滚，不留半截', async () => {
   const { dbPath } = makeDb();
   const d = new DatabaseSync(dbPath);
   d.exec(`CREATE TRIGGER boom BEFORE UPDATE OF status ON entities WHEN OLD.id=138
@@ -116,7 +116,7 @@ test('P0-4 单步失败：整批回滚，不留半截', () => {
   assert.equal(Number(q(dbPath, 'SELECT count(*) AS n FROM entities WHERE status=?', 'merged').n), 0);
 });
 
-test('P0-9 同团合法短名不被后缀规则硬删', () => {
+test('P0-9 同团合法短名不被后缀规则硬删', async () => {
   const { dir, dbPath } = makeDb();
   const d = new DatabaseSync(dbPath);
   d.exec(`INSERT INTO person_plays(entity_id, camp_id, role_norm, role_disp, source, confidence) VALUES
@@ -130,7 +130,7 @@ test('P0-9 同团合法短名不被后缀规则硬删', () => {
   assert.deepEqual(roles, ['小明', '明']);
 });
 
-test('P0-9 只在 kb 里作为后缀出现的碎片仍删', () => {
+test('P0-9 只在 kb 里作为后缀出现的碎片仍删', async () => {
   const { dir, dbPath } = makeDb();
   const d = new DatabaseSync(dbPath);
   d.exec(`INSERT INTO person_plays(entity_id, camp_id, role_norm, role_disp, source, confidence) VALUES
@@ -143,7 +143,7 @@ test('P0-9 只在 kb 里作为后缀出现的碎片仍删', () => {
   assert.equal(out.extra.collapsed.removed, 1);
 });
 
-test('P1 dry-run 不写默认 stats/map', () => {
+test('P1 dry-run 不写默认 stats/map', async () => {
   const { dir, dbPath } = makeDb();
   const mapFile = path.join(dir, 'map.md');
   const statsFile = path.join(dir, 'stats.json');
@@ -152,7 +152,7 @@ test('P1 dry-run 不写默认 stats/map', () => {
   assert.equal(fs.existsSync(statsFile), false);
 });
 
-test('P1 输出路径与库重合就拒绝', () => {
+test('P1 输出路径与库重合就拒绝', async () => {
   const { dbPath } = makeDb();
   const copy = `${dbPath}.copy`;
   fs.copyFileSync(dbPath, copy);
@@ -162,7 +162,7 @@ test('P1 输出路径与库重合就拒绝', () => {
   d.close();
 });
 
-test('幂等：第二跑识别已执行，不报错也不重复合', () => {
+test('幂等：第二跑识别已执行，不报错也不重复合', async () => {
   const { dbPath } = makeDb();
   const first = run(dbPath);
   assert.equal(first.applied.merged, 33);
@@ -173,7 +173,7 @@ test('幂等：第二跑识别已执行，不报错也不重复合', () => {
   assert.equal(Number(q(dbPath, 'SELECT count(*) AS n FROM person_plays').n), counts1);
 });
 
-test('P1 备份可打开且行数与备份时刻一致', () => {
+test('P1 备份可打开且行数与备份时刻一致', async () => {
   const { dbPath } = makeDb();
   const out = run(dbPath);
   assert.ok(fs.existsSync(out.backup.path));

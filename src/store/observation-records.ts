@@ -18,8 +18,10 @@
  *      在本事务里把初态改成 pending_review 并标 extra.needsModelReview，交复核链路判。
  * 默认召回剔除这类自动观察（isHiddenObservation）。
  */
-import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from './sqlite-backend.js';
+import type { BackendAsync } from './backend-async.js';
+import type { StoreDb } from './sql/types.js';
+import { backendTarget } from './backend-target.js';
+import type { BackendTarget } from './backend-target.js';
 import { buildNewRecord, commitWrite } from './records.js';
 import { assertTextLint } from './gate.js';
 import { writeCoarseEntities } from './entities.js';
@@ -139,8 +141,8 @@ function textOf(value: unknown): string {
   return String(value || '').trim();
 }
 
-function evidenceRows(d: DatabaseSync, ids: string[]): Map<string, MemoryRecord> {
-  const rows = backendOf(d).memories.findByIds(ids, ['id', 'text', 'type', 'status', 'entities']) as Array<Record<string, unknown>>;
+async function evidenceRows(backend: BackendAsync<StoreDb>, ids: string[]): Promise<Map<string, MemoryRecord>> {
+  const rows = await backend.memories.findByIds(ids, ['id', 'text', 'type', 'status', 'entities']) as Array<Record<string, unknown>>;
   const out = new Map<string, MemoryRecord>();
   for (const row of rows) {
     // memories.entities 是 JSON 文本列；这里逐行解成数组，交给 entityList 时不会再被逗号切开
@@ -190,12 +192,12 @@ function evidenceRefsOf(value: unknown): ObservationEvidenceRef[] {
  *
  * 返回需要待复核的证据；拒绝仍抛 ObservationRejectedError。
  */
-function assertEvidence(
-  d: DatabaseSync,
+async function assertEvidence(
+  backend: BackendAsync<StoreDb>,
   refs: ObservationEvidenceRef[],
   observationKeys: Set<string>,
-): Array<{ id: string; basis: EvidenceBasis }> {
-  const rows = evidenceRows(d, refs.map((ref) => ref.id));
+): Promise<Array<{ id: string; basis: EvidenceBasis }>> {
+  const rows = await evidenceRows(backend, refs.map((ref) => ref.id));
   const review: Array<{ id: string; basis: EvidenceBasis }> = [];
   const candidateKeys = [...observationKeys];
 
@@ -237,11 +239,11 @@ function assertEvidence(
 }
 
 /** 显式实体在 entities 表里的行：粗实体词典可能还没收录新实体，这里兜一层。 */
-function entityHits(d: DatabaseSync, names: string[]): CoarseHit[] {
+async function entityHits(backend: BackendAsync<StoreDb>, names: string[]): Promise<CoarseHit[]> {
   const norms = [...new Set(names.map((name) => normalizeEntity(name).norm).filter(Boolean))];
   if (!norms.length) return [];
   try {
-    const rows = backendOf(d).entities.findByNorms(norms) as Array<Record<string, unknown>>;
+    const rows = await backend.entities.findByNorms(norms) as Array<Record<string, unknown>>;
     return rows.map((row) => ({
       id: Number(row.id),
       norm: String(row.norm || ''),
@@ -254,8 +256,8 @@ function entityHits(d: DatabaseSync, names: string[]): CoarseHit[] {
 }
 
 /** 粗实体命中与显式实体行合并，按 entities.id 去重（同一条只挂一次）。 */
-function coarseHitsOf(state: StoreState, d: DatabaseSync, text: string, names: string[]): CoarseHit[] {
-  const hits = [...(state.coarseMatcher?.match(text) || []), ...entityHits(d, names)];
+async function coarseHitsOf(state: StoreState, text: string, names: string[]): Promise<CoarseHit[]> {
+  const hits = [...(state.coarseMatcher?.match(text) || []), ...await entityHits(state.backend, names)];
   const seen = new Set<number>();
   return hits.filter((hit) => {
     const id = Number(hit.id);
@@ -266,21 +268,20 @@ function coarseHitsOf(state: StoreState, d: DatabaseSync, text: string, names: s
 }
 
 /** 写 derived_from 边：唯一键 (src,dst,rel) 已存在就跳过，同事务。 */
-function writeEvidenceEdges(d: DatabaseSync, observationId: string, evidenceIds: string[], now: number): number {
-  const backend = backendOf(d);
-  if (!backend.links.hasTable()) return 0;
+async function writeEvidenceEdges(backend: BackendAsync<StoreDb>, observationId: string, evidenceIds: string[], now: number): Promise<number> {
+  if (!(await backend.links.hasTable())) return 0;
   const iso = new Date(now).toISOString();
   let n = 0;
   for (const evidenceId of evidenceIds) {
-    n += backend.links.insertEdge({ src: observationId, dst: evidenceId, rel: EVIDENCE_REL, origin: EVIDENCE_ORIGIN, ts: iso, createdTs: now });
+    n += await backend.links.insertEdge({ src: observationId, dst: evidenceId, rel: EVIDENCE_REL, origin: EVIDENCE_ORIGIN, ts: iso, createdTs: now });
   }
   return n;
 }
 
 /** 命中去重时把库里真实的边读回来（别拿这次入参冒充）。 */
-export function observationEvidence(db: DatabaseSync | null | undefined, observationId: string): string[] {
-  if (!db) return [];
-  return backendOf(db).links.evidenceOf(observationId);
+export async function observationEvidence(target: BackendTarget | null | undefined, observationId: string): Promise<string[]> {
+  if (!target) return [];
+  return backendTarget(target).links.evidenceOf(observationId);
 }
 
 /**
@@ -290,10 +291,10 @@ export function observationEvidence(db: DatabaseSync | null | undefined, observa
  * 同库同事务写入、同库任何进程读到的是同一个数；state 文件跟着 cwd 走，
  * 多实例/换工作目录会各写一份，版本会分裂。读失败（老库没 meta）返回 0。
  */
-export function observationEpoch(db: DatabaseSync | null | undefined): number {
-  if (!db) return 0;
+export async function observationEpoch(target: BackendTarget | null | undefined): Promise<number> {
+  if (!target) return 0;
   try {
-    const value = backendOf(db).meta.value(OBSERVATION_EPOCH_KEY);
+    const value = await backendTarget(target).meta.value(OBSERVATION_EPOCH_KEY);
     const n = Number(value);
     return Number.isFinite(n) ? Math.trunc(n) : 0;
   } catch {
@@ -302,10 +303,10 @@ export function observationEpoch(db: DatabaseSync | null | undefined): number {
 }
 
 /** 观察写入时在写事务里 +1；meta 缺表/写失败只吞掉（不能挡观察落库），返回 0 表示没记上。 */
-export function bumpObservationEpoch(d: DatabaseSync): number {
+export async function bumpObservationEpoch(target: BackendTarget): Promise<number> {
   try {
-    const next = observationEpoch(d) + 1;
-    backendOf(d).meta.set(OBSERVATION_EPOCH_KEY, String(next));
+    const next = await observationEpoch(target) + 1;
+    await backendTarget(target).meta.set(OBSERVATION_EPOCH_KEY, String(next));
     return next;
   } catch {
     return 0;
@@ -350,7 +351,7 @@ export async function saveObservation(
 
   // lint 在 embed 之前：不合格的正文不花 embedding 的钱（口径同 saveMemory）
   if (!opts.skipLint) {
-    assertTextLint(state, 'save', text, input.source || 'sleep:observe', opts.lintReview ?? null);
+    await assertTextLint(state, 'save', text, input.source || 'sleep:observe', opts.lintReview ?? null);
   }
 
   const observationKeys = new Set(entityKeysOf(entities));
@@ -363,7 +364,7 @@ export async function saveObservation(
       created: false,
       text: String(duplicate.text),
       entities: entityList(duplicate.entities),
-      evidenceIds: observationEvidence(state.connect(), duplicate.id),
+      evidenceIds: await observationEvidence(state.backend, duplicate.id),
       replaced: null,
       rowSeq: state.rowSeqById.get(duplicate.id) ?? null,
       status: String(duplicate.status || OBSERVATION_INITIAL_STATUS),
@@ -373,11 +374,10 @@ export async function saveObservation(
 
   const [vec] = await state.embedTexts([text]);
   if (!vec || !vec.length) throw new Error('embedding returned empty vector');
-  if (state.dim === 0) state.dim = vec.length;
+  if (state.dim === 0) state.dim = state.backend.vectors.dim || vec.length;
   if (vec.length !== state.dim) throw new Error(`dimension mismatch: got ${vec.length}, expected ${state.dim}`);
 
-  const d = state.connect();
-  const coarseHits = coarseHitsOf(state, d, text, entities);
+  const coarseHits = await coarseHitsOf(state, text, entities);
   const now = Date.now();
   const record = buildNewRecord({
     trimmed: text,
@@ -426,10 +426,10 @@ export async function saveObservation(
 
   const rowSeq = await commitWrite(state, {
     action: 'observation_save',
-    work: async (tx) => {
+    work: async () => {
       // ① 证据校验：任何一条不合格整笔拒绝，此时还没有任何写。
       //    歧义绑定不拒：下面把观察初态改成 pending_review，交复核链路判。
-      reviewEvidence = assertEvidence(tx, evidenceRefs, observationKeys);
+      reviewEvidence = await assertEvidence(state.backend, evidenceRefs, observationKeys);
       if (reviewEvidence.length) {
         record.status = OBSERVATION_PENDING_REVIEW_STATUS;
         record.needsModelReview = true;
@@ -443,18 +443,20 @@ export async function saveObservation(
       // ③ 观察行：rowSeq / 粗挂载 / 向量，副作用与 saveMemory 的新条路径同口径
       const seq = await allocRowSeq(state);
       await upsertRow(state, record, seq);
-      writeCoarseEntities(state, tx, record.id, coarseHits, record.ts);
-      state.vecDb!.insert(record.id, Float32Array.from(vec));
+      await writeCoarseEntities(state, record.id, coarseHits, record.ts);
+      const vector = Float32Array.from(vec);
+      await state.backend.vectors.insert(record.id, vector);
+      state.vecIndex.set(record.id, vector);
 
       // ④ 证据边：同事务，唯一键天然幂等
-      writeEvidenceEdges(tx, record.id, evidenceIds, now);
+      await writeEvidenceEdges(state.backend, record.id, evidenceIds, now);
 
       // ⑤ 观察版本号 +1：prefill 注入缓存按它失效（同一笔事务，读侧不会看到「观察已写、版本没涨」）
-      bumpObservationEpoch(tx);
+      await bumpObservationEpoch(state.backend);
 
       // ⑥ 默认不登记 observe_task：观察不是证据，登记只会自己触发自己。
       //    调用方显式要（例如以后按实体做「观察已刷新」通知）才登记，缺表时静默跳过。
-      if (opts.enqueueObserve) notifyEntityNamesChanged(tx, state.cfg, entities, 'observation');
+      if (opts.enqueueObserve) await notifyEntityNamesChanged(state.backend, state.cfg, entities, 'observation');
       return seq;
     },
     nextMetas,

@@ -52,7 +52,7 @@ function snapshot(dbPath) {
   }
 }
 
-test('迁移：老 CHECK 补上 merge_op，行原样保留，memories 一个字节不动', () => {
+test('迁移：老 CHECK 补上 merge_op，行原样保留，memories 一个字节不动', async () => {
   const { dbPath } = oldDb();
   const before = snapshot(dbPath);
   assert.deepEqual(missingKinds(dbPath).missing, ['merge_op']);
@@ -70,7 +70,7 @@ test('迁移：老 CHECK 补上 merge_op，行原样保留，memories 一个字�
   db.close();
 });
 
-test('迁移幂等：第二次跑不重建，返回 migrated=false', () => {
+test('迁移幂等：第二次跑不重建，返回 migrated=false', async () => {
   const { dbPath } = oldDb();
   migrateKinds(dbPath, { logger: () => {} });
   const second = migrateKinds(dbPath, { logger: () => {} });
@@ -78,7 +78,7 @@ test('迁移幂等：第二次跑不重建，返回 migrated=false', () => {
   assert.equal(verifyKinds(dbPath).missing.length, 0);
 });
 
-test('KINDS 与 CHECK 完整覆盖 5 个 kind', () => {
+test('KINDS 与 CHECK 完整覆盖 5 个 kind', async () => {
   const { dbPath } = oldDb();
   migrateKinds(dbPath, { logger: () => {} });
   const report = verifyKinds(dbPath);

@@ -20,6 +20,9 @@ import { consumeSplitOps } from '../lib/pipeline-split.js';
 import { hasMemoryLinkTable, writeSupersedesLink } from '../lib/memory-link.js';
 import { enqueue } from '../lib/ingest-index.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -29,7 +32,7 @@ const MEMORY_DDL = `CREATE TABLE memories (
 );`;
 
 /** 真 store + 真 curate 三表（memory_link 一定要在，不然测的就是「表不在」那条路）。 */
-function makeEnv({ withCurateSchema = true } = {}) {
+async function makeEnv({ withCurateSchema = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-link-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -55,7 +58,7 @@ function makeEnv({ withCurateSchema = true } = {}) {
     pipeline: { textLint: false, writeGate: false },
     logger: { info() {}, warn() {} },
   };
-  return { store: createStore(cfg), dbPath, dir };
+  return { store: await readyStore(cfg), dbPath, dir };
 }
 
 function readRows(dbPath, sql, ...params) {
@@ -89,14 +92,14 @@ const SOURCE = '2026-11-20 早上八点，小林把机房的温湿度抄进值�
 async function splitOnce(env) {
   const db = env.store.db();
   const src = await env.store.save(SOURCE, [], 'test', { type: 'world', validFrom: '2026-11-01' });
-  enqueue(db, 'split_item', String(src.id), { source_id: src.id, text: SOURCE, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', String(src.id), { source_id: src.id, text: SOURCE, type: 'world' }, { now: 1 });
   const logs = [];
   const stats = await consumeSplitOps({ db, store: env.store, llm: fakeLlm(), limit: 5, maxChars: 200, lintReview: false, log: (line) => logs.push(line) });
   return { db, srcId: String(src.id), stats, logs };
 }
 
 test('① 拆分归档写 curate 边：每条子段一条 child→原条', async () => {
-  const env = makeEnv();
+  const env = await makeEnv();
   const { db, srcId, stats, logs } = await splitOnce(env);
   db.close();
 
@@ -116,7 +119,7 @@ test('① 拆分归档写 curate 边：每条子段一条 child→原条', async
 });
 
 test('② 同一条边重复写幂等：edge_exists，唯一键只留一行', async () => {
-  const env = makeEnv();
+  const env = await makeEnv();
   const db = env.store.db();
   const { srcId } = await splitOnce(env);
   const children = readRows(env.dbPath, 'SELECT id FROM memories WHERE source = ? ORDER BY id', `sleep:split:${srcId}`).map((r) => String(r.id));
@@ -137,7 +140,7 @@ test('② 同一条边重复写幂等：edge_exists，唯一键只留一行', as
 });
 
 test('③ 与 queue 边不冲突：queue 能顶掉拆分写的 curate 边，反过来 curate 顶不动 queue', async () => {
-  const env = makeEnv();
+  const env = await makeEnv();
   const db = env.store.db();
   const { srcId } = await splitOnce(env);
   const children = readRows(env.dbPath, 'SELECT id FROM memories WHERE source = ? ORDER BY id', `sleep:split:${srcId}`).map((r) => String(r.id));
@@ -171,7 +174,7 @@ test('③ 与 queue 边不冲突：queue 能顶掉拆分写的 curate 边，反�
 });
 
 test('④ 老库没有 memory_link 表：拆分照常落库，只提醒一次', async () => {
-  const env = makeEnv({ withCurateSchema: false });
+  const env = await makeEnv({ withCurateSchema: false });
   const db = env.store.db();
   assert.equal(hasMemoryLinkTable(db), false);
   const { stats, logs } = await splitOnce(env);
@@ -183,7 +186,7 @@ test('④ 老库没有 memory_link 表：拆分照常落库，只提醒一次', 
 });
 
 test('⑤ 归档失败回滚本批 curate 边；重试成功后才留边', async () => {
-  const env = makeEnv();
+  const env = await makeEnv();
   const db = env.store.db();
   const orig = env.store.archive.bind(env.store);
   let archiveFails = 1;
@@ -197,7 +200,7 @@ test('⑤ 归档失败回滚本批 curate 边；重试成功后才留边', async
   };
   const src = await env.store.save(SOURCE, [], 'test', { type: 'world', validFrom: '2026-11-01' });
   const srcId = String(src.id);
-  enqueue(db, 'split_item', srcId, { source_id: src.id, text: SOURCE, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', srcId, { source_id: src.id, text: SOURCE, type: 'world' }, { now: 1 });
 
   const logs = [];
   const first = await consumeSplitOps({ db, store: env.store, llm: fakeLlm(), limit: 5, maxChars: 200, lintReview: false, log: (line) => logs.push(line) });

@@ -14,8 +14,10 @@
  * 本模块只读三表 + entities 的 display/status；写名字行走 recordName（调用方决定要不要补）。
  * 不做的事：不新建实体（那是 entity-worker 的 upsertEntity），不改 norm 归一化链。
  */
-import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from './store/sqlite-backend.js';
+import type { BackendAsync } from './store/backend-async.js';
+import type { StoreDb } from './store/sql/types.js';
+import { backendTarget } from './store/backend-target.js';
+import type { BackendTarget } from './store/backend-target.js';
 import { normalizeEntity } from './shared/entity-normalize.js';
 
 /** 解析路径：命中硬键 / 命中软名 / 由饰演角色反查演员 / 歧义 / 没命中。 */
@@ -131,8 +133,8 @@ export interface PersonProfile {
 }
 
 /** 人物索引版本：任一键变了就重读三表。 */
-export function personIndexVersion(db: DatabaseSync): string | null {
-  return backendOf(db).people.indexVersion();
+export function personIndexVersion(target: BackendTarget): Promise<string | null> {
+  return backendTarget(target).people.indexVersion();
 }
 
 /** scope 归一：空 / 非字符串一律当 global（工具无会话时的默认）。 */
@@ -167,28 +169,27 @@ function uniqueIds(rows: Array<{ entityId: number | null }>): number[] {
  * 人物索引与解析器。每库一个实例（personResolverOf 的 WeakMap），跟 entityGraphOf 同一生命周期。
  */
 export class PersonResolver {
-  #db: DatabaseSync;
+  #backend: BackendAsync<StoreDb>;
 
   #index: PersonIndex | null = null;
 
-  constructor(db: DatabaseSync) {
-    this.#db = db;
+  constructor(target: BackendTarget) {
+    this.#backend = backendTarget(target);
   }
 
-  get db(): DatabaseSync {
-    return this.#db;
+  get backend(): BackendAsync<StoreDb> {
+    return this.#backend;
   }
 
   /** 读三表进缓存；版本没变直接复用。 @returns null = 三表不在 */
-  loadIndex({ force = false }: { force?: boolean } = {}): PersonIndex | null {
-    const version = this.#version();
+  async loadIndex({ force = false }: { force?: boolean } = {}): Promise<PersonIndex | null> {
+    const version = await this.#version();
     if (version === null) {
       this.#index = null;
       return null;
     }
     const cached = this.#index;
     if (!force && cached && cached.version === version) return cached;
-    const db = this.#db;
     const index: PersonIndex = {
       version,
       namesByScope: new Map(),
@@ -202,11 +203,11 @@ export class PersonResolver {
     };
     // 合并链：名字/硬键/饰演落在 merged 实体上时沿链找活终点（审计 P0-8）。
     // 老库没有 entity_merge 就当作「墓碑一律待审」，不硬猜。
-    const people = backendOf(db).people;
+    const people = this.#backend.people;
     const mergeTo = new Map<number, number>();
-    for (const r of people.mergePairs()) mergeTo.set(r.src, r.dst);
+    for (const r of await people.mergePairs()) mergeTo.set(r.src, r.dst);
     /** 实体 id + 已知状态 → 活终点；墓碑沿受验证合并链，链断/悬空返回 null（按待审处理）。 */
-    const liveOf = (entityId: number, status: string | null): number | null => {
+    const liveOf = async (entityId: number, status: string | null): Promise<number | null> => {
       let cur = entityId;
       let st = status;
       for (let hops = 0; hops < 16; hops += 1) {
@@ -215,13 +216,13 @@ export class PersonResolver {
         const next = mergeTo.get(cur);
         if (!next || next === cur) return null;
         cur = next;
-        st = people.entityStatus(cur);
+        st = await people.entityStatus(cur);
         if (st === null) return null;
       }
       return null;
     };
     // 只收活实体；pending 名（entity_id 为空）照收，悬空非 NULL 也收但 entityId 置空按待审算。
-    const nameRows = people.nameRows() as Array<Record<string, unknown>>;
+    const nameRows = await people.nameRows() as Array<Record<string, unknown>>;
     for (const r of nameRows) {
       const rawId = r.entity_id === null || r.entity_id === undefined ? null : Number(r.entity_id);
       const rawStatus = r.entity_status === null || r.entity_status === undefined ? null : String(r.entity_status);
@@ -229,7 +230,7 @@ export class PersonResolver {
       let entityId: number | null = null;
       if (rawId !== null && rawStatus !== null) {
         // 悬空非 NULL（实体行不在）entityId 保持 null：既不当命中，也不当 pending NULL 复用旧缓存键
-        entityId = liveOf(rawId, rawStatus);
+        entityId = await liveOf(rawId, rawStatus);
         if (entityId === null) continue;
       }
       const row: NameRow = {
@@ -247,11 +248,11 @@ export class PersonResolver {
       push(index.namesByNorm, row.norm, row);
       if (row.entityId !== null) push(index.namesByEntity, row.entityId, row);
     }
-    const identRows = people.identifierRows() as Array<Record<string, unknown>>;
+    const identRows = await people.identifierRows() as Array<Record<string, unknown>>;
     for (const r of identRows) {
       const status = r.entity_status === null || r.entity_status === undefined ? null : String(r.entity_status);
       if (status === null) continue; // 悬空非 NULL 的硬键不当命中
-      const entityId = liveOf(Number(r.entity_id), status);
+      const entityId = await liveOf(Number(r.entity_id), status);
       if (entityId === null) continue;
       const row: IdentifierRow = {
         entityId,
@@ -264,11 +265,11 @@ export class PersonResolver {
       index.identifiers.set(`${row.namespace}|${row.scope}|${row.key}`, row);
       push(index.identifiersByKey, String(row.key).toUpperCase(), row);
     }
-    const playRows = people.playRows() as Array<Record<string, unknown>>;
+    const playRows = await people.playRows() as Array<Record<string, unknown>>;
     for (const r of playRows) {
       const status = r.entity_status === null || r.entity_status === undefined ? null : String(r.entity_status);
       if (status === null) continue; // 饰演指向不存在实体：跳过
-      const entityId = liveOf(Number(r.entity_id), status);
+      const entityId = await liveOf(Number(r.entity_id), status);
       if (entityId === null) continue; // 墓碑链断：不把墓碑 id 当演员返回
       const play: PlayRow = {
         entityId,
@@ -284,7 +285,7 @@ export class PersonResolver {
     // 写法池：未命中时给近似 top3（沿 person_names.display 与 entity_surface.surface 两路）。
     // 只留指向活实体的行；老库没有这张表就空着，不影响解析。
     try {
-      const surfaceRows = people.surfaceRowsWithStatus() as Array<Record<string, unknown>>;
+      const surfaceRows = await people.surfaceRowsWithStatus() as Array<Record<string, unknown>>;
       for (const r of surfaceRows) {
         if (String(r.entity_status ?? 'active') !== 'active') continue;
         index.surfaces.push({
@@ -302,8 +303,8 @@ export class PersonResolver {
   }
 
   /** 版本串；三表没建按「没有人物索引」处理。 */
-  #version(): string | null {
-    return backendOf(this.#db).people.indexVersion();
+  #version(): Promise<string | null> {
+    return this.#backend.people.indexVersion();
   }
 
   /** 硬键命中：群 openid → 私聊 openid → 跑团玩家名。 */
@@ -384,7 +385,7 @@ export class PersonResolver {
    * 解析一个写法。优先级照稿 §4.4：
    * 硬键 → scope 内唯一 → global 唯一 → 全局同一实体 → 同名多实体打分（差 0.2 才采信）。
    */
-  resolve(name: unknown, scope?: unknown, hints: ResolveHints = {}): ResolveResult {
+  async resolve(name: unknown, scope?: unknown, hints: ResolveHints = {}): Promise<ResolveResult> {
     const raw = String(name ?? '').trim();
     const norm = normalizeEntity(raw).norm;
     const sc = normalizeScope(scope);
@@ -392,18 +393,18 @@ export class PersonResolver {
       name: raw, norm, scope: sc, entityId: null, path: 'none', confidence: 0, candidates: [], needsConfirm: false, reason: '',
     };
     if (!norm) return { ...base, reason: 'empty' };
-    const index = this.loadIndex();
+    const index = await this.loadIndex();
     if (!index) return { ...base, reason: 'no_person_tables' };
     return this.#resolveWith(index, raw, norm, sc, hints);
   }
 
   /** 取一份索引快照给批量调用方（夜间重算待审名字）；null = 三表不在。 */
-  indexSnapshot(): PersonIndex | null {
+  indexSnapshot(): Promise<PersonIndex | null> {
     return this.loadIndex();
   }
 
   /** 用给定快照解析一条：不查版本、不重载整表，批量重算用。 */
-  resolveWithIndex(index: PersonIndex, name: unknown, scope?: unknown, hints: ResolveHints = {}): ResolveResult {
+  async resolveWithIndex(index: PersonIndex, name: unknown, scope?: unknown, hints: ResolveHints = {}): Promise<ResolveResult> {
     const raw = String(name ?? '').trim();
     const norm = normalizeEntity(raw).norm;
     const sc = normalizeScope(scope);
@@ -418,7 +419,7 @@ export class PersonResolver {
    * 给定索引快照解析。夜间待审名字要逐条重算，不能每条都查版本重载整表，
    * 所以主体逻辑放在这里，公开入口只负责取快照。
    */
-  #resolveWith(index: PersonIndex, raw: string, norm: string, sc: string, hints: ResolveHints): ResolveResult {
+  async #resolveWith(index: PersonIndex, raw: string, norm: string, sc: string, hints: ResolveHints): Promise<ResolveResult> {
     const base: ResolveResult = {
       name: raw, norm, scope: sc, entityId: null, path: 'none', confidence: 0, candidates: [], needsConfirm: false, reason: '',
     };
@@ -430,7 +431,7 @@ export class PersonResolver {
         entityId: hard.row.entityId,
         path: 'hit_identifier',
         confidence: hard.row.confidence,
-        candidates: [this.#candidate(hard.row.entityId, this.#displayOf(hard.row.entityId), hard.row.scope, hard.row.namespace, hard.row.confidence)],
+        candidates: [this.#candidate(hard.row.entityId, await this.#displayOf(hard.row.entityId), hard.row.scope, hard.row.namespace, hard.row.confidence)],
         reason: `hit identifier ${hard.how}`,
       };
     }
@@ -481,7 +482,7 @@ export class PersonResolver {
     if (!rows.length) {
       // 角色名不当别名（稿 §11），但「输入角色名反出演员」要通（稿 §6 反向）。
       // 只在人名一个都没命中时才走这步，不抢人名的优先级。
-      const byRole = this.#roleHit(index, norm, sc, hints);
+      const byRole = await this.#roleHit(index, norm, sc, hints);
       if (byRole) return byRole;
       // 一个都没中：给近似 top3（稿 §6 whois 口径）。只做字面比对，不上向量。
       return {
@@ -547,7 +548,7 @@ export class PersonResolver {
    * 唯一演员 → hit_role（置信 0.8，speaker 级证据）；同团同名角色多个演员 → 按场合打分，
    * 差 0.2 才采信，否则 ambiguous。角色名只在这里用，不进 person_names。
    */
-  #roleHit(index: PersonIndex, norm: string, scope: string, hints: ResolveHints): ResolveResult | null {
+  async #roleHit(index: PersonIndex, norm: string, scope: string, hints: ResolveHints): Promise<ResolveResult | null> {
     const plays = index.playsByRole.get(norm) || [];
     if (!plays.length) return null;
     const base: ResolveResult = {
@@ -562,9 +563,9 @@ export class PersonResolver {
       if (!slot || score > slot.score) byEntity.set(p.entityId, { score, play: p });
     }
     const ranked = [...byEntity.entries()].sort((a, b) => b[1].score - a[1].score || a[0] - b[0]);
-    const candidates = ranked.map(([entityId, slot]) => this.#candidate(
-      entityId, this.#displayOf(entityId), slot.play.campId ? `c:${slot.play.campId}` : '', 'role', slot.play.confidence,
-    ));
+    const candidates = await Promise.all(ranked.map(async ([entityId, slot]) => this.#candidate(
+      entityId, await this.#displayOf(entityId), slot.play.campId ? `c:${slot.play.campId}` : '', 'role', slot.play.confidence,
+    )));
     const top = ranked[0];
     const second = ranked[1];
     if (top && (!second || top[1].score - second[1].score >= 0.2)) {
@@ -581,25 +582,25 @@ export class PersonResolver {
   }
 
   /** 实体本名（entities.display），取不到就给空串。 */
-  #displayOf(entityId: number): string {
+  async #displayOf(entityId: number): Promise<string> {
     try {
-      return String(backendOf(this.#db).people.entityBrief(Number(entityId))?.display ?? '');
+      return String((await this.#backend.people.entityBrief(Number(entityId)))?.display ?? '');
     } catch {
       return '';
     }
   }
 
   /** 按名字/标识符反查实体 id 集（召回那一路用；歧义时全部候选都带上）。 */
-  entityIdsForQuery(query: unknown): number[] {
+  async entityIdsForQuery(query: unknown): Promise<number[]> {
     const raw = String(query ?? '').trim();
     if (!raw) return [];
-    const index = this.loadIndex();
+    const index = await this.loadIndex();
     if (!index) return [];
     const out = new Set<number>();
     const norm = normalizeEntity(raw).norm;
     if (norm) {
       for (const row of index.namesByNorm.get(norm) || []) if (row.entityId !== null) out.add(row.entityId);
-      const scoped = this.resolve(raw, 'global').entityId;
+      const scoped = (await this.resolve(raw, 'global')).entityId;
       if (scoped !== null) out.add(scoped);
     }
     for (const key of openidCandidates(raw)) {
@@ -609,23 +610,23 @@ export class PersonResolver {
   }
 
   /** 一批实体的相关记忆 id（memory_entity 反查）。 */
-  memoryIdsOf(entityIds: number[]): string[] {
+  async memoryIdsOf(entityIds: number[]): Promise<string[]> {
     const ids = [...new Set(entityIds.map(Number).filter((n) => Number.isFinite(n)))];
     if (!ids.length) return [];
     try {
-      return backendOf(this.#db).people.memoryIdsOfEntities(ids);
+      return await this.#backend.people.memoryIdsOfEntities(ids);
     } catch {
       return [];
     }
   }
 
   /** 一个人物的完整档案；实体不存在返回 null。 */
-  profile(entityId: number): PersonProfile | null {
-    const index = this.loadIndex();
+  async profile(entityId: number): Promise<PersonProfile | null> {
+    const index = await this.loadIndex();
     if (!index) return null;
     let row: Record<string, unknown> | undefined;
     try {
-      row = backendOf(this.#db).people.entityBrief(Number(entityId));
+      row = await this.#backend.people.entityBrief(Number(entityId));
     } catch {
       row = undefined;
     }
@@ -640,7 +641,7 @@ export class PersonResolver {
       .map((p) => ({ campId: p.campId, role: p.roleDisp, roleNorm: p.roleNorm, source: p.source, confidence: p.confidence }));
     let memCount = 0;
     try {
-      memCount = backendOf(this.#db).people.memCounts([Number(entityId)]).get(Number(entityId)) || 0;
+      memCount = (await this.#backend.people.memCounts([Number(entityId)])).get(Number(entityId)) || 0;
     } catch {
       memCount = 0;
     }
@@ -658,9 +659,9 @@ export class PersonResolver {
   }
 
   /** 候选的挂载数（工具列候选时才查，不进 resolve 热路径）。 */
-  memCounts(entityIds: Array<number | null>): Map<number, number> {
+  memCounts(entityIds: Array<number | null>): Promise<Map<number, number>> {
     const ids = [...new Set(entityIds.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)))];
-    return backendOf(this.#db).people.memCounts(ids);
+    return this.#backend.people.memCounts(ids);
   }
 
   /**
@@ -668,37 +669,37 @@ export class PersonResolver {
    * 稿 §4.2 故意不给 person_names 加唯一约束，所以查重在这里做。
    * @returns 'inserted' | 'exists' | 'skipped'
    */
-  recordName({ entityId, scope, display, kind, evidence = '', confidence = 0.5 }: {
+  async recordName({ entityId, scope, display, kind, evidence = '', confidence = 0.5 }: {
     entityId: number | null;
     scope: string;
     display: string;
     kind: string;
     evidence?: string;
     confidence?: number;
-  }): 'inserted' | 'exists' | 'skipped' {
+  }): Promise<'inserted' | 'exists' | 'skipped'> {
     const norm = normalizeEntity(display).norm;
     if (!norm) return 'skipped';
-    return backendOf(this.#db).people.recordName({
+    return this.#backend.people.recordName({
       entityId, scope: normalizeScope(scope), norm, display: String(display), kind,
       evidence, confidence,
     });
   }
 
   /** 解析并（可选）把这次写法记进 person_names；解析失败也落待审行（稿 §4.4-7）。 */
-  resolveAndRecord(name: unknown, scope: unknown, hints: ResolveHints = {}, { record = true }: { record?: boolean } = {}): ResolveResult {
-    const r = this.resolve(name, scope, hints);
+  async resolveAndRecord(name: unknown, scope: unknown, hints: ResolveHints = {}, { record = true }: { record?: boolean } = {}): Promise<ResolveResult> {
+    const r = await this.resolve(name, scope, hints);
     if (record && r.norm) {
       if (r.entityId !== null && r.path === 'hit_name') {
         if (r.needsConfirm) {
           // 跨域猜出来的名字保持待审：可查询候选 ≠ 可持久化身份（审计 P0-6）。
           // 旧实现会补一条本场合的 0.6 alias，下一次查询就变成「本场合精确命中」，猜测被洗成事实。
-          this.recordName({ entityId: null, scope: normalizeScope(scope), display: r.name, kind: 'epithet', evidence: `needs_confirm ${r.reason}`, confidence: r.confidence });
+          await this.recordName({ entityId: null, scope: normalizeScope(scope), display: r.name, kind: 'epithet', evidence: `needs_confirm ${r.reason}`, confidence: r.confidence });
         } else if (!r.reason.startsWith('hit name in scope') && !r.reason.startsWith('hit global')) {
           // 命中软名的写法不用重复记（已有行）；只有「跨 scope 唯一命中」那种才补一条本场合的软名
-          this.recordName({ entityId: r.entityId, scope: normalizeScope(scope), display: r.name, kind: 'alias', evidence: r.reason, confidence: 0.6 });
+          await this.recordName({ entityId: r.entityId, scope: normalizeScope(scope), display: r.name, kind: 'alias', evidence: r.reason, confidence: 0.6 });
         }
       } else if (r.entityId === null) {
-        this.recordName({ entityId: null, scope: normalizeScope(scope), display: r.name, kind: 'epithet', evidence: r.reason, confidence: 0.4 });
+        await this.recordName({ entityId: null, scope: normalizeScope(scope), display: r.name, kind: 'epithet', evidence: r.reason, confidence: 0.4 });
       }
     }
     return r;
@@ -754,23 +755,24 @@ export function nearBasisOf(a: string, b: string): { basis: NearBasis; score: nu
 }
 
 /** 每库一个解析器：缓存跟连接同一生命周期（照 entityGraphOf 的 WeakMap 注册表）。 */
-const RESOLVERS = new WeakMap<DatabaseSync, PersonResolver>();
+const RESOLVERS = new WeakMap<object, PersonResolver>();
 
-export function personResolverOf(db: DatabaseSync): PersonResolver {
-  let r = RESOLVERS.get(db);
+export function personResolverOf(target: BackendTarget): PersonResolver {
+  const key = target as object;
+  let r = RESOLVERS.get(key);
   if (!r) {
-    r = new PersonResolver(db);
-    RESOLVERS.set(db, r);
+    r = new PersonResolver(target);
+    RESOLVERS.set(key, r);
   }
   return r;
 }
 
 /** 顶层便捷入口：resolve(name, scope, hints)。 */
-export function resolvePerson(db: DatabaseSync, name: unknown, scope?: unknown, hints: ResolveHints = {}): ResolveResult {
-  return personResolverOf(db).resolve(name, scope, hints);
+export function resolvePerson(target: BackendTarget, name: unknown, scope?: unknown, hints: ResolveHints = {}): Promise<ResolveResult> {
+  return personResolverOf(target).resolve(name, scope, hints);
 }
 
 /** 顶层便捷入口：实体 id 反查记忆 id。 */
-export function personMemoryIds(db: DatabaseSync, entityIds: number[]): string[] {
-  return personResolverOf(db).memoryIdsOf(entityIds);
+export function personMemoryIds(target: BackendTarget, entityIds: number[]): Promise<string[]> {
+  return personResolverOf(target).memoryIdsOf(entityIds);
 }

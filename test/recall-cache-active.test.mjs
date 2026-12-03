@@ -17,6 +17,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { createStore } from '../lib/store.js';
 import { openMemVectors } from '../lib/memvec.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -30,7 +33,7 @@ const QUERY = 'ZQ 阴天出门带伞吗';
 /** 4 维单位向量：第一维就是余弦（[c, sqrt(1-c²), 0, 0] 与 [1,0,0,0] 的夹角余弦 = c）。 */
 const vecOf = (cos) => [cos, Math.sqrt(Math.max(0, 1 - cos * cos)), 0, 0];
 
-function makeStore(seedRows) {
+async function makeStore(seedRows) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-recall-cache-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -60,7 +63,7 @@ function makeStore(seedRows) {
     logger: { info() {}, warn() {} },
     pipeline: { writeGate: false, textLint: false },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   return { store, db, dbPath, dir, cfg };
 }
 
@@ -71,7 +74,7 @@ const SEEDS = [
 ];
 
 test('分词按记录对象缓存；update 只重分那一条，df 缓存随写事务失效', async () => {
-  const { store } = makeStore(SEEDS);
+  const { store } = await makeStore(SEEDS);
 
   await store.recall(QUERY, 8);
   const first = store.recallCacheStats();
@@ -98,7 +101,7 @@ test('分词按记录对象缓存；update 只重分那一条，df 缓存随写�
 });
 
 test('recall 仍然按老口径召回：active 在前、archived 当影子留最后', async () => {
-  const { store } = makeStore(SEEDS);
+  const { store } = await makeStore(SEEDS);
   const results = await store.recall(QUERY, 8);
   assert.equal(results.length, 3);
   assert.equal(results[0].status, 'active');
@@ -106,19 +109,19 @@ test('recall 仍然按老口径召回：active 在前、archived 当影子留最
   assert.equal(results.at(-1).score, 0.95, '影子的余弦还在（没被 active 过滤掉）');
 });
 
-test('memvec.knn allow 白名单：只回允许的 id，按白名单内条数翻页凑数', () => {
-  const { db, dbPath } = makeStore(SEEDS);
+test('memvec.knn allow 白名单：只回允许的 id，按白名单内条数翻页凑数', async () => {
+  const { db, dbPath } = await makeStore(SEEDS);
   db.close();
   const vec = openMemVectors({ dbPath });
   const q = new Float32Array([1, 0, 0, 0]);
 
-  const all = vec.knn(q, 10);
+  const all = await vec.knn(q, 10);
   assert.equal(all.length, 3, '不带白名单还是全量');
-  const onlyActive = vec.knn(q, 10, { allow: ['m_act1', 'm_act2'] });
+  const onlyActive = await vec.knn(q, 10, { allow: ['m_act1', 'm_act2'] });
   assert.deepEqual(onlyActive.map((h) => h.id).sort(), ['m_act1', 'm_act2'], '只回白名单里的');
-  const limited = vec.knn(q, 1, { allow: ['m_act1', 'm_act2'] });
+  const limited = await vec.knn(q, 1, { allow: ['m_act1', 'm_act2'] });
   assert.equal(limited.length, 1, 'k 小于白名单条数时按 k 截断');
   assert.equal(limited[0].id, 'm_act1', '按相似度取最靠前的那条');
-  assert.deepEqual(vec.knn(q, 5, { allow: [] }), [], '空白名单直接空结果，不查库');
-  vec.close();
+  assert.deepEqual(await vec.knn(q, 5, { allow: [] }), [], '空白名单直接空结果，不查库');
+  await vec.close();
 });

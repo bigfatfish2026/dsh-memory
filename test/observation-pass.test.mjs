@@ -28,6 +28,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { applyCurateSchema } from '../scripts/apply-curate-schema.mjs';
 import { applyObserveSchema } from '../scripts/apply-observe-schema.mjs';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -68,7 +71,7 @@ INSERT INTO meta(key, value) VALUES ('dim', '4');
 `;
 
 /** 临时库 + 真 store；observe 段直接给 pass 与写侧读。 */
-function makeStore(observe) {
+async function makeStore(observe) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-observation-pass-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -96,7 +99,7 @@ function makeStore(observe) {
     sleepTools: false,
     observe,
   };
-  return { store: createStore(cfg), cfg, dir, dbPath };
+  return { store: await readyStore(cfg), cfg, dir, dbPath };
 }
 
 /** 假 llm.stream：按需要返回一段 JSON 文本或抛错；onStream 可在模型跑期间动手脚。 */
@@ -167,9 +170,9 @@ function baseDeps({ store, cfg, logs, model, owner = 'test:1:1' }) {
 }
 
 test('enabled=false：不 claim、不调模型、队列一行不动', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
   const logs = [];
   const { model, calls } = fakeModel(store, cfg, logs, {
     reply: opsJson([{ op: 'create', text: '不该落库的观察', evidence: [a.id, b.id], confidence: 0.8 }]),
@@ -186,10 +189,10 @@ test('enabled=false：不 claim、不调模型、队列一行不动', async () =
 });
 
 test('dryRun：照跑模型、出计量；任务仍 pending、无新观察、无证据边', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   cfg.observe.enabled = true; // 播种时关着，免得写侧顺手登记把 version 抬高
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
   const logs = [];
   const { model, calls } = fakeModel(store, cfg, logs, {
     reply: opsJson([{ op: 'create', text: '树莓派 2026-11-21 运行稳定（演练）', evidence: [a.id, b.id], confidence: 0.8 }]),
@@ -216,10 +219,10 @@ test('dryRun：照跑模型、出计量；任务仍 pending、无新观察、无
 });
 
 test('正常 create：观察 active + 2 条 derived_from 边 + 任务 done', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   cfg.observe.enabled = true; // 播种时关着，免得写侧顺手登记把 version 抬高
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
   const logs = [];
   const { model, calls } = fakeModel(store, cfg, logs, {
     reply: opsJson([
@@ -250,13 +253,13 @@ test('正常 create：观察 active + 2 条 derived_from 边 + 任务 done', asy
 });
 
 test('update：旧观察归档、新观察替代、任务 done', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   const old = await store.saveObservation({
     text: '树莓派 2026-11-21 旧观察：温度正常', entities: ['树莓派'], evidenceIds: [a.id, b.id],
   });
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'text_update', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'text_update', now: 1000 });
   const logs = [];
   const newText = '树莓派 2026-11-21 温度与内存都正常，连续运行 12 小时';
   const { model } = fakeModel(store, cfg, logs, {
@@ -277,10 +280,10 @@ test('update：旧观察归档、新观察替代、任务 done', async () => {
 });
 
 test('校验拒绝（证据不在本批）：任务 done、无观察、rejected 记日志', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   await seedEvidence(store);
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
   const logs = [];
   const { model } = fakeModel(store, cfg, logs, {
     reply: opsJson([{ op: 'create', text: '拿了输入外证据的观察', evidence: ['m_not_in_input'], confidence: 0.9 }]),
@@ -298,19 +301,19 @@ test('校验拒绝（证据不在本批）：任务 done、无观察、rejected 
 });
 
 test('版本冲突：模型跑期间 enqueue → 不留活观察、任务仍 pending、version 涨', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   cfg.observe.enabled = true; // 播种时关着，免得写侧顺手登记把 version 抬高
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
   const logs = [];
   let bumped = false;
   const { model } = fakeModel(store, cfg, logs, {
     reply: opsJson([{ op: 'create', text: '证据在模型跑期间变了，这条应作废', evidence: [a.id, b.id], confidence: 0.8 }]),
-    onStream: () => {
+    onStream: async () => {
       // 模型跑到一半，写侧又登记了一次（同一实体）：version 1 → 2、租约清掉、状态回 pending
       if (!bumped) {
         bumped = true;
-        enqueueObserveTask(store.db(), '树莓派', { reason: 'archive', now: 2000 });
+        await enqueueObserveTask(store.db(), '树莓派', { reason: 'archive', now: 2000 });
       }
     },
   });
@@ -330,12 +333,12 @@ test('版本冲突：模型跑期间 enqueue → 不留活观察、任务仍 pen
 });
 
 test('模型抛错：failObserveTask 记 tries+1，不影响其它任务', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a1, b1] = await seedEvidence(store, '树莓派');
   const [a2, b2] = await seedEvidence(store, 'Alpha');
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
-  enqueueObserveTask(store.db(), 'alpha', { reason: 'test', now: 1001 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
+  await enqueueObserveTask(store.db(), 'alpha', { reason: 'test', now: 1001 });
   const logs = [];
   // 只在问「树莓派」时抛错；alpha 正常返回
   const { model } = fakeModel(store, cfg, logs, {
@@ -358,10 +361,10 @@ test('模型抛错：failObserveTask 记 tries+1，不影响其它任务', async
 });
 
 test('计量行能解析出 calls / ms / accepted；汇总行单独一行', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   cfg.observe.enabled = true; // 播种时关着，免得写侧顺手登记把 version 抬高
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'test', now: 1000 });
   const logs = [];
   const { model } = fakeModel(store, cfg, logs, {
     reply: opsJson([{ op: 'create', text: '树莓派 2026-11-21 计量用观察，两条独立证据支持', evidence: [a.id, b.id], confidence: 0.8 }]),
@@ -413,16 +416,16 @@ function reviewRow(store, id) {
 }
 
 test('复核：证据仍够、无 needsModelReview → 恢复 active，0 次模型调用，任务 done', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   const obs = await store.saveObservation({
     text: '树莓派 2026-11-21 温度和内存都正常', entities: ['树莓派'], evidenceIds: [a.id, b.id],
   });
   markPendingReview(store, obs.id);
-  const epochBefore = store.observationVersion();
+  const epochBefore = await store.observationVersion();
 
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
   const logs = [];
   const { model, calls } = fakeModel(store, cfg, logs, { reply: '{"ops":[]}' });
 
@@ -437,13 +440,13 @@ test('复核：证据仍够、无 needsModelReview → 恢复 active，0 次模�
   assert.equal(row.status, 'active', '恢复 active');
   assert.equal(row.reason, 'review-ok');
   assert.equal(row.needsModelReview, undefined, 'needsModelReview 清掉');
-  assert.ok(store.observationVersion() > epochBefore, 'bumpObservationEpoch');
+  assert.ok(await store.observationVersion() > epochBefore, 'bumpObservationEpoch');
   assert.equal(String(taskRow(store).status), 'done');
   assert.ok(logs.some((l) => l.includes('entity=树莓派') && l.includes('review=1') && l.includes('calls=0')));
 });
 
 test('复核：独立来源不足 → 归档，reason=evidence-review，0 次模型调用', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a] = await seedEvidence(store);
   const obs = await store.saveObservation({
     text: '树莓派 2026-11-21 只有一条证据撑着的结论', entities: ['树莓派'], evidenceIds: [a.id],
@@ -451,7 +454,7 @@ test('复核：独立来源不足 → 归档，reason=evidence-review，0 次模
   markPendingReview(store, obs.id);
 
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
   const logs = [];
   const { model, calls } = fakeModel(store, cfg, logs, { reply: '{"ops":[]}' });
 
@@ -469,7 +472,7 @@ test('复核：独立来源不足 → 归档，reason=evidence-review，0 次模
 });
 
 test('复核：来源不足且证据全失效 → 同样归档到 evidence-review', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   const obs = await store.saveObservation({
     text: '树莓派 2026-11-21 证据后来都失效的结论', entities: ['树莓派'], evidenceIds: [a.id, b.id],
@@ -479,7 +482,7 @@ test('复核：来源不足且证据全失效 → 同样归档到 evidence-revie
   store.db().prepare("UPDATE memories SET status = 'archived' WHERE id IN (?, ?)").run(a.id, b.id);
 
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
   const logs = [];
   const { model, calls } = fakeModel(store, cfg, logs, { reply: '{"ops":[]}' });
 
@@ -492,7 +495,7 @@ test('复核：来源不足且证据全失效 → 同样归档到 evidence-revie
 });
 
 test('复核：needsModelReview + 模型给 update → 新旧替换，新 active、旧 archived，1 次调用', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   const old = await store.saveObservation({
     text: '树莓派 2026-11-21 旧结论：温度正常', entities: ['树莓派'], evidenceIds: [a.id, b.id],
@@ -500,7 +503,7 @@ test('复核：needsModelReview + 模型给 update → 新旧替换，新 active
   markPendingReview(store, old.id, { needsModelReview: true });
 
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
   const logs = [];
   const newText = '树莓派 2026-11-21 修订结论：温度与内存都正常，连续运行 12 小时';
   const { model, calls } = fakeModel(store, cfg, logs, {
@@ -525,7 +528,7 @@ test('复核：needsModelReview + 模型给 update → 新旧替换，新 active
 });
 
 test('复核：needsModelReview + 空 ops → 恢复 active，reason=review-keep', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   const obs = await store.saveObservation({
     text: '树莓派 2026-11-21 结论在改写后仍成立', entities: ['树莓派'], evidenceIds: [a.id, b.id],
@@ -533,7 +536,7 @@ test('复核：needsModelReview + 空 ops → 恢复 active，reason=review-keep
   markPendingReview(store, obs.id, { needsModelReview: true });
 
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
   const logs = [];
   const { model, calls } = fakeModel(store, cfg, logs, { reply: '{"ops":[]}' });
 
@@ -550,7 +553,7 @@ test('复核：needsModelReview + 空 ops → 恢复 active，reason=review-keep
 });
 
 test('复核：模型返回 create → REVIEW_NO_CREATE 拒掉，不长出新观察', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   const obs = await store.saveObservation({
     text: '树莓派 2026-11-21 复核中不许长出 create 的结论', entities: ['树莓派'], evidenceIds: [a.id, b.id],
@@ -558,7 +561,7 @@ test('复核：模型返回 create → REVIEW_NO_CREATE 拒掉，不长出新观
   markPendingReview(store, obs.id, { needsModelReview: true });
 
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
   const logs = [];
   const { model } = fakeModel(store, cfg, logs, {
     reply: opsJson([{ op: 'create', text: '复核任务顺手写的一条全新观察', evidence: [a.id, b.id], confidence: 0.8 }]),
@@ -577,7 +580,7 @@ test('复核：模型返回 create → REVIEW_NO_CREATE 拒掉，不长出新观
 });
 
 test('复核版本冲突：complete 前被 enqueue → 不误恢复、任务 pending', async () => {
-  const { store, cfg } = makeStore({ enabled: false });
+  const { store, cfg } = await makeStore({ enabled: false });
   const [a, b] = await seedEvidence(store);
   const obs = await store.saveObservation({
     text: '树莓派 2026-11-21 复核期间证据又变了的结论', entities: ['树莓派'], evidenceIds: [a.id, b.id],
@@ -585,7 +588,7 @@ test('复核版本冲突：complete 前被 enqueue → 不误恢复、任务 pen
   markPendingReview(store, obs.id);
 
   cfg.observe.enabled = true;
-  enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
+  await enqueueObserveTask(store.db(), '树莓派', { reason: 'review', now: 1000 });
   const logs = [];
   const { model, calls } = fakeModel(store, cfg, logs, { reply: '{"ops":[]}' });
 
@@ -597,7 +600,7 @@ test('复核版本冲突：complete 前被 enqueue → 不误恢复、任务 pen
       const row = store.db().prepare('SELECT status FROM observe_task WHERE entity_key = ?').get('树莓派');
       if (String(row?.status) === 'leased') {
         bumped = true;
-        enqueueObserveTask(store.db(), '树莓派', { reason: 'archive', now: baseNow + 10 });
+        void enqueueObserveTask(store.db(), '树莓派', { reason: 'archive', now: baseNow + 10 });
       }
     }
     return baseNow;

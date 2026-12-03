@@ -48,7 +48,7 @@ function listing() {
   return '现有记忆：\nid=m-1 | type=world | ent=树莓派 | tags=hardware | 树莓派温度记录\n\n对话记录（上次睡觉之后）：\n…';
 }
 
-test('配置归一：缺省 4000 token / 保留 1 轮 / 前 3 轮定向查证，明确 false 才关', () => {
+test('配置归一：缺省 4000 token / 保留 1 轮 / 前 3 轮定向查证，明确 false 才关', async () => {
   const budget = toolBudgetCfgOf(undefined);
   assert.equal(budget.enabled, true);
   assert.equal(budget.tokens, TOOL_BUDGET_DEFAULT_TOKENS);
@@ -67,7 +67,7 @@ test('配置归一：缺省 4000 token / 保留 1 轮 / 前 3 轮定向查证，
   assert.equal(toolCheckCfgOf({ enabled: false }).enabled, false);
 });
 
-test('预算内不截断：工具结果原文逐字节保留，统计里 compacted=0', () => {
+test('预算内不截断：工具结果原文逐字节保留，统计里 compacted=0', async () => {
   const messages = [
     userMsg(listing()),
     assistantCall('c1', 'memory_recall', { query: '树莓派' }),
@@ -83,7 +83,7 @@ test('预算内不截断：工具结果原文逐字节保留，统计里 compact
   assert.equal(JSON.stringify(messages), before, '预算内必须一个字节都不动');
 });
 
-test('超预算：旧结果只留「出处 + 相关片段」，最新一轮原文保留，候选 listing 不动', () => {
+test('超预算：旧结果只留「出处 + 相关片段」，最新一轮原文保留，候选 listing 不动', async () => {
   const messages = [
     userMsg(listing()),
     assistantCall('c1', 'memory_recall', { query: '树莓派 依赖' }),
@@ -115,7 +115,7 @@ test('超预算：旧结果只留「出处 + 相关片段」，最新一轮原�
   assert.equal(messages[2].toolCallId, 'c1');
 });
 
-test('幂等：第二次压缩不再动已压过的条目，消息体保持稳定（前缀缓存不被反复改写）', () => {
+test('幂等：第二次压缩不再动已压过的条目，消息体保持稳定（前缀缓存不被反复改写）', async () => {
   const messages = [
     userMsg(listing()),
     assistantCall('c1', 'memory_recall', { query: 'q1' }),
@@ -132,7 +132,7 @@ test('幂等：第二次压缩不再动已压过的条目，消息体保持稳�
   assert.equal(JSON.stringify(messages), afterFirst);
 });
 
-test('空结果 / 没有工具消息：不崩，stats 归零', () => {
+test('空结果 / 没有工具消息：不崩，stats 归零', async () => {
   const empty = [
     userMsg(listing()),
     assistantCall('c1', 'memory_recall', { query: 'q' }),
@@ -152,7 +152,7 @@ test('空结果 / 没有工具消息：不崩，stats 归零', () => {
   assert.deepEqual(compactToolHistory([], { budget: toolBudgetCfgOf({}) }).tools, 0);
 });
 
-test('关闭开关：整段消息逐字节一致（回退口子）', () => {
+test('关闭开关：整段消息逐字节一致（回退口子）', async () => {
   const messages = [
     userMsg(listing()),
     assistantCall('c1', 'memory_recall', { query: 'q1' }),
@@ -168,7 +168,7 @@ test('关闭开关：整段消息逐字节一致（回退口子）', () => {
   assert.equal(JSON.stringify(messages), before);
 });
 
-test('pickRelevantLines：实体/路径/否定结论优先，保持原顺序', () => {
+test('pickRelevantLines：实体/路径/否定结论优先，保持原顺序', async () => {
   const text = [
     '普通一行',
     '树莓派温度 45 度，风扇正常',
@@ -182,7 +182,7 @@ test('pickRelevantLines：实体/路径/否定结论优先，保持原顺序', (
   assert.ok(picked.split('\n').length <= 3);
 });
 
-test('定向查证提示：start 写清轮数与每轮条数，wrap 收口，关掉开关时由调用方不注入', () => {
+test('定向查证提示：start 写清轮数与每轮条数，wrap 收口，关掉开关时由调用方不注入', async () => {
   const cfg = toolCheckCfgOf({ rounds: 2, maxCallsPerRound: 2 });
   const start = buildToolCheckHint('start', cfg);
   assert.match(start, /定向查证/);
@@ -193,7 +193,7 @@ test('定向查证提示：start 写清轮数与每轮条数，wrap 收口，关
   assert.match(wrap, /归因或状态/);
 });
 
-test('长单行：命中在 240 字之后时窗口跟着挪，关键修订不被截掉（t-mwszo23a-iwxs）', () => {
+test('长单行：命中在 240 字之后时窗口跟着挪，关键修订不被截掉（t-mwszo23a-iwxs）', async () => {
   // 整段没有换行：旧实现 clip 开头 240 字，末尾的实体 + 否定结论全丢。
   const filler = '值班记录里的普通一行，没有任何实体与结论。'.repeat(20); // > 400 字
   const line = `${filler}最终结论：树莓派装不上 node-sqlite，改用内置 sqlite。`;

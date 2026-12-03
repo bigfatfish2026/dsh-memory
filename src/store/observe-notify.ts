@@ -18,8 +18,8 @@
  * 版本后缀归到 base（树莓派 5 / 树莓派Pi5 → 树莓派）。别名不在这里展开（R9 已废除，
  * 别名由 entity_surface 表达）；同一批 key 按 norm 去重。
  */
-import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from './sqlite-backend.js';
+import { backendTarget } from './backend-target.js';
+import type { BackendTarget } from './backend-target.js';
 import { normalizeEntity } from '../shared/entity-normalize.js';
 import {
   entityEtypeOf, enqueueObserveTask, hasObserveTaskTable, SKIP_OBSERVE_ETYPES,
@@ -70,21 +70,21 @@ export function entityKeysOf(names: Iterable<unknown>): string[] {
  * 正文改写要拿「改写前」的实体，光看 memories.entities 老列会漏掉 agent 后补的挂载；
  * 表/列不在就返回空，绝不因为登记挡写路径。
  */
-export function entityKeysMountedOn(db: DatabaseSync | null | undefined, memoryId: string): string[] {
-  if (!db) return [];
+export async function entityKeysMountedOn(target: BackendTarget | null | undefined, memoryId: string): Promise<string[]> {
+  if (!target) return [];
   try {
-    return entityKeysOf(backendOf(db).entities.mountKeysOfMemory(String(memoryId)));
+    return entityKeysOf(await backendTarget(target).entities.mountKeysOfMemory(String(memoryId)));
   } catch {
     return [];
   }
 }
 
 /** 一个 entities.id 对应的 norm；查不到返回空串。 */
-export function entityKeyOfId(db: DatabaseSync | null | undefined, entityId: unknown): string {
+export async function entityKeyOfId(target: BackendTarget | null | undefined, entityId: unknown): Promise<string> {
   const id = Number(entityId);
-  if (!db || !Number.isFinite(id)) return '';
+  if (!target || !Number.isFinite(id)) return '';
   try {
-    const norm = backendOf(db).entities.normById(id);
+    const norm = await backendTarget(target).entities.normById(id);
     return normalizeEntity(norm).norm;
   } catch {
     return '';
@@ -97,54 +97,54 @@ export function entityKeyOfId(db: DatabaseSync | null | undefined, entityId: unk
  * 外层事务里调用：enqueueObserveTask 只发单条带 ON CONFLICT 的语句，
  * 事务回滚时这些行跟着没，不会留下「记忆没写成、任务却排上」的假活。
  */
-export function notifyEntitiesChanged(
-  db: DatabaseSync | null | undefined,
+export async function notifyEntitiesChanged(
+  target: BackendTarget | null | undefined,
   entityKeys: Iterable<unknown>,
   reason: ObserveReason,
   opts: NotifyOptions = {},
-): number {
-  if (!db || !hasObserveTaskTable(db)) return 0;
+): Promise<number> {
+  if (!target || !(await hasObserveTaskTable(target))) return 0;
   const log = typeof opts.log === 'function' ? opts.log : null;
   let n = 0;
   for (const key of entityKeysOf(entityKeys)) {
-    const etype = entityEtypeOf(db, key);
+    const etype = await entityEtypeOf(target, key);
     if (SKIP_OBSERVE_ETYPES.has(etype)) {
       log?.(`[observe] 跳过非实体类 key=${key} etype=${etype}`);
       continue;
     }
     const entityId = opts.entityIdByKey?.get(key) ?? '';
-    if (enqueueObserveTask(db, key, { entityId, reason, now: opts.now, log: opts.log })) n += 1;
+    if (await enqueueObserveTask(target, key, { entityId, reason, now: opts.now, log: opts.log })) n += 1;
   }
   return n;
 }
 
 /** 带开关的名字登记：observe.enabled 不是 true 就一行不写。 */
-export function notifyEntityNamesChanged(
-  db: DatabaseSync | null | undefined,
+export async function notifyEntityNamesChanged(
+  target: BackendTarget | null | undefined,
   cfg: ObserveSwitchConfig | null | undefined,
   names: Iterable<unknown>,
   reason: ObserveReason,
   opts: NotifyOptions = {},
-): number {
+): Promise<number> {
   if (!observeEnabled(cfg)) return 0;
-  return notifyEntitiesChanged(db, names, reason, opts);
+  return notifyEntitiesChanged(target, names, reason, opts);
 }
 
 /** 带开关的 id 登记：先按 id 查 norm，再走同一套去重/缺表判定（挂载晚到用）。 */
-export function notifyEntityIdsChanged(
-  db: DatabaseSync | null | undefined,
+export async function notifyEntityIdsChanged(
+  target: BackendTarget | null | undefined,
   cfg: ObserveSwitchConfig | null | undefined,
   entityIds: Iterable<unknown>,
   reason: ObserveReason,
   opts: NotifyOptions = {},
-): number {
+): Promise<number> {
   if (!observeEnabled(cfg)) return 0;
-  if (!db || !hasObserveTaskTable(db)) return 0;
+  if (!target || !(await hasObserveTaskTable(target))) return 0;
   const byKey = new Map<string, string>();
   for (const id of entityIds) {
-    const key = entityKeyOfId(db, id);
+    const key = await entityKeyOfId(target, id);
     if (!key) continue;
     if (!byKey.has(key)) byKey.set(key, String(Number(id)));
   }
-  return notifyEntitiesChanged(db, byKey.keys(), reason, { ...opts, entityIdByKey: byKey });
+  return notifyEntitiesChanged(target, byKey.keys(), reason, { ...opts, entityIdByKey: byKey });
 }

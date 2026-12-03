@@ -15,6 +15,8 @@
  */
 import type { DatabaseSync } from 'node:sqlite';
 import { backendOf } from './store/sqlite-backend.js';
+import { backendTarget } from './store/backend-target.js';
+import type { BackendTarget } from './store/backend-target.js';
 
 /** kind 字典初表 10 条（§7.2；与 scripts/apply-person-schema.mjs 的种子逐条对齐）。 */
 export const RELATION_KINDS = [
@@ -121,6 +123,19 @@ const ROLE_CACHE = new WeakMap<DatabaseSync, RoleCache>();
  * 污染 co-player 对数），只能靠饰演桥落进边表，所以角色集合必须两处都读。
  * 用 (count, max(id)) 做版本：表变了自动重读，没变就复用。表不在返回空集。
  */
+export async function roleNormSetAsync(target: BackendTarget): Promise<Set<string>> {
+  const people = backendTarget(target).people;
+  const key = await people.playRoleVersion();
+  const cached = ROLE_CACHE_ASYNC.get(target as object);
+  if (cached && cached.key === key) return cached.norms;
+  const norms = new Set<string>(await people.playRoleNorms());
+  for (const norm of await people.relationPlayNorms()) norms.add(norm);
+  ROLE_CACHE_ASYNC.set(target as object, { key, norms });
+  return norms;
+}
+
+const ROLE_CACHE_ASYNC = new WeakMap<object, { key: string; norms: Set<string> }>();
+
 export function roleNormSet(db: DatabaseSync): Set<string> {
   const people = backendOf(db).people;
   const key = people.playRoleVersion();

@@ -292,7 +292,7 @@ test('并发超过硬顶 64：配置夹到 64', async () => {
   assert.ok(peak > 48, `确实开到大并发（实得 ${peak} 路）`);
 });
 
-test('配置默认 64：Config 解析出 64，夹取后仍是 64', () => {
+test('配置默认 64：Config 解析出 64，夹取后仍是 64', async () => {
   const cfg = Config({});
   assert.equal(cfg.organizeIngestConcurrency, 64, 'schema 默认值必须是 64');
   assert.equal(ingestConcurrencyOf(cfg), 64, '64 正好在上界，夹取后不缩');

@@ -23,6 +23,9 @@ import { consumeSplitOps } from '../lib/pipeline-split.js';
 import { hashText } from '../lib/write-gate.js';
 import { enqueue } from '../lib/ingest-index.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -142,7 +145,7 @@ test('正常切：模型只给 cuts，正文逐字来自原文，拼回相等，
   assert.equal(result.cuts.length, 4);
 });
 
-test('拼回硬校验：切点漏字/改写过的段落一律判 false', () => {
+test('拼回硬校验：切点漏字/改写过的段落一律判 false', async () => {
   assert.equal(spliceEqual([SENT1, SENT2, SENT3, SENT4, SENT5], SOURCE), true);
   assert.equal(spliceEqual([SENT1, SENT2], SOURCE), false, '漏了后面的字');
   assert.equal(spliceEqual([SENT1, `${SENT2}（补一句）`, SENT3, SENT4, SENT5], SOURCE), false, '补了原文没有的字');
@@ -280,7 +283,7 @@ test('unavoidable=true：落 pending + WARN，不硬切', async () => {
   assert.equal(logs.some((line) => line.startsWith('[split] unavoidable item=m_src reason=')), true);
 });
 
-test('提示词模板逐字替换，feedback 追加在输出之后', () => {
+test('提示词模板逐字替换，feedback 追加在输出之后', async () => {
   const prompt = buildSplitPrompt({ sourceId: 'm_1', type: 'world', ts: 't', text: '正文', feedback: '第2个锚找不到' });
   assert.match(prompt, /^原条目 m_1（world，t）：正文/);
   assert.match(prompt, /上一轮没通过校验：第2个锚找不到/);
@@ -292,7 +295,7 @@ test('提示词模板逐字替换，feedback 追加在输出之后', () => {
 
 /* ─────────────── 接线：每一子段单独过写入闸（真库 + 假 llm） ─────────────── */
 
-function makeStore({ writeGate, llm, seedRows }) {
+async function makeStore({ writeGate, llm, seedRows }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-store-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -329,7 +332,7 @@ function makeStore({ writeGate, llm, seedRows }) {
     pipeline: { writeGate, writeGateThreshold: 0.9 },
     logger: { info() {}, warn() {} },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   store.attachLlm(llm);
   return { store, dir, dbPath };
 }
@@ -355,13 +358,13 @@ test('接线：五条子段逐条过闸，命中 DUPLICATE 的那段记 discards
     () => toolChunks(cutsOf()),
     () => verdictChunks(JSON.stringify({ verdict: 'DISTINCT', matchedId: '', reason: '不同事实' })),
   ]);
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [{ id: 'm_src', text: SOURCE }, { id: 'm_dup', text: dupText }],
   });
   const db = new DatabaseSync(dbPath);
-  enqueue(db, 'split_item', 'm_src', { source_id: 'm_src', text: SOURCE, type: 'world' });
+  await enqueue(db, 'split_item', 'm_src', { source_id: 'm_src', text: SOURCE, type: 'world' });
 
   const stats = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200 });
   db.close();
@@ -402,10 +405,10 @@ test('接线：合并 add 候选没有原条，切完直接入库、不归档、
     // 5 段向量同向 → 第 2 段起都要问一次去重模型，全是不同事实
     () => verdictChunks(JSON.stringify({ verdict: 'DISTINCT', matchedId: '', reason: '不同事实' })),
   ]);
-  const { store, dbPath } = makeStore({ writeGate: true, llm, seedRows: [] });
+  const { store, dbPath } = await makeStore({ writeGate: true, llm, seedRows: [] });
   const db = new DatabaseSync(dbPath);
   const orphanId = 'merge:fp123:0';
-  enqueue(db, 'split_item', orphanId, { source_id: orphanId, text: SOURCE, op: 'add' });
+  await enqueue(db, 'split_item', orphanId, { source_id: orphanId, text: SOURCE, op: 'add' });
 
   const stats = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200 });
   db.close();
@@ -427,7 +430,7 @@ test('接线：合并 add 候选没有原条，切完直接入库、不归档、
   assert.equal(ops[0].status, 'done');
 });
 
-test('提示词：不可拆 JSON 模板、空 cuts 约束、正反例块不超过 6 行', () => {
+test('提示词：不可拆 JSON 模板、空 cuts 约束、正反例块不超过 6 行', async () => {
   assert.equal(
     SPLIT_SYSTEM.includes('{"cuts":[],"unavoidable":true,"reason":"一句话说明原因"}'),
     true,

@@ -256,7 +256,7 @@ async function organizePassAgent({ dryRun = false } = {}) {
     if (got?.error) {
       out.failed += 1;
       log(cfg, `[merge] 第${out.calls}批调用失败（${cluster.length}条 fp=${fp}）：${String((got.error && got.error.message) || got.error)}`);
-      const bump = bumpMergeBatch(fp, cluster, 'call_fail', { dryRun });
+      const bump = await bumpMergeBatch(fp, cluster, 'call_fail', { dryRun });
       if (bump.id) failedThisRound.push(bump.id);
       if (bump.dead) out.dead += 1;
       continue;
@@ -276,7 +276,7 @@ async function organizePassAgent({ dryRun = false } = {}) {
         cfg,
         `[merge] 第${out.calls}批重试后仍失败（${reasonKind}，${cluster.length}条 fp=${fp}），落 merge_batch 等重放：${summary}`,
       );
-      const bump = bumpMergeBatch(fp, cluster, `${reasonKind} ${summary}`, { dryRun });
+      const bump = await bumpMergeBatch(fp, cluster, `${reasonKind} ${summary}`, { dryRun });
       if (bump.id) failedThisRound.push(bump.id);
       if (bump.dead) out.dead += 1;
       continue;
@@ -359,7 +359,7 @@ async function organizePassAgent({ dryRun = false } = {}) {
       } else {
         const reasonText = `acted_none ${why.join('；') || 'no_reason'}`.slice(0, 300);
         cache[fp] = { v: 'noop', t: Date.now(), reason: reasonText };
-        const bump = bumpMergeBatch(fp, cluster, reasonText, { dryRun });
+        const bump = await bumpMergeBatch(fp, cluster, reasonText, { dryRun });
         if (bump.id) failedThisRound.push(bump.id);
         if (bump.dead) out.dead += 1;
         log(

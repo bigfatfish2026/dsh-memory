@@ -68,7 +68,7 @@ function seed(db) {
   me.run('m_5', 4, 'about', '', 'active', 'rule');
 }
 
-test('扫描：折叠同名进自动合，前缀/版本只报不合并', () => {
+test('扫描：折叠同名进自动合，前缀/版本只报不合并', async () => {
   const db = freshDb();
   seed(db);
   const { auto, report, stats } = scanEntityTidy(db);
@@ -86,7 +86,7 @@ test('扫描：折叠同名进自动合，前缀/版本只报不合并', () => {
   db.close();
 });
 
-test('dry-run 零写：实体状态、surface、挂载、entity_merge 一个字节不动', () => {
+test('dry-run 零写：实体状态、surface、挂载、entity_merge 一个字节不动', async () => {
   const db = freshDb();
   seed(db);
   const { auto } = scanEntityTidy(db);
@@ -108,7 +108,7 @@ test('dry-run 零写：实体状态、surface、挂载、entity_merge 一个字�
   db.close();
 });
 
-test('apply：迁 surface 与挂载、src 退场、dst mem_count 重算、写 entity_merge 凭据', () => {
+test('apply：迁 surface 与挂载、src 退场、dst mem_count 重算、写 entity_merge 凭据', async () => {
   const db = freshDb();
   seed(db);
   const { auto } = scanEntityTidy(db);
@@ -137,7 +137,7 @@ test('apply：迁 surface 与挂载、src 退场、dst mem_count 重算、写 en
   db.close();
 });
 
-test('undo：按 entity_merge 把 surface 与挂载搬回 src，src 回 active', () => {
+test('undo：按 entity_merge 把 surface 与挂载搬回 src，src 回 active', async () => {
   const db = freshDb();
   seed(db);
   const { auto } = scanEntityTidy(db);
@@ -164,7 +164,7 @@ test('undo：按 entity_merge 把 surface 与挂载搬回 src，src 回 active',
 // 读侧口径统一成 COALESCE(NULLIF(status,''),'active')，搬挂载时不许把空串搬成新行。
 const emptyStatusRows = (db) => Number(db.prepare("SELECT count(*) AS n FROM memory_entity WHERE status=''").get()?.n || 0);
 
-test('老行 status 空串：合并搬挂载时按 active 搬，evidence 里也不留空串', () => {
+test('老行 status 空串：合并搬挂载时按 active 搬，evidence 里也不留空串', async () => {
   const db = freshDb();
   seed(db);
   db.prepare("UPDATE memory_entity SET status='' WHERE entity_id=2").run();
@@ -183,7 +183,7 @@ test('老行 status 空串：合并搬挂载时按 active 搬，evidence 里也�
   db.close();
 });
 
-test('老 evidence 里 status 是空串：undo 写回时补成 active', () => {
+test('老 evidence 里 status 是空串：undo 写回时补成 active', async () => {
   const db = freshDb();
   seed(db);
   const { auto } = scanEntityTidy(db);
@@ -203,22 +203,22 @@ test('老 evidence 里 status 是空串：undo 写回时补成 active', () => {
   db.close();
 });
 
-test('缓存失效：entity_surface_epoch 变了，surface 缓存必须重读', () => {
+test('缓存失效：entity_surface_epoch 变了，surface 缓存必须重读', async () => {
   const db = freshDb();
   seed(db);
-  const first = loadSurfaceCache(db, { force: true });
+  const first = await loadSurfaceCache(db, { force: true });
   assert.equal(first.byNorm.get('majsoul_watch').entityId, 2);
   const { auto } = scanEntityTidy(db);
   applyEntityTidy(db, { plan: auto });
   // apply 自己会把 epoch +1（不用测试手工写）
   assert.equal(String(db.prepare("SELECT value FROM meta WHERE key='entity_surface_epoch'").get()?.value || ''), '1');
-  const second = loadSurfaceCache(db);
+  const second = await loadSurfaceCache(db);
   assert.notEqual(second, first, '版本变了必须返回新缓存');
   assert.equal(second.byNorm.get('majsoul_watch').entityId, 1, '合并后 norm 指向保留实体');
   db.close();
 });
 
-test('脏名字不进自动合：点文件/命令行开关/路径都不算「同一个写法」', () => {
+test('脏名字不进自动合：点文件/命令行开关/路径都不算「同一个写法」', async () => {
   const db = freshDb();
   const ent = db.prepare('INSERT INTO entities(norm,display,etype,mem_count) VALUES (?,?,?,?)');
   ent.run('dsh', 'dsh', 'tool', 10);
@@ -236,7 +236,7 @@ test('脏名字不进自动合：点文件/命令行开关/路径都不算「同
   db.close();
 });
 
-test('只报规则收紧：单复数要精确，前缀要有分隔或数字收尾', () => {
+test('只报规则收紧：单复数要精确，前缀要有分隔或数字收尾', async () => {
   const db = freshDb();
   const ent = db.prepare('INSERT INTO entities(norm,display,etype,mem_count) VALUES (?,?,?,?)');
   ent.run('cordis', 'cordis', 'tool', 1);
@@ -253,7 +253,7 @@ test('只报规则收紧：单复数要精确，前缀要有分隔或数字收�
   db.close();
 });
 
-test('版本剥壳与相似度：version / similar 都只进候选清单', () => {
+test('版本剥壳与相似度：version / similar 都只进候选清单', async () => {
   const db = freshDb();
   const ent = db.prepare('INSERT INTO entities(norm,display,etype,mem_count) VALUES (?,?,?,?)');
   ent.run('python 3.11', 'python 3.11', 'tool', 1);
@@ -267,7 +267,7 @@ test('版本剥壳与相似度：version / similar 都只进候选清单', () =>
   db.close();
 });
 
-test('大小写/分隔符变体：折叠同名合成一组，历史 norm 写法不同也只算一次', () => {
+test('大小写/分隔符变体：折叠同名合成一组，历史 norm 写法不同也只算一次', async () => {
   const db = freshDb();
   const ent = db.prepare('INSERT INTO entities(norm,display,etype,mem_count) VALUES (?,?,?,?)');
   // 历史行 norm 写法不同（'hugging-face' vs 'hugging face'）：折叠同名先连上，
@@ -281,7 +281,7 @@ test('大小写/分隔符变体：折叠同名合成一组，历史 norm 写法�
   db.close();
 });
 
-test('库缺表也扫得动：没有 entity_surface / memory_entity 时按空处理，apply 只跳过不乱写', () => {
+test('库缺表也扫得动：没有 entity_surface / memory_entity 时按空处理，apply 只跳过不乱写', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-tidy-broken-'));
   const db = new DatabaseSync(path.join(dir, 'memory.db'));
   db.exec(`CREATE TABLE entities (id INTEGER PRIMARY KEY, norm TEXT NOT NULL, display TEXT NOT NULL,
@@ -304,7 +304,7 @@ test('库缺表也扫得动：没有 entity_surface / memory_entity 时按空处
   db.close();
 });
 
-test('apply 遇到不存在的 dst 只跳过；undo 支持指定 mergeId，库坏了返回 ok:false', () => {
+test('apply 遇到不存在的 dst 只跳过；undo 支持指定 mergeId，库坏了返回 ok:false', async () => {
   const db = freshDb();
   seed(db);
   const bad = applyEntityTidy(db, {
@@ -323,7 +323,7 @@ test('apply 遇到不存在的 dst 只跳过；undo 支持指定 mergeId，库�
   db.close();
 });
 
-test('surface 自己就是实体本名时不算交叉证据（other.id === owner）', () => {
+test('surface 自己就是实体本名时不算交叉证据（other.id === owner）', async () => {
   const db = freshDb();
   db.prepare('INSERT INTO entities(norm,display,etype,mem_count) VALUES (?,?,?,?)').run('github', 'GitHub', 'org', 9);
   db.prepare(`INSERT INTO entity_surface(surface,norm,entity_id,source,count,first_seen,last_seen,flag)
@@ -333,7 +333,7 @@ test('surface 自己就是实体本名时不算交叉证据（other.id === owner
   db.close();
 });
 
-test('merge 落库中途失败：事务回滚、这一组记跳过，不抛给调度器', () => {
+test('merge 落库中途失败：事务回滚、这一组记跳过，不抛给调度器', async () => {
   const db = freshDb();
   seed(db);
   const { auto } = scanEntityTidy(db);
@@ -349,7 +349,7 @@ test('merge 落库中途失败：事务回滚、这一组记跳过，不抛给�
   db.close();
 });
 
-test('entity_merge 表缺失：apply 直接按跳过返回，不抛', () => {
+test('entity_merge 表缺失：apply 直接按跳过返回，不抛', async () => {
   const db = freshDb();
   seed(db);
   const { auto } = scanEntityTidy(db);
@@ -362,7 +362,7 @@ test('entity_merge 表缺失：apply 直接按跳过返回，不抛', () => {
   db.close();
 });
 
-test('数字间分隔符保护：Python-3.15.1 不折成 python3151，只报 version 不自动合', () => {
+test('数字间分隔符保护：Python-3.15.1 不折成 python3151，只报 version 不自动合', async () => {
   const db = freshDb();
   const ent = db.prepare('INSERT INTO entities(norm,display,etype,mem_count) VALUES (?,?,?,?)');
   ent.run('python', 'python', 'tool', 10);
@@ -377,7 +377,7 @@ test('数字间分隔符保护：Python-3.15.1 不折成 python3151，只报 ver
   db.close();
 });
 
-test('字段兜底：count/flag/display 为空或 NULL 也不炸', () => {
+test('字段兜底：count/flag/display 为空或 NULL 也不炸', async () => {
   const db = freshDb();
   const ent = db.prepare('INSERT INTO entities(norm,display,etype,mem_count) VALUES (?,?,?,?)');
   ent.run('a-b', 'a-b', 'tool', 1);
@@ -394,7 +394,7 @@ test('字段兜底：count/flag/display 为空或 NULL 也不炸', () => {
 
 // ── 2026-11-15：nightly 自动合并 + 可撤回 + 汇报 ──
 
-test('按批撤回：undo-run 只撤指定 run_id，别批原地不动，重复撤报 no_merge', () => {
+test('按批撤回：undo-run 只撤指定 run_id，别批原地不动，重复撤报 no_merge', async () => {
   const db = freshDb();
   seed(db);
   const a = scanEntityTidy(db);
@@ -427,7 +427,7 @@ test('按批撤回：undo-run 只撤指定 run_id，别批原地不动，重复�
   db.close();
 });
 
-test('报告：写清本轮合并对、跳过候选、按批撤回命令与「不动正文」口径', () => {
+test('报告：写清本轮合并对、跳过候选、按批撤回命令与「不动正文」口径', async () => {
   const db = freshDb();
   seed(db);
   const scan = scanEntityTidy(db);
@@ -446,7 +446,7 @@ test('报告：写清本轮合并对、跳过候选、按批撤回命令与「�
   db.close();
 });
 
-test('runEntityTidyPass：apply=true 但 dryRun=true 时零写库（睡觉 dry-run 不许真合）', () => {
+test('runEntityTidyPass：apply=true 但 dryRun=true 时零写库（睡觉 dry-run 不许真合）', async () => {
   const db = freshDb();
   seed(db);
   const pass = runEntityTidyPass(db, { apply: true, dryRun: true, runId: 'dry' });
@@ -509,7 +509,7 @@ function personPlan() {
   }];
 }
 
-test('人物三表：合并搬 names/plays/identifiers，撞键按保留 dst、并 source 取高 confidence', () => {
+test('人物三表：合并搬 names/plays/identifiers，撞键按保留 dst、并 source 取高 confidence', async () => {
   const db = freshPersonDb();
   seedPerson(db);
   const out = applyEntityTidy(db, { plan: personPlan(), runId: 'p1' });
@@ -532,7 +532,7 @@ test('人物三表：合并搬 names/plays/identifiers，撞键按保留 dst、�
   db.close();
 });
 
-test('人物三表：undo 按 evidence 快照把三表原样搬回，src 恢复独立行', () => {
+test('人物三表：undo 按 evidence 快照把三表原样搬回，src 恢复独立行', async () => {
   const db = freshPersonDb();
   seedPerson(db);
   applyEntityTidy(db, { plan: personPlan(), runId: 'p2' });
@@ -554,7 +554,7 @@ test('人物三表：undo 按 evidence 快照把三表原样搬回，src 恢复�
   db.close();
 });
 
-test('人物三表：老库没有 person_* 时合并照旧，不因缺表跳过', () => {
+test('人物三表：老库没有 person_* 时合并照旧，不因缺表跳过', async () => {
   const db = freshDb(); // 只有基础三表
   seed(db);
   const out = applyEntityTidy(db, { plan: personPlan(), runId: 'p3' });
@@ -563,7 +563,7 @@ test('人物三表：老库没有 person_* 时合并照旧，不因缺表跳过'
   db.close();
 });
 
-test('外层事务裹整批合并：调用方 BEGIN 后 apply/undo 走 SAVEPOINT，不重复 BEGIN', () => {
+test('外层事务裹整批合并：调用方 BEGIN 后 apply/undo 走 SAVEPOINT，不重复 BEGIN', async () => {
   const db = freshPersonDb();
   seedPerson(db);
   db.exec('BEGIN IMMEDIATE');

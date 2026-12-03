@@ -82,7 +82,7 @@ test('正常流：能收全，不给它加额外超时', async () => {
   assert.deepEqual(got, chunks);
 });
 
-test('默认阈值：空闲 300s、总长 1800s', () => {
+test('默认阈值：空闲 300s、总长 1800s', async () => {
   assert.equal(DEFAULT_LLM_IDLE_TIMEOUT_MS, 300000);
   assert.equal(DEFAULT_LLM_CALL_TIMEOUT_MS, 1800000);
 });

@@ -23,6 +23,9 @@ import { createStore } from '../lib/store.js';
 import { setupSleep } from '../lib/sleep.js';
 import { enqueue } from '../lib/ingest-index.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 const MEMORY_DDL = `CREATE TABLE memories (
   id TEXT PRIMARY KEY, text TEXT NOT NULL, tags TEXT, source TEXT, ts TEXT, type TEXT,
@@ -71,7 +74,7 @@ function makeDb({ memories }) {
   return { dir, dbPath };
 }
 
-function makeSleep(dbPath, dir) {
+async function makeSleep(dbPath, dir) {
   const cfg = {
     storePath: dir,
     storeLogFile: path.join(dir, 'store.log'),
@@ -93,7 +96,7 @@ function makeSleep(dbPath, dir) {
     consolidateTools: false,
     notifyScript: '/bin/true',
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   const ctx = {
     logger: { info() {}, warn() {} },
     tools: { register() {}, get: () => null },
@@ -115,14 +118,14 @@ const SOURCE = [
   { id: 'm_2', text: '风扇转速 3000 转。', type: 'world' },
 ];
 
-test('source 快照再验仍是同一原因 → 当场 dead，不再耗 attempts', () => {
+test('source 快照再验仍是同一原因 → 当场 dead，不再耗 attempts', async () => {
   const { dir, dbPath } = makeDb({
     memories: [
       { id: 'm_1', text: '树莓派今天温度 45 度。' },
       { id: 'm_2', text: '风扇转速 3000 转。' },
     ],
   });
-  const { sleep, db } = makeSleep(dbPath, dir);
+  const { sleep, db } = await makeSleep(dbPath, dir);
   const payload = {
     batch: 'b1',
     op: 'merge',
@@ -138,7 +141,7 @@ test('source 快照再验仍是同一原因 → 当场 dead，不再耗 attempts
     ],
     source: SOURCE,
   };
-  const id = enqueue(db, 'merge_op', 'perm-1', payload).id;
+  const id = (await enqueue(db, 'merge_op', 'perm-1', payload)).id;
   const op = { id, kind: 'merge_op', dedupeKey: 'perm-1', payload, attempts: 0 };
   return sleep.__replay({ onlyOps: [op] }).then(() => {
     const row = opRow(db, 'perm-1');
@@ -149,7 +152,7 @@ test('source 快照再验仍是同一原因 → 当场 dead，不再耗 attempts
   });
 });
 
-test('快照能过、现库过不了 → dead replay_source_drift，不空转', () => {
+test('快照能过、现库过不了 → dead replay_source_drift，不空转', async () => {
   const { dir, dbPath } = makeDb({
     // 现库正文已经换掉：原文里的 quote 不再出现
     memories: [
@@ -157,7 +160,7 @@ test('快照能过、现库过不了 → dead replay_source_drift，不空转', 
       { id: 'm_2', text: '风扇转速 3000 转。' },
     ],
   });
-  const { sleep, db } = makeSleep(dbPath, dir);
+  const { sleep, db } = await makeSleep(dbPath, dir);
   const payload = {
     batch: 'b2',
     op: 'merge',
@@ -170,7 +173,7 @@ test('快照能过、现库过不了 → dead replay_source_drift，不空转', 
     ],
     source: SOURCE,
   };
-  const id = enqueue(db, 'merge_op', 'drift-1', payload).id;
+  const id = (await enqueue(db, 'merge_op', 'drift-1', payload)).id;
   const op = { id, kind: 'merge_op', dedupeKey: 'drift-1', payload, attempts: 1 };
   return sleep.__replay({ onlyOps: [op] }).then(() => {
     const row = opRow(db, 'drift-1');
@@ -181,14 +184,14 @@ test('快照能过、现库过不了 → dead replay_source_drift，不空转', 
   });
 });
 
-test('原因和当初不一样 → 维持 pending + attempts+1', () => {
+test('原因和当初不一样 → 维持 pending + attempts+1', async () => {
   const { dir, dbPath } = makeDb({
     memories: [
       { id: 'm_1', text: '树莓派今天温度 45 度。' },
       { id: 'm_2', text: '风扇转速 3000 转。' },
     ],
   });
-  const { sleep, db } = makeSleep(dbPath, dir);
+  const { sleep, db } = await makeSleep(dbPath, dir);
   const payload = {
     batch: 'b3',
     op: 'merge',
@@ -202,7 +205,7 @@ test('原因和当初不一样 → 维持 pending + attempts+1', () => {
     ],
     source: SOURCE,
   };
-  const id = enqueue(db, 'merge_op', 'retry-1', payload).id;
+  const id = (await enqueue(db, 'merge_op', 'retry-1', payload)).id;
   const op = { id, kind: 'merge_op', dedupeKey: 'retry-1', payload, attempts: 0 };
   return sleep.__replay({ onlyOps: [op] }).then(() => {
     const row = opRow(db, 'retry-1');

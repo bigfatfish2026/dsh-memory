@@ -22,6 +22,9 @@ import {
 import { deriveCoPlayer, recalcCoPlayer } from '../lib/person-co-player.js';
 import { normalizeEntity } from '../lib/shared/entity-normalize.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 const norm = (s) => normalizeEntity(String(s)).norm;
 const iso = (s) => new Date(s).toISOString();
@@ -95,7 +98,7 @@ function affectRow(db, src, { evidence, confidence, valence, intensity = 0.2 }) 
   ).run(src, 99, valence, intensity, confidence, JSON.stringify(evidence));
 }
 
-function makeWhoisStore({ whoisAttitude = true } = {}) {
+async function makeWhoisStore({ whoisAttitude = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-whois-affect-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -144,7 +147,7 @@ function makeWhoisStore({ whoisAttitude = true } = {}) {
     entityQueue: { enqueue: false },
     whoisAttitude,
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   const tools = [];
   const ctx = { tools: { register: (t) => tools.push(t) }, logger: { info() {}, warn() {} } };
   registerStoreTools(ctx, store, cfg);
@@ -152,7 +155,7 @@ function makeWhoisStore({ whoisAttitude = true } = {}) {
   return { store, tool, dbPath, dir };
 }
 
-test('态度三档与样本不足文案', () => {
+test('态度三档与样本不足文案', async () => {
   assert.equal(attitudeLabelOf(0.6), '正面');
   assert.equal(attitudeLabelOf(-0.6), '偏负面');
   assert.equal(attitudeLabelOf(0.02), '中性');
@@ -177,7 +180,7 @@ test('态度三档与样本不足文案', () => {
 });
 
 test('whois 态度段：低/未知置信文案、没行写还没有足够记录、at 重算不改库', async () => {
-  const { store, tool, dbPath } = makeWhoisStore();
+  const { store, tool, dbPath } = await makeWhoisStore();
   const now = await tool.execute({ name: 'Julia' }, {});
   const nowText = tool.output.render({}, now)[0].text;
   assert.match(nowText, /态度 偏负面（valence -0\.31/);
@@ -188,7 +191,7 @@ test('whois 态度段：低/未知置信文案、没行写还没有足够记录�
   assert.ok(!now.identity.relations.some((r) => r.kind === 'attitude'));
 
   // 鱼鱼自己的实体（主实体 + sbi:player 鱼鱼 的 Jellyfish）：不出态度段，不显示自评。
-  assert.equal(isFishSelfEntity(store.db(), 141, 99), true);
+  assert.equal(await isFishSelfEntity(store.db(), 141, 99), true);
   const jelly = await tool.execute({ name: 'Jellyfish也是鱼' }, {});
   const jellyText = tool.output.render({}, jelly)[0].text;
   assert.equal(jelly.identity.attitude, undefined, 'Jellyfish 是鱼鱼的 sbi 身份，不出态度段');
@@ -235,7 +238,7 @@ test('whois 态度段：低/未知置信文案、没行写还没有足够记录�
 });
 
 test('开关关：whois 回到一期输出，不出现态度段', async () => {
-  const { tool } = makeWhoisStore({ whoisAttitude: false });
+  const { tool } = await makeWhoisStore({ whoisAttitude: false });
   const out = await tool.execute({ name: 'Julia' }, {});
   const text = tool.output.render({}, out)[0].text;
   assert.equal(out.identity.attitude, undefined);
@@ -292,9 +295,9 @@ function makeCoPlayerDb({ withSbi = true } = {}) {
   return { db, dbPath, dir, sbiPath };
 }
 
-test('co-player：全量重算幂等、只连 person 实体、两端同一人跳过', () => {
+test('co-player：全量重算幂等、只连 person 实体、两端同一人跳过', async () => {
   const { db, sbiPath } = makeCoPlayerDb();
-  const derived = deriveCoPlayer(db, { sbiDbPath: sbiPath, storePath: '' });
+  const derived = await deriveCoPlayer(db, { sbiDbPath: sbiPath, storePath: '' });
   const keys = derived.pairs.map((p) => `${p.a}|${p.b}|${p.camps.join(',')}`);
   // camp-a: 1-2（9 是纯角色剔除；sbi 把 4 红白补进来 → 1-4、2-4）
   // camp-b: 1-3；camp-c 只有 1 人；camp-d 同一人两角色 → 不产生自环；空 camp 不算
@@ -302,10 +305,10 @@ test('co-player：全量重算幂等、只连 person 实体、两端同一人跳
   assert.equal(derived.sbiPlayers, 1);
   assert.equal(derived.sbiCamps, 1);
 
-  const first = recalcCoPlayer(db, { sbiDbPath: sbiPath, log: null });
+  const first = await recalcCoPlayer(db, { sbiDbPath: sbiPath, log: null });
   assert.equal(first.inserted, 4);
   assert.equal(first.rows, 4);
-  const again = recalcCoPlayer(db, { sbiDbPath: sbiPath, log: null });
+  const again = await recalcCoPlayer(db, { sbiDbPath: sbiPath, log: null });
   assert.equal(again.inserted, 4);
   assert.equal(again.rows, first.rows, '跑两次行数一致');
   assert.equal(again.pairs.length, first.pairs.length);
@@ -321,11 +324,11 @@ test('co-player：全量重算幂等、只连 person 实体、两端同一人跳
   db.close();
 });
 
-test('co-player：sbi 库不在也能按 person_plays 重算，纯角色仍被剔除', () => {
+test('co-player：sbi 库不在也能按 person_plays 重算，纯角色仍被剔除', async () => {
   const { db, dir } = makeCoPlayerDb({ withSbi: false });
-  const derived = deriveCoPlayer(db, { sbiDbPath: path.join(dir, 'missing.db') });
+  const derived = await deriveCoPlayer(db, { sbiDbPath: path.join(dir, 'missing.db') });
   assert.deepEqual(derived.pairs.map((p) => `${p.a}|${p.b}`), ['1|2', '1|3']);
-  const out = recalcCoPlayer(db, { sbiDbPath: path.join(dir, 'missing.db') });
+  const out = await recalcCoPlayer(db, { sbiDbPath: path.join(dir, 'missing.db') });
   assert.equal(out.rows, 2);
   db.close();
 });

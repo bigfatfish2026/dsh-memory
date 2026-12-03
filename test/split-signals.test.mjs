@@ -87,7 +87,7 @@ function fakeStore(metas = []) {
 
 // ── ① 四条信号各自命中 / 不命中 ───────────────────────────────
 
-test('split_delimiter：引号/括号/围栏不配平命中，成对不命中', () => {
+test('split_delimiter：引号/括号/围栏不配平命中，成对不命中', async () => {
   const bad = [
     { text: '他说「这条没闭合，然后继续写下去。' },
     { text: '括号没闭合（只剩左边，右边没了。' },
@@ -108,7 +108,7 @@ test('split_delimiter：引号/括号/围栏不配平命中，成对不命中', 
   );
 });
 
-test('split_deictic：段首指代命中，具体对象开头不命中', () => {
+test('split_deictic：段首指代命中，具体对象开头不命中', async () => {
   const hits = deicticOpeners([
     { text: '这个仓库的 src 只放 .ts 源码。' },
     { text: '该插件默认只记不拒。' },
@@ -128,7 +128,7 @@ test('split_deictic：段首指代命中，具体对象开头不命中', () => {
   }
 });
 
-test('split_premise：只有结论没有前提才命中', () => {
+test('split_premise：只有结论没有前提才命中', async () => {
   const hits = missingPremise([
     { text: '结论是重启服务就好。' },
     { text: '建议改成按并发数小批领活。' },
@@ -145,7 +145,7 @@ test('split_premise：只有结论没有前提才命中', () => {
   );
 });
 
-test('split_process：本轮/这次 + 用不了/不可用/失败 命中', () => {
+test('split_process：本轮/这次 + 用不了/不可用/失败 命中', async () => {
   const hits = processState([
     { text: '本轮工具用不了，拆分没跑完。' },
     { text: '这次失败是上游限流造成的。' },
@@ -160,7 +160,7 @@ test('split_process：本轮/这次 + 用不了/不可用/失败 命中', () => 
   );
 });
 
-test('splitSignalsOf：同一段可命中多条，按段下标排序', () => {
+test('splitSignalsOf：同一段可命中多条，按段下标排序', async () => {
   const signals = splitSignalsOf([
     { text: '正常的一段，讲的是 dsh-memory 的 storePath 落在 ~/fatfish/memory。' },
     { text: '结论是「引号没闭合（还缺一个括号，直接上线。' },
@@ -176,7 +176,7 @@ test('splitSignalsOf：同一段可命中多条，按段下标排序', () => {
 
 // ── ②③ validateParts：阶段一只记、开关打开才拒 ─────────────────
 
-test('validateParts 阶段一：信号只进 signals，ok 仍为 true', () => {
+test('validateParts 阶段一：信号只进 signals，ok 仍为 true', async () => {
   const checked = validateParts({ cuts: [B.slice(0, 12)] }, SOURCE);
   assert.equal(checked.ok, true);
   assert.equal(checked.parts.length, 2);
@@ -184,7 +184,7 @@ test('validateParts 阶段一：信号只进 signals，ok 仍为 true', () => {
   assert.equal(checked.signals.some((s) => s.code === 'split_deictic' && s.index === 1), true);
 });
 
-test('validateParts 开 signalsStrict：同一份切分被判废，理由带 split_signal', () => {
+test('validateParts 开 signalsStrict：同一份切分被判废，理由带 split_signal', async () => {
   const checked = validateParts({ cuts: [B.slice(0, 12)] }, SOURCE, { signalsStrict: true });
   assert.equal(checked.ok, false);
   assert.equal(checked.reason, 'split_signal:split_deictic');
@@ -227,7 +227,7 @@ test('split() 开 signalsStrict：重问一次仍不合格就退拆，日志写�
 
 // ── ④ text-lint 分级：warn 只记、reject 照旧 ───────────────────
 
-test('text-lint：分句首单字指代只记（warn），不阻断', () => {
+test('text-lint：分句首单字指代只记（warn），不阻断', async () => {
   const result = lintMemoryText('用户把 dsh-memory 的 storePath 设成 ~/fatfish/memory/memory.db，它现在能读到 3216 条记忆。');
   assert.equal(result.ok, true, 'warn 级不许让 ok=false');
   const warn = result.violations.find((v) => v.code === 'bare_reference_clause');
@@ -236,13 +236,13 @@ test('text-lint：分句首单字指代只记（warn），不阻断', () => {
   assert.equal(warn.match, '它');
 });
 
-test('text-lint：整条首字的单字指代仍是 reject', () => {
+test('text-lint：整条首字的单字指代仍是 reject', async () => {
   const result = lintMemoryText('它把 dsh-memory 的 storePath 设成 ~/fatfish/memory/memory.db，用户确认过。');
   assert.equal(result.ok, false);
   assert.equal(result.violations.some((v) => v.code === 'bare_reference' && v.severity === undefined), true);
 });
 
-test('text-lint：BARE_REFERENCES 补齐五个新词，短语仍按 reject 判', () => {
+test('text-lint：BARE_REFERENCES 补齐五个新词，短语仍按 reject 判', async () => {
   for (const word of ['这份文件', '该目录', '这个仓库', '这个插件', '本文件']) {
     assert.equal(BARE_REFERENCES.includes(word), true, `词表缺 ${word}`);
   }
@@ -263,7 +263,7 @@ test('text-lint：BARE_REFERENCES 补齐五个新词，短语仍按 reject 判',
 test('子段 source：有 source_id 仍是 sleep:split:<id>', async () => {
   const { db } = tmpDb();
   const store = fakeStore([{ id: SRC_ID, text: SOURCE_PROCESS, status: 'active', tags: [], entities: [], source: 'sleep' }]);
-  enqueue(db, 'split_item', SRC_ID, { source_id: SRC_ID, text: SOURCE_PROCESS, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', SRC_ID, { source_id: SRC_ID, text: SOURCE_PROCESS, type: 'world' }, { now: 1 });
   const stats = await consumeSplitOps({ db, store, llm: fakeLlm(), limit: 5, maxChars: 200 });
   db.close();
 
@@ -276,7 +276,7 @@ test('子段 source：只有队列键时写 sleep:split:queue:<key>，不许长�
   const { db } = tmpDb();
   const store = fakeStore([]);
   const queueKey = 'split:abcdef0123456789';
-  enqueue(db, 'split_item', queueKey, { text: SOURCE_PROCESS, type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', queueKey, { text: SOURCE_PROCESS, type: 'world' }, { now: 1 });
   const stats = await consumeSplitOps({ db, store, llm: fakeLlm(), limit: 5, maxChars: 200 });
   db.close();
 
@@ -294,7 +294,7 @@ test('子段 source：只有队列键时写 sleep:split:queue:<key>，不许长�
 
 // ── ⑥ 提示词口径同步（三处同一份文本） ─────────────────────────
 
-test('SPLIT_RULES / SPLIT_SYSTEM 同步：删「或分号」、禁定界符内部、段首词表、过程性状态', () => {
+test('SPLIT_RULES / SPLIT_SYSTEM 同步：删「或分号」、禁定界符内部、段首词表、过程性状态', async () => {
   assert.equal(/切点只在句号或换行之后/.test(SPLIT_RULES), true);
   assert.equal(/或分号之后/.test(SPLIT_RULES), false);
   assert.equal(SPLIT_RULES.includes('不许切在分号之后'), true);

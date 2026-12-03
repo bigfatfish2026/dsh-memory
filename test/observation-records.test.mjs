@@ -25,6 +25,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { applyCurateSchema } from '../scripts/apply-curate-schema.mjs';
 import { applyObserveSchema } from '../scripts/apply-observe-schema.mjs';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -63,7 +66,7 @@ INSERT INTO meta(key, value) VALUES ('dim', '4');
 `;
 
 /** 临时库 + 真 store；withLink/withObserve 关掉用来验缺表兜底。 */
-function makeStore({ withLink = true, withObserve = true } = {}) {
+async function makeStore({ withLink = true, withObserve = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-observation-records-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -89,7 +92,7 @@ function makeStore({ withLink = true, withObserve = true } = {}) {
     pipeline: { textLint: false, writeGate: false },
     observe: { enabled: true },
   };
-  return { store: createStore(cfg), cfg, dir, dbPath };
+  return { store: await readyStore(cfg), cfg, dir, dbPath };
 }
 
 function count(store, sql, ...params) {
@@ -119,7 +122,7 @@ async function seedEvidence(store) {
 }
 
 test('正常写入：observation 行 + extra 自动标记 + 两条证据边 + 向量/挂载', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store);
   const res = await store.saveObservation({
     text: '树莓派 2026-11-21 运行稳定，温度和内存都在正常范围',
@@ -146,7 +149,7 @@ test('正常写入：observation 行 + extra 自动标记 + 两条证据边 + �
     [a.id, 'derived_from', 'sleep'],
     [b.id, 'derived_from', 'sleep'],
   ]);
-  assert.deepEqual(observationEvidence(store.db(), res.id), [a.id, b.id].sort());
+  assert.deepEqual(await observationEvidence(store.db(), res.id), [a.id, b.id].sort());
 
   // 同一条连接 / 同一笔事务之后：内存视图、向量索引、粗挂载都看得到
   assert.ok(store.metas().some((m) => m.id === res.id), 'state.metas 与库同事务更新');
@@ -162,9 +165,9 @@ test('正常写入：observation 行 + extra 自动标记 + 两条证据边 + �
 });
 
 test('初态：默认 active；显式传 pending_review 仍可覆盖；写入推进观察版本号', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store);
-  const epochBefore = store.observationVersion();
+  const epochBefore = await store.observationVersion();
 
   const plain = await store.saveObservation({
     text: '树莓派 2026-11-21 默认初态的观察', entities: ['树莓派'], evidenceIds: [a.id, b.id],
@@ -176,11 +179,11 @@ test('初态：默认 active；显式传 pending_review 仍可覆盖；写入推
   }, { status: 'pending_review' });
   assert.equal(String(rowOf(store, review.id).status), 'pending_review', '显式传的初态不得被默认值盖掉');
 
-  assert.equal(store.observationVersion(), epochBefore + 2, '每条观察写入都在写事务里把版本 +1');
+  assert.equal(await store.observationVersion(), epochBefore + 2, '每条观察写入都在写事务里把版本 +1');
 });
 
 test('证据不存在：整笔拒绝，零写入', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const before = count(store, 'SELECT count(*) AS n FROM memories');
   await assert.rejects(
     store.saveObservation({
@@ -194,7 +197,7 @@ test('证据不存在：整笔拒绝，零写入', async () => {
 });
 
 test('证据已归档：整笔拒绝，零写入', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a] = await seedEvidence(store);
   await store.archive(a.id, '过期了');
   const before = count(store, 'SELECT count(*) AS n FROM memories');
@@ -209,7 +212,7 @@ test('证据已归档：整笔拒绝，零写入', async () => {
 });
 
 test('证据与观察实体不相交：整笔拒绝，零写入', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const other = await store.save('2026-11-21 Beta 的一条证据', ['x'], 'agent', {
     type: 'world', entities: ['Beta'],
   });
@@ -225,7 +228,7 @@ test('证据与观察实体不相交：整笔拒绝，零写入', async () => {
 });
 
 test('正文重复：第二次返回已有 id，不新增行、不重复写边', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store);
   const input = {
     text: '树莓派 2026-11-21 重跑要去重的观察', entities: ['树莓派'], evidenceIds: [a.id, b.id],
@@ -242,7 +245,7 @@ test('正文重复：第二次返回已有 id，不新增行、不重复写边',
 });
 
 test('绕开通用注册闸：writeGate 打开也不归档、不丢弃相似旧条', async () => {
-  const { store, cfg } = makeStore();
+  const { store, cfg } = await makeStore();
   const [a] = await seedEvidence(store);
   // 只在观察写入前打开闸：真走 saveMemory 会因为没有 llm 直接抛 WRITE_GATE_NO_LLM
   cfg.pipeline.writeGate = true;
@@ -262,7 +265,7 @@ test('绕开通用注册闸：writeGate 打开也不归档、不丢弃相似旧�
 });
 
 test('事务回滚：后一步抛错，观察行与证据边都不留', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store);
   store.db().exec(
     "CREATE TRIGGER boom BEFORE INSERT ON memory_link BEGIN SELECT RAISE(ABORT, 'boom'); END;",
@@ -282,7 +285,7 @@ test('事务回滚：后一步抛错，观察行与证据边都不留', async ()
 });
 
 test('observe_task 缺表：写入照常成功、不报错', async () => {
-  const { store } = makeStore({ withObserve: false });
+  const { store } = await makeStore({ withObserve: false });
   const [a] = await seedEvidence(store);
   assert.equal(
     count(store, "SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='observe_task'"),
@@ -298,7 +301,7 @@ test('observe_task 缺表：写入照常成功、不报错', async () => {
 });
 
 test('replacesObservationId：旧观察在同一笔事务里归档', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store);
   const first = await store.saveObservation({
     text: '树莓派 2026-11-21 旧观察', entities: ['树莓派'], evidenceIds: [a.id, b.id],
@@ -324,18 +327,18 @@ test('replacesObservationId：旧观察在同一笔事务里归档', async () =>
 });
 
 test('memory_link 缺表：观察行照写，证据边跳过', async () => {
-  const { store } = makeStore({ withLink: false });
+  const { store } = await makeStore({ withLink: false });
   const [a] = await seedEvidence(store);
   const res = await store.saveObservation({
     text: '树莓派 2026-11-21 没有 memory_link 也要能落库', entities: ['树莓派'], evidenceIds: [a.id],
   });
   assert.equal(res.created, true);
   assert.ok(rowOf(store, res.id));
-  assert.deepEqual(observationEvidence(store.db(), res.id), []);
+  assert.deepEqual(await observationEvidence(store.db(), res.id), []);
 });
 
 test('句子级顺带提及：同一句带否定/只修范围的证据转 pending_review（t-mwszo23a-iwxs）', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   // 真库同形：老证据实体列为空，正文只是顺口提了一句 Redis。
   const saved = await store.save('本轮只修水泵，未检查 Redis。', ['infra'], 'agent', {
     type: 'world', entities: [],

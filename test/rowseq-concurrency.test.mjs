@@ -15,6 +15,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { createStore } from '../lib/store.js';
 import { checkRowSeq } from '../scripts/check-rowseq.mjs';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -23,7 +26,7 @@ const MEMORY_DDL = `CREATE TABLE memories (
   supersededBy TEXT, validTo TEXT, confidence REAL, extra TEXT, present TEXT, rowSeq INTEGER NOT NULL
 );`;
 
-function makeStore(dir) {
+async function makeStore(dir) {
   const cfg = {
     storePath: dir,
     storeLogFile: path.join(dir, 'store.log'),
@@ -38,7 +41,7 @@ function makeStore(dir) {
     pipeline: { writeGate: false, textLint: false },
     logger: { info() {}, warn() {} },
   };
-  return createStore(cfg);
+  return await readyStore(cfg);
 }
 
 test('两个连接并发写 200 行，rowSeq 无重复且连续', async () => {
@@ -55,8 +58,8 @@ test('两个连接并发写 200 行，rowSeq 无重复且连续', async () => {
   applySchema(dbPath, { logger: () => {} });
 
   // 两条独立连接，各自在启动时加载一次 metas（maxRowSeq 都是 0）
-  const a = makeStore(dir);
-  const b = makeStore(dir);
+  const a = await makeStore(dir);
+  const b = await makeStore(dir);
 
   const total = 200;
   const jobs = [];

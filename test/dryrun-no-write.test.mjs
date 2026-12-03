@@ -5,7 +5,7 @@
  * 2) 整条 sleepPass(ingestAck=true, dryRun=true) 跑完，两张表还是零行。
  *
  * 2026-11-05 之前的坑：ingestAck 打开后 dryRun 仍会在 bootstrapLegacy 和重放成功后的
- * markOp(done) 写行，演练不再是零写。这里把入口和整条流程都钉住。
+ * await markOp(done) 写行，演练不再是零写。这里把入口和整条流程都钉住。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -56,13 +56,13 @@ const fakeLlm = {
   },
 };
 
-test('五个账本入口在 dryRun 下都不写 ingest_files / pending_ops', () => {
+test('五个账本入口在 dryRun 下都不写 ingest_files / pending_ops', async () => {
   const { open, dbPath } = tmpDb();
   const db = open();
   const before = counts(db);
   const logs = [];
 
-  const boot = bootstrapLegacy(
+  const boot = await bootstrapLegacy(
     db,
     [{ path: '/tmp/fake-session-a.jsonl', mtime: T0, size: 10, lastEventTs: T0 + 1000 }],
     T0,
@@ -71,22 +71,22 @@ test('五个账本入口在 dryRun 下都不写 ingest_files / pending_ops', () 
   assert.equal(boot.pending, 1, 'dryRun 也要把账算出来');
   assert.deepEqual(counts(db), before, 'bootstrapLegacy 不许写表');
 
-  const ack = ackFile(db, '/tmp/fake-session-a.jsonl', T0 + 1000, { dryRun: true, log: (line) => logs.push(line) });
+  const ack = await ackFile(db, '/tmp/fake-session-a.jsonl', T0 + 1000, { dryRun: true, log: (line) => logs.push(line) });
   assert.equal(ack.dryRun, true);
   assert.deepEqual(counts(db), before, 'ackFile 不许写表');
 
-  const fail = failFile(db, '/tmp/fake-session-a.jsonl', new Error('boom'), { dryRun: true, log: (line) => logs.push(line) });
+  const fail = await failFile(db, '/tmp/fake-session-a.jsonl', new Error('boom'), { dryRun: true, log: (line) => logs.push(line) });
   assert.equal(fail.dryRun, true);
   assert.deepEqual(counts(db), before, 'failFile 不许写表');
 
-  const op = enqueue(db, 'ingest_file', '/tmp/fake-session-a.jsonl', { path: '/tmp/fake-session-a.jsonl' }, {
+  const op = await enqueue(db, 'ingest_file', '/tmp/fake-session-a.jsonl', { path: '/tmp/fake-session-a.jsonl' }, {
     dryRun: true,
     log: (line) => logs.push(line),
   });
   assert.equal(op.id, null, 'dryRun 入队返回合成行，不给真 id');
   assert.deepEqual(counts(db), before, 'enqueue 不许写表');
 
-  const marked = markOp(db, 1, 'done', null, { dryRun: true, log: (line) => logs.push(line) });
+  const marked = await markOp(db, 1, 'done', null, { dryRun: true, log: (line) => logs.push(line) });
   assert.equal(marked.dryRun, true);
   assert.deepEqual(counts(db), before, 'markOp 不许写表');
 

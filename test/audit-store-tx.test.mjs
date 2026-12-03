@@ -20,6 +20,9 @@ import { createStore } from '../lib/store.js';
 import { applyCurateSchema } from '../scripts/apply-curate-schema.mjs';
 import { insertMemoryEntity, deleteMemoryEntity, upsertEntity } from '../lib/entity-gate.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -55,7 +58,7 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 INSERT INTO meta(key, value) VALUES ('dim', '4');
 `;
 
-function makeStore() {
+async function makeStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-audit-store-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -81,7 +84,7 @@ function makeStore() {
     logger: { info() {}, warn() {} },
     pipeline: { writeGate: false, textLint: false },
   };
-  return { store: createStore(cfg), cfg, dir, dbPath };
+  return { store: await readyStore(cfg), cfg, dir, dbPath };
 }
 
 function rows(dbPath, sql, ...params) {
@@ -96,7 +99,7 @@ function rows(dbPath, sql, ...params) {
 const count = (dbPath, sql, ...params) => Number(rows(dbPath, sql, ...params)[0]?.n ?? 0);
 
 test('merge：ids 里有不存在的先过滤，过滤后不足 2 条直接抛，一笔不落', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const a = await store.save('树莓派温度 45 度。', ['infra'], 'agent', { type: 'world' });
   const before = count(dbPath, 'SELECT count(*) AS n FROM memories');
 
@@ -122,7 +125,7 @@ test('merge：ids 里有不存在的先过滤，过滤后不足 2 条直接抛�
 });
 
 test('merge：中途抛错整笔回滚，新条不落、源条仍 active', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const a = await store.save('树莓派温度 45 度。', ['infra'], 'agent', { type: 'world' });
   const b = await store.save('树莓派风扇转速 3000 转。', ['infra'], 'agent', { type: 'world' });
   const before = count(dbPath, 'SELECT count(*) AS n FROM memories');
@@ -146,7 +149,7 @@ test('merge：中途抛错整笔回滚，新条不落、源条仍 active', async
 });
 
 test('merge：源条挂载清掉，mem_count / entity_surface.count 同步 -1', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const a = await store.save('树莓派温度 45 度。', ['infra'], 'agent', { type: 'world' });
   const b = await store.save('树莓派风扇转速 3000 转。', ['infra'], 'agent', { type: 'world' });
   const ent = rows(dbPath, "SELECT id FROM entities WHERE norm='树莓派'")[0].id;
@@ -165,15 +168,15 @@ test('merge：源条挂载清掉，mem_count / entity_surface.count 同步 -1', 
   assert.equal(count(dbPath, 'SELECT count AS n FROM entity_surface WHERE surface=?', '树莓派'), 0, 'surface 计数跟着减两次');
 });
 
-test('删挂载：默认按 memory_id 全删，rule / agent 一起清，计数各 -1', () => {
-  const { store, dbPath } = makeStore();
+test('删挂载：默认按 memory_id 全删，rule / agent 一起清，计数各 -1', async () => {
+  const { store, dbPath } = await makeStore();
   const db = store.db();
-  const rule = upsertEntity(db, { norm: 'rule-ent', display: 'rule-ent', etype: 'tool', countSurface: false });
-  const agent = upsertEntity(db, { norm: 'agent-ent', display: 'agent-ent', etype: 'tool', countSurface: false });
-  insertMemoryEntity(db, { memoryId: 'm1', entityId: rule.id, origin: 'rule' });
-  insertMemoryEntity(db, { memoryId: 'm1', entityId: agent.id, origin: 'agent' });
+  const rule = await upsertEntity(db, { norm: 'rule-ent', display: 'rule-ent', etype: 'tool', countSurface: false });
+  const agent = await upsertEntity(db, { norm: 'agent-ent', display: 'agent-ent', etype: 'tool', countSurface: false });
+  await insertMemoryEntity(db, { memoryId: 'm1', entityId: rule.id, origin: 'rule' });
+  await insertMemoryEntity(db, { memoryId: 'm1', entityId: agent.id, origin: 'agent' });
 
-  assert.equal(deleteMemoryEntity(db, { memoryId: 'm1' }), 2, '不传 origin = 全删');
+  assert.equal(await deleteMemoryEntity(db, { memoryId: 'm1' }), 2, '不传 origin = 全删');
   assert.equal(count(dbPath, 'SELECT count(*) AS n FROM memory_entity WHERE memory_id=?', 'm1'), 0);
   for (const id of [rule.id, agent.id]) {
     assert.equal(count(dbPath, 'SELECT mem_count AS n FROM entities WHERE id=?', id), 0);
@@ -182,11 +185,11 @@ test('删挂载：默认按 memory_id 全删，rule / agent 一起清，计数�
 });
 
 test('正文改写：旧 agent 挂载一起清，不留新正文上没有的实体', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const m = await store.save('树莓派温度 45 度。', ['infra'], 'agent', { type: 'world' });
   const db = store.db();
-  const extra = upsertEntity(db, { norm: 'mikan', display: 'mikan', etype: 'service', countSurface: false });
-  insertMemoryEntity(db, { memoryId: m.id, entityId: extra.id, origin: 'agent' });
+  const extra = await upsertEntity(db, { norm: 'mikan', display: 'mikan', etype: 'service', countSurface: false });
+  await insertMemoryEntity(db, { memoryId: m.id, entityId: extra.id, origin: 'agent' });
 
   await store.update(m.id, { text: '磁盘还剩百分之十五的空间。' });
   assert.equal(
@@ -197,14 +200,14 @@ test('正文改写：旧 agent 挂载一起清，不留新正文上没有的实�
   assert.equal(count(dbPath, 'SELECT mem_count AS n FROM entities WHERE id=?', extra.id), 0);
 });
 
-test('(memory_id, entity_id) 去重：多 role 只落一行，计数按记忆数', () => {
-  const { store, dbPath } = makeStore();
+test('(memory_id, entity_id) 去重：多 role 只落一行，计数按记忆数', async () => {
+  const { store, dbPath } = await makeStore();
   const db = store.db();
-  const ent = upsertEntity(db, { norm: 'jellyfin', display: 'jellyfin', etype: 'service', countSurface: false });
+  const ent = await upsertEntity(db, { norm: 'jellyfin', display: 'jellyfin', etype: 'service', countSurface: false });
 
-  assert.equal(insertMemoryEntity(db, { memoryId: 'm1', entityId: ent.id, role: 'about', origin: 'agent' }), true);
+  assert.equal(await insertMemoryEntity(db, { memoryId: 'm1', entityId: ent.id, role: 'about', origin: 'agent' }), true);
   assert.equal(
-    insertMemoryEntity(db, { memoryId: 'm1', entityId: ent.id, role: 'mentioned', origin: 'agent' }),
+    await insertMemoryEntity(db, { memoryId: 'm1', entityId: ent.id, role: 'mentioned', origin: 'agent' }),
     false,
     '同记忆同实体换 role 不再插第二行',
   );
@@ -212,7 +215,7 @@ test('(memory_id, entity_id) 去重：多 role 只落一行，计数按记忆数
   assert.equal(count(dbPath, 'SELECT mem_count AS n FROM entities WHERE id=?', ent.id), 1);
   assert.equal(count(dbPath, 'SELECT count AS n FROM entity_surface WHERE entity_id=?', ent.id), 1);
 
-  assert.equal(deleteMemoryEntity(db, { memoryId: 'm1' }), 1);
+  assert.equal(await deleteMemoryEntity(db, { memoryId: 'm1' }), 1);
   assert.equal(count(dbPath, 'SELECT mem_count AS n FROM entities WHERE id=?', ent.id), 0, '删一条记忆只 -1，不按 role 行数减');
   assert.equal(count(dbPath, 'SELECT count AS n FROM entity_surface WHERE entity_id=?', ent.id), 0);
 });

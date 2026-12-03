@@ -26,16 +26,15 @@ import { personResolverOf } from '../person-resolve.js';
 import type { PersonResolver } from '../person-resolve.js';
 import { createSnapshot, vecIndexOf } from './snapshot.js';
 import { createStoreState } from './state.js';
-import { ensureSchema, logVectorGaps, syncMetaRowsOnBootSync } from './schema.js';
-import { loadMemories, loadMemoriesSync, isActive } from './rows.js';
+import { ensureSchema, logVectorGaps, syncMetaRowsOnBoot } from './schema.js';
+import { loadMemories, isActive } from './rows.js';
 import { logStore } from './log.js';
 import { normalizeType } from './types.js';
-import { openMemVectors } from '../memvec.js';
 import { createCoarseMatcher } from '../entity-coarse.js';
 import { hasCurateTables } from '../entity-queue.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
-  CoarseMatcherLike, EntityView, MemVectorsLike, MemoryPatch, MemoryRecord, MemoryView, RecordMeta,
+  CoarseMatcherLike, EntityView, MemoryPatch, MemoryRecord, MemoryView, RecordMeta,
   SavedRecord, SnapshotSource, SnapshotView, StoreConfig, StoreLlm, StoreState,
 } from './types.js';
 import type { DiscardedRecord } from './types.js';
@@ -56,19 +55,8 @@ export class MemoryStore {
   constructor(cfg: StoreConfig) {
     const state = createStoreState(cfg);
     this.#state = state;
-    // 向量句柄同步开（同一连接）：snapshot() 这类同步视图在初始化落地前也要能读。
-    // 表还没建时它是懒的（dim/rows 读到 0），真正的建表/迁移在下面的异步初始化里。
-    state.vecDb = openMemVectors({
-      dbPath: state.dbPath, dim: 0, logger: cfg.logger ?? console, connection: state.connect(),
-    } as Parameters<typeof openMemVectors>[0]) as MemVectorsLike;
-    state.dim = state.vecDb.dim || 0;
-    // 同步把内存视图填上：外部（测试、装配处的同步读）在 init 落地前读到的不是空库；
-    // 真正的建表/迁移/向量核对仍由 #initStorage 异步补齐并重载一次。
-    state.metas = loadMemoriesSync(state);
     this.#snapshot = createSnapshot(state);
-    // 启动诊断（meta.rows 对账）同步做一次：构造返回时库里的账就已经校准，
-    // 后面的异步初始化只负责建表/迁移、向量核对与重载。
-    syncMetaRowsOnBootSync(state);
+    // 建表/加载/向量句柄全部在 ready() 里 await 完成；构造返回时内存视图是空的。
     const pending = this.#initStorage();
     // 异步初始化失败时错误已写日志；这里挂一个兜底 catch，避免测试/装配处没 await 时
     // 变成 unhandledRejection（真等它的人仍能从 ready() 拿到拒绝）。
@@ -86,13 +74,9 @@ export class MemoryStore {
     const state = this.#state;
     const { cfg } = state;
     await ensureSchema(state);
-    // 向量句柄在构造时已开（同一连接），这里只补一次 dim（库里的 meta 可能在建表后才可见）
-    if (!state.vecDb) {
-      state.vecDb = openMemVectors({
-        dbPath: state.dbPath, dim: 0, logger: cfg.logger ?? console, connection: state.connect(),
-      } as Parameters<typeof openMemVectors>[0]) as MemVectorsLike;
-    }
-    state.dim = state.vecDb!.dim || state.dim;
+    state.dim = state.backend.vectors.dim || 0;
+    // 向量句柄与整表视图都在 ready 里异步取一次；写路径后续增量维护 state.vecIndex。
+    state.vecIndex = await state.backend.vectors.viewAll();
 
     /**
      * 写入时的粗实体匹配器（2026-11-13，src/entity-coarse.ts）。
@@ -110,6 +94,7 @@ export class MemoryStore {
 
     try {
       state.metas = await loadMemories(state);
+      await syncMetaRowsOnBoot(state);
       const gaps = await logVectorGaps(state);
       const gapText = gaps && (gaps.orphans || gaps.missing)
         ? `，向量缺口：孤儿 ${gaps.orphans} / 缺向量 ${gaps.missing}`
@@ -128,7 +113,12 @@ export class MemoryStore {
     return this.#state.dir;
   }
 
-  /** 给 WriteGate 用：正文连接与向量连接是同一条，别另开库。 */
+  /** 业务模块统一拿异步后端；与 state.backend 是同一个对象。 */
+  get backend(): StoreState['backend'] {
+    return this.#state.backend;
+  }
+
+  /** 给还没迁完的同步模块用：正文连接与向量连接是同一条，别另开库。 */
   db(): DatabaseSync {
     return this.#state.connect();
   }
@@ -138,9 +128,7 @@ export class MemoryStore {
     return this.#state.pgMirror;
   }
 
-  get vectors(): MemVectorsLike | null {
-    return this.#state.vecDb;
-  }
+
 
   /**
    * 注入模型客户端。传对象 = 测试/CLI 的固定假 llm；传函数 = 插件运行时每次现取
@@ -183,9 +171,9 @@ export class MemoryStore {
    * 聚类用：活跃条目 id -> 向量视图（subarray，只读；别在外面改它）。
    * 2026-10-29 睡觉改成「先聚类再分批喂模型」时加的。
    */
-  checkpoint(): void {
-    this.#state.vecDb!.checkpoint();
-    logVectorGaps(this.#state);
+  async checkpoint(): Promise<void> {
+    await this.#state.backend.vectors.checkpoint();
+    await logVectorGaps(this.#state);
   }
 
   /** sleep.js 转档用：透传 memvec 的在线备份，别在外面裸拷 WAL 活库 */
@@ -193,7 +181,7 @@ export class MemoryStore {
     await this.#ready;
     const { cfg } = this.#state;
     try {
-      await this.#state.vecDb!.backupTo(dstPath);
+      await this.#state.backend.vectors.backupTo(dstPath);
       logStore(cfg, 'INFO', 'memory.db 备份完成', dstPath);
     } catch (error) {
       logStore(cfg, 'ERROR', 'memory.db 备份失败', `${dstPath}：${String((error && (error as { message?: unknown }).message) || error)}`);
@@ -242,8 +230,8 @@ export class MemoryStore {
   }
 
   /** curate_queue / curate_run 建了没。 */
-  hasCurateTables(): boolean {
-    return hasCurateTables(this.#state.connect());
+  hasCurateTables(): Promise<boolean> {
+    return hasCurateTables(this.#state.backend);
   }
 
   async save(text: unknown, tags: unknown, source: string | undefined, meta?: RecordMeta): Promise<SavedRecord | DiscardedRecord> {
@@ -265,7 +253,8 @@ export class MemoryStore {
    * 拆分组：按 source 键读整组现状（以库为准）。收尾判定不许只看本次调用的返回值，
    * 否则重启 / 回队 / 重试之后已经落库的段就认不出来了。
    */
-  splitGroupOf(source: string): SplitGroupView {
+  async splitGroupOf(source: string): Promise<SplitGroupView> {
+    await this.#ready;
     return splitGroupOf(this.#state, source);
   }
 
@@ -304,26 +293,26 @@ export class MemoryStore {
    * 观察版本号（meta.observation_epoch）：prefill 的注入缓存按它失效。
    * 观察写入事务里 +1；老库没这个键、缺 meta 表都按 0 返回，不影响注入。
    */
-  observationVersion(): number {
+  async observationVersion(): Promise<number> {
     try {
-      return observationEpoch(this.#state.connect());
+      return await observationEpoch(this.#state.backend);
     } catch {
       return 0;
     }
   }
 
-  entityView(name: unknown, limit?: number): EntityView {
+  entityView(name: unknown, limit?: number): Promise<EntityView> {
     return entityView(this.#state, name, limit);
   }
 
   /** 按实体 id 精确聚合（memory_entity 工具在 resolve 之后用）。 */
-  entityViewOf(entityIds: number[], name: unknown, limit?: number): EntityView {
+  entityViewOf(entityIds: number[], name: unknown, limit?: number): Promise<EntityView> {
     return entityViewOf(this.#state, entityIds, name, limit);
   }
 
   /** 人物解析器（每库一个，缓存跟库连接同一生命周期）。 */
   personResolver(): PersonResolver {
-    return personResolverOf(this.#state.connect());
+    return personResolverOf(this.#state.backend);
   }
 
   async recall(query: unknown, k: unknown, opts?: RecallOptions): Promise<HitView[]> {

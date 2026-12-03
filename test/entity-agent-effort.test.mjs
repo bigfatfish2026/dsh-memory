@@ -61,7 +61,7 @@ function fakeLlm({ modelInfo, supported = true } = {}) {
 
 const ITEMS = [{ id: 'm1', text: '维护者把树莓派换成了 Pi5' }];
 
-test('pickReasoningEffort：空 / default / 非字符串都算不传', () => {
+test('pickReasoningEffort：空 / default / 非字符串都算不传', async () => {
   assert.equal(pickReasoningEffort(undefined), undefined);
   assert.equal(pickReasoningEffort(''), undefined);
   assert.equal(pickReasoningEffort('   '), undefined);

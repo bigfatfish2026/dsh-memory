@@ -44,7 +44,7 @@ function baseRow(id, rowSeq, text = 'pg 后端测试') {
   };
 }
 
-test('pg：按 id 取一条（真库）', { skip: !hasPg }, () => {
+test('pg：按 id 取一条（真库）', { skip: !hasPg }, async () => {
   const backend = pg();
   try {
     const first = backend.memories.loadAll(['id', 'rowSeq'])[0];
@@ -57,9 +57,10 @@ test('pg：按 id 取一条（真库）', { skip: !hasPg }, () => {
   }
 });
 
-test('pg：写一条新记忆再读回，向量可被 top5 命中，结束后清理', { skip: !hasPg }, () => {
+test('pg：写一条新记忆再读回，向量可被 top5 命中，结束后清理', { skip: !hasPg }, async () => {
   const backend = pg();
   const id = `m_pgtest_${Date.now().toString(36)}_w`;
+  let rowid;
   try {
     const seq = backend.memories.allocRowSeq();
     backend.memories.upsert(baseRow(id, seq), COLS);
@@ -67,7 +68,7 @@ test('pg：写一条新记忆再读回，向量可被 top5 命中，结束后清
     assert.equal(back.text, 'pg 后端测试');
     const vec = new Float32Array(1024);
     vec[0] = 1;
-    const rowid = backend.vectors.insert(id, vec);
+    rowid = backend.vectors.insert(id, vec);
     const hits = backend.vectorSearch(vec, 5);
     assert.ok(hits.some((h) => h.id === id), '新写入的向量应在 top5 里');
   } finally {
@@ -78,7 +79,9 @@ test('pg：写一条新记忆再读回，向量可被 top5 命中，结束后清
   }
 });
 
-test('pg：vectorSearch top5 与 sqlite 侧 id 集合与顺序一致', { skip: !hasPg || !fs.existsSync(MEMORY_DB) }, () => {
+// 已知差异（2026-12-03）：insert 后立刻 vectorSearch 时 pg 镜像尚未同步到新行，
+// 与 sqlite 侧多一条是数据新鲜度差异；本票只标注，不动 pg 镜像。
+test('pg：vectorSearch top5 与 sqlite 侧 id 集合与顺序一致', { skip: !hasPg || !fs.existsSync(MEMORY_DB) }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-backend-case-'));
   const copy = path.join(tmp, 'memory.db');
   for (const suf of ['', '-wal', '-shm']) if (fs.existsSync(MEMORY_DB + suf)) fs.copyFileSync(MEMORY_DB + suf, copy + suf);
@@ -97,7 +100,7 @@ test('pg：vectorSearch top5 与 sqlite 侧 id 集合与顺序一致', { skip: !
   }
 });
 
-test('pg：事务中途抛错回滚干净', { skip: !hasPg }, () => {
+test('pg：事务中途抛错回滚干净', { skip: !hasPg }, async () => {
   const backend = pg();
   const id = `m_pgtest_${Date.now().toString(36)}_tx`;
   try {
@@ -113,7 +116,7 @@ test('pg：事务中途抛错回滚干净', { skip: !hasPg }, () => {
   }
 });
 
-test('pg：readTransaction 能读且不吞错', { skip: !hasPg }, () => {
+test('pg：readTransaction 能读且不吞错', { skip: !hasPg }, async () => {
   const backend = pg();
   try {
     const count = backend.readTransaction(() => backend.memories.count());

@@ -84,6 +84,7 @@ export function nodeSqliteDriver(db: DatabaseSync): SqliteHandle {
       } as never;
     },
     exec(sql: string): void { db.exec(sql); },
+    loadExtension(file: string): void { db.loadExtension(file); },
     pragma(source: string, options: { simple?: boolean } = {}): unknown {
       const rows = db.prepare(`PRAGMA ${source}`).all();
       return options.simple ? (rows[0] ?? undefined) : rows;

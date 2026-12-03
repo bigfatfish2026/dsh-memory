@@ -27,6 +27,9 @@ import { runEntityQueueOnce } from '../lib/entity-worker.js';
 import { gateEntityName, insertMemoryEntity, upsertEntity } from '../lib/entity-gate.js';
 import { writeSupersedesLink } from '../lib/memory-link.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -67,7 +70,7 @@ const MEM_KNOWN = '2026-11-10 树莓派温度 45 度，风扇 3000 转，dsh-mem
 const MEM_UNKNOWN = '把 mikan 的番剧订阅改成 1080p';
 const MEM_NUMBERS = '跑了 12345 次，耗时 987 ms，失败 0 次';
 
-function makeStore({ entityQueue = {} } = {}) {
+async function makeStore({ entityQueue = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-memsave-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -112,7 +115,7 @@ function makeStore({ entityQueue = {} } = {}) {
     logger: { info() {}, warn() {} },
     pipeline: { writeGate: false },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   return { store, dir, dbPath, cfg, applied };
 }
 
@@ -136,8 +139,8 @@ function toolsOf(store, cfg) {
   return tools;
 }
 
-test('签名硬切：memory_save 只剩 text / tags / type', () => {
-  const { store, cfg } = makeStore();
+test('签名硬切：memory_save 只剩 text / tags / type', async () => {
+  const { store, cfg } = await makeStore();
   const tool = toolsOf(store, cfg).find((t) => t.name === 'memory_save');
   const props = tool.parameters.properties || {};
   assert.deepEqual(Object.keys(props).sort(), ['tags', 'text', 'type']);
@@ -151,7 +154,7 @@ test('签名硬切：memory_save 只剩 text / tags / type', () => {
 });
 
 test('删掉的参数被忽略，日期从正文头部反抽，实体由服务端补', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const tool = toolsOf(store, cfg).find((t) => t.name === 'memory_save');
   const out = await tool.execute({
     text: MEM_KNOWN,
@@ -172,7 +175,7 @@ test('删掉的参数被忽略，日期从正文头部反抽，实体由服务�
 });
 
 test('supersedes 传了也不认：不写取代关系、不归档旧条，只留一行 WARN', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const old = await store.save('2026-11-01 树莓派整理时间每天 04:30 一次', ['infra'], 'agent', { type: 'world' });
   const tool = toolsOf(store, cfg).find((t) => t.name === 'memory_save');
   const out = await tool.execute({
@@ -194,7 +197,7 @@ test('supersedes 传了也不认：不写取代关系、不归档旧条，只留
 });
 
 test('粗实体：已知命中 origin=rule，未知/纯数字空着，靠队列补', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const a = await store.save(MEM_KNOWN, ['infra'], 'agent', { type: 'world' });
   const b = await store.save(MEM_UNKNOWN, ['anime'], 'agent', { type: 'world' });
   const c = await store.save(MEM_NUMBERS, ['bench'], 'agent', { type: 'world' });
@@ -219,7 +222,7 @@ test('粗实体：已知命中 origin=rule，未知/纯数字空着，靠队列�
 });
 
 test('入队 + 幂等：三条三行，dedupe_key=memory_id，重复入队不加行', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const a = await store.save(MEM_KNOWN, ['infra'], 'agent', { type: 'world' });
   const b = await store.save(MEM_UNKNOWN, ['anime'], 'agent', { type: 'world' });
   const c = await store.save(MEM_NUMBERS, ['bench'], 'agent', { type: 'world' });
@@ -232,21 +235,21 @@ test('入队 + 幂等：三条三行，dedupe_key=memory_id，重复入队不加
   assert.deepEqual(JSON.parse(q[0].payload_json), { memory_id: q[0].dedupe_key });
 
   // 再入队两条（同一批 memory_id）：只刷新，不加行
-  enqueueEntityExtract(store.db(), { memoryId: a.id });
-  enqueueEntityExtract(store.db(), { memoryId: a.id });
+  await enqueueEntityExtract(store.db(), { memoryId: a.id });
+  await enqueueEntityExtract(store.db(), { memoryId: a.id });
   assert.equal(count(dbPath, 'SELECT count(*) AS n FROM curate_queue'), 3, 'dedupe_key 挡住重复');
 
   // memory_entity 幂等：同 (memory_id, entity_id, role) 插两次只有一行
-  const ent = upsertEntity(store.db(), { norm: '树莓派', display: '树莓派', etype: 'device' });
-  const first = insertMemoryEntity(store.db(), { memoryId: b.id, entityId: ent.id, ts: '', origin: 'agent' });
-  const second = insertMemoryEntity(store.db(), { memoryId: b.id, entityId: ent.id, ts: '', origin: 'agent' });
+  const ent = await upsertEntity(store.db(), { norm: '树莓派', display: '树莓派', etype: 'device' });
+  const first = await insertMemoryEntity(store.db(), { memoryId: b.id, entityId: ent.id, ts: '', origin: 'agent' });
+  const second = await insertMemoryEntity(store.db(), { memoryId: b.id, entityId: ent.id, ts: '', origin: 'agent' });
   assert.equal(first, true);
   assert.equal(second, false);
   assert.equal(count(dbPath, 'SELECT count(*) AS n FROM memory_entity WHERE memory_id=?', b.id), 1);
 });
 
 test('领取/租约/重试：两步 CAS 不重复领，过期回 ready，3 次失败转 dead', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const a = await store.save(MEM_KNOWN, [], 'agent', {});
   const b = await store.save(MEM_UNKNOWN, [], 'agent', {});
   const c = await store.save(MEM_NUMBERS, [], 'agent', {});
@@ -254,75 +257,75 @@ test('领取/租约/重试：两步 CAS 不重复领，过期回 ready，3 次�
   const db = store.db();
   const t0 = 1_800_000_000_000;
 
-  const first = claimBatch(db, { owner: 'test:1', batch: 8, now: t0, leaseMs: 1000 });
+  const first = await claimBatch(db, { owner: 'test:1', batch: 8, now: t0, leaseMs: 1000 });
   assert.equal(first.length, 3, '一批领完三条');
   assert.ok(first.every((r) => r.attempts === 1));
-  assert.equal(claimBatch(db, { owner: 'test:2', batch: 8, now: t0 + 10, leaseMs: 1000 }).length, 0, '租约内不许重复领');
+  assert.equal((await claimBatch(db, { owner: 'test:2', batch: 8, now: t0 + 10, leaseMs: 1000 })).length, 0, '租约内不许重复领');
 
-  const reaped = reapExpired(db, { now: t0 + 5000 });
+  const reaped = await reapExpired(db, { now: t0 + 5000 });
   assert.equal(reaped, 3, '租约过期三条回 ready');
-  const again = claimBatch(db, { owner: 'test:3', batch: 8, now: t0 + 5001, leaseMs: 1000 });
+  const again = await claimBatch(db, { owner: 'test:3', batch: 8, now: t0 + 5001, leaseMs: 1000 });
   assert.equal(again.length, 3);
   assert.ok(again.every((r) => r.attempts === 2));
 
   const target = again[0];
-  const r2 = failOne(db, { id: target.id, attempts: target.attempts, error: 'timeout', now: t0 + 6000 });
+  const r2 = await failOne(db, { id: target.id, attempts: target.attempts, error: 'timeout', now: t0 + 6000 });
   assert.equal(r2.state, 'ready');
   assert.ok(r2.nextTryAt > t0 + 6000, '失败要退避');
 
-  const third = claimBatch(db, { owner: 'test:4', batch: 8, now: t0 + 6000 + 10 * 60000, leaseMs: 1000 });
+  const third = await claimBatch(db, { owner: 'test:4', batch: 8, now: t0 + 6000 + 10 * 60000, leaseMs: 1000 });
   const t3 = third.find((r) => r.id === target.id);
   assert.ok(t3, '退避到点后能再领');
   assert.equal(t3.attempts, 3);
-  const r3 = failOne(db, { id: t3.id, attempts: t3.attempts, error: 'still bad', now: t0 + 900000 });
+  const r3 = await failOne(db, { id: t3.id, attempts: t3.attempts, error: 'still bad', now: t0 + 900000 });
   assert.equal(r3.state, 'dead', '第 3 次失败转 dead');
-  const st = queueStats(db);
+  const st = await queueStats(db);
   assert.equal(st.dead, 1);
   assert.equal(st.leased, 2);
   // 剩下两条收尾，别把库留成脏的
-  for (const r of third.filter((x) => x.id !== t3.id)) failOne(db, { id: r.id, attempts: r.attempts, error: 'cleanup', now: t0 + 900001 });
+  for (const r of third.filter((x) => x.id !== t3.id)) await failOne(db, { id: r.id, attempts: r.attempts, error: 'cleanup', now: t0 + 900001 });
   assert.ok(count(dbPath, "SELECT count(*) AS n FROM curate_queue WHERE state='dead'") >= 1);
 });
 
 test('实体闸：原文不包含/类别不可判/泛词 df 三档', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const text = '合并这两条记忆时注意去重，别把 op 当成实体，也别把 stop 当实体，实体只留原文里的名字';
   assert.ok(text.length >= 25);
   const mem = await store.save(text, [], 'agent', {});
   await store.flushEntityQueue();
   const db = store.db();
 
-  const notInSource = gateEntityName({ db, memoryId: mem.id, text: '温度 45 度', rawName: '树莓派', etype: 'device' });
+  const notInSource = await gateEntityName({ target: db, memoryId: mem.id, text: '温度 45 度', rawName: '树莓派', etype: 'device' });
   assert.equal(notInSource.ok, false);
   assert.equal(notInSource.reason, 'not_in_source');
 
-  const unknown = gateEntityName({ db, memoryId: mem.id, text: 'zqx-thing 是新东西', rawName: 'zqx-thing', etype: 'unknown' });
+  const unknown = await gateEntityName({ target: db, memoryId: mem.id, text: 'zqx-thing 是新东西', rawName: 'zqx-thing', etype: 'unknown' });
   assert.equal(unknown.ok, false);
   assert.equal(unknown.reason, 'etype_unknown');
 
   // 泛词：合并 在 1 条 active 记忆里出现 1 次，genericDfMin=1 时就是 100% > 5%
-  const word = upsertEntity(db, { norm: '合并', display: '合并', etype: 'concept' });
-  insertMemoryEntity(db, { memoryId: mem.id, entityId: word.id, origin: 'agent' });
-  const generic = gateEntityName({
-    db, memoryId: mem.id, text,
+  const word = await upsertEntity(db, { norm: '合并', display: '合并', etype: 'concept' });
+  await insertMemoryEntity(db, { memoryId: mem.id, entityId: word.id, origin: 'agent' });
+  const generic = await gateEntityName({
+    target: db, memoryId: mem.id, text,
     rawName: '合并', etype: 'concept', genericDf: 0.05, genericDfMin: 1,
   });
   assert.equal(generic.ok, false);
   assert.equal(generic.reason, 'generic');
 
-  const good = gateEntityName({ db, memoryId: mem.id, text, rawName: '原文', etype: 'concept', genericDf: 0.05, genericDfMin: 20 });
+  const good = await gateEntityName({ target: db, memoryId: mem.id, text, rawName: '原文', etype: 'concept', genericDf: 0.05, genericDfMin: 20 });
   assert.equal(good.ok, true, 'df 没到最小次数的不算泛词');
   // 黑名单先于 df：这些词库里 df 还低（1-2），比例闸拦不到，必须显式拒
   for (const w of ['合并', '去重', 'op', 'stop']) {
-    const bad = gateEntityName({ db, memoryId: mem.id, text, rawName: w, etype: 'concept', genericDf: 0.05, genericDfMin: 20 });
+    const bad = await gateEntityName({ target: db, memoryId: mem.id, text, rawName: w, etype: 'concept', genericDf: 0.05, genericDfMin: 20 });
     assert.equal(bad.ok, false, `${w} 必须被泛词黑名单拒`);
     assert.equal(bad.reason, 'generic');
   }
   assert.equal(count(dbPath, "SELECT count(*) AS n FROM entity_issue WHERE reason='etype_unknown'"), 0, '闸本身不落库，落库由消费端做');
 });
 
-test('粗实体耗时：100 条正文均值 ≤3ms（票面预算）', () => {
-  const { dbPath } = makeStore();
+test('粗实体耗时：100 条正文均值 ≤3ms（票面预算）', async () => {
+  const { dbPath } = await makeStore();
   const db = new DatabaseSync(dbPath, { readOnly: true });
   let dict;
   try {
@@ -358,7 +361,7 @@ test('粗实体耗时：100 条正文均值 ≤3ms（票面预算）', () => {
 });
 
 test('消费端（假模型，不联网）：落库 origin=agent、队列 done、run 记录收尾', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const a = await store.save(MEM_KNOWN, [], 'agent', { type: 'world' });
   const b = await store.save(MEM_UNKNOWN, [], 'agent', { type: 'world' });
   await store.flushEntityQueue();
@@ -388,7 +391,7 @@ test('消费端（假模型，不联网）：落库 origin=agent、队列 done�
   assert.equal(calls[0].temperature, 0, '温度必须是 0');
   assert.equal(calls[0].maxTokens, undefined, '不传 maxTokens（2026-11-06 硬规矩）');
 
-  const st = queueStats(store.db());
+  const st = await queueStats(store.db());
   assert.equal(st.done, 2, '两条都置 done');
   assert.equal(st.ready, 0);
 
@@ -429,7 +432,7 @@ function fakeLlm(reply, seen = []) {
 }
 
 test('队列判取代：判出 supersedes 且 target active 就落 memory_link（origin=queue）', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const old = await store.save('2026-11-01 树莓派整理时间每天 04:30 一次', ['infra'], 'agent', { type: 'world' });
   await store.flushEntityQueue();
   finishQueueRows(store, [old.id]);
@@ -452,7 +455,7 @@ test('队列判取代：判出 supersedes 且 target active 就落 memory_link�
 });
 
 test('队列判取代：target 不是 active（已归档）就不写边', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const old = await store.save('2026-11-01 树莓派整理时间每天 04:30 一次', ['infra'], 'agent', { type: 'world' });
   await store.flushEntityQueue();
   finishQueueRows(store, [old.id]);
@@ -474,7 +477,7 @@ test('队列判取代：target 不是 active（已归档）就不写边', async 
 });
 
 test('队列判取代：候选为空就只抽实体，不判取代、不落边', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const mem = await store.save(MEM_UNKNOWN, ['anime'], 'agent', { type: 'world' });
   await store.flushEntityQueue();
   assert.equal(count(dbPath, 'SELECT count(*) AS n FROM memory_entity WHERE memory_id=?', mem.id), 0, '没有共享实体');
@@ -494,7 +497,7 @@ test('队列判取代：候选为空就只抽实体，不判取代、不落边',
 });
 
 test('整理轮不覆盖 origin=queue 的边：只补缺、不改已有', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const src = await store.save('2026-11-10 树莓派温度 51 度，风扇 3200 转', ['infra'], 'agent', { type: 'world' });
   const dst1 = await store.save('2026-11-01 树莓派温度 46 度，风扇 3000 转', ['infra'], 'agent', { type: 'world' });
   const dst2 = await store.save('2026-10-20 树莓派温度 44 度，风扇 2800 转', ['infra'], 'agent', { type: 'world' });
@@ -514,7 +517,7 @@ test('整理轮不覆盖 origin=queue 的边：只补缺、不改已有', async 
 });
 
 test('同步写入当场就把 entity_surface 记上；异步再补也不重复计数', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const a = await store.save(MEM_KNOWN, ['infra'], 'agent', { type: 'world' });
 
   // 同步：memory_save 落完，粗实体命中的两个实体必须已有 surface 行，不用等队列
@@ -526,8 +529,8 @@ test('同步写入当场就把 entity_surface 记上；异步再补也不重复�
   // 异步：模拟 entity_extract 消费落同一批实体（origin='agent'）——memory_entity 被 IGNORE，计数不许再动
   const db = store.db();
   for (const name of ['树莓派', 'dsh-memory']) {
-    const ent = upsertEntity(db, { norm: name, display: name, etype: 'device', countSurface: false });
-    insertMemoryEntity(db, { memoryId: a.id, entityId: ent.id, ts: a.ts, origin: 'agent' });
+    const ent = await upsertEntity(db, { norm: name, display: name, etype: 'device', countSurface: false });
+    await insertMemoryEntity(db, { memoryId: a.id, entityId: ent.id, ts: a.ts, origin: 'agent' });
   }
   const s2 = rows(dbPath, 'SELECT surface, count FROM entity_surface ORDER BY surface');
   assert.deepEqual(s2.map((r) => Number(r.count)), [1, 1], '同步 + 异步合计只 +1');
@@ -536,7 +539,7 @@ test('同步写入当场就把 entity_surface 记上；异步再补也不重复�
 /* ── 阶段 1 行为契约：单条隔离 / 空返回记账 ───────── */
 
 test('单条脏数据只回滚自己：同批另一条照常 done，坏条回 ready 等下一轮', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const good = await store.save('树莓派温度 45 度，风扇 3000 转', ['infra'], 'agent', { type: 'world' });
   const bad = await store.save('mikan 番剧订阅是 720p', ['anime'], 'agent', { type: 'world' });
   await store.flushEntityQueue();
@@ -571,7 +574,7 @@ test('单条脏数据只回滚自己：同批另一条照常 done，坏条回 re
 });
 
 test('结构坏的空返回记一次 attempts：没给 items 键不许静默 markDone', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const one = await store.save('树莓派温度 45 度', ['infra'], 'agent', { type: 'world' });
   await store.flushEntityQueue();
   const out = await runEntityQueueOnce({ store, cfg, llm: fakeLlm({ links: [] }), log: () => {} });
@@ -583,7 +586,7 @@ test('结构坏的空返回记一次 attempts：没给 items 键不许静默 mar
 });
 
 test('模型明确给 {"items":[]} 是有效 noop：收尾 done、不额外耗 attempts', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const one = await store.save('树莓派温度 45 度', ['infra'], 'agent', { type: 'world' });
   await store.flushEntityQueue();
   // 模拟下一轮：把可能的退避拨到现在

@@ -13,6 +13,9 @@ import {
 } from '../lib/lint-review.js';
 import { lintItems } from '../lib/text-lint.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 /* ─────────────── 假 llm ─────────────── */
 
 function textChunks(text) {
@@ -306,7 +309,7 @@ test('store.save：复核 keep 的标记让它过闸并留日志，没标记的�
   db.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('dim', '4');");
   db.exec('CREATE VIRTUAL TABLE IF NOT EXISTS vec_items USING vec0(embedding float[4] distance_metric=cosine);');
   db.exec('CREATE TABLE IF NOT EXISTS vec_map (rowid INTEGER PRIMARY KEY, id TEXT);');
-  const store = createStore({
+  const store = await readyStore({
     storePath: dir,
     storeLogFile: path.join(dir, 'store.log'),
     apiUrl: 'http://127.0.0.1:1',
@@ -336,7 +339,7 @@ test('store.save：复核 keep 的标记让它过闸并留日志，没标记的�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('buildLintRedoFeedback：一段话里带 violations 摘要与复核理由，不被 200 字切掉', () => {
+test('buildLintRedoFeedback：一段话里带 violations 摘要与复核理由，不被 200 字切掉', async () => {
   const feedback = buildLintRedoFeedback([
     {
       index: 1,
@@ -416,7 +419,7 @@ test('复核调用传细流：慢但活着不降级，真卡住才走 fallback',
   assert.ok(logs.some((l) => l.includes('[lint-review] fallback') && l.includes('空闲超时')));
 });
 
-test('提示词：文件名/行号只提供定位，缺完整陈述即使带路径也判 redo', () => {
+test('提示词：文件名/行号只提供定位，缺完整陈述即使带路径也判 redo', async () => {
   assert.match(LINT_REVIEW_SYSTEM, /文件名、行号、数字只提供定位/);
   assert.match(LINT_REVIEW_SYSTEM, /缺完整陈述（例如只有「lib\/gate\.js 的」）的片段即使带路径也判 redo/);
 });

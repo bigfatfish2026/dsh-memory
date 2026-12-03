@@ -95,7 +95,7 @@ test('lint: askActionsWithLint 拿到 ctx 与 llmOf，不再抛 ReferenceError',
   assert.equal(llm.calls.length, 1, '一个批次只发一次复核调用');
 });
 
-test('pool: planPoolQueues 认得 CLUSTER_PROMPT_SHELL_TOKENS，规划不再抛 ReferenceError', () => {
+test('pool: planPoolQueues 认得 CLUSTER_PROMPT_SHELL_TOKENS，规划不再抛 ReferenceError', async () => {
   const { dir, db } = freshDb('pool');
   const pool = createPool({
     ctx: {},
@@ -115,7 +115,7 @@ test('pool: planPoolQueues 认得 CLUSTER_PROMPT_SHELL_TOKENS，规划不再抛 
     ingest: { shortErr: (e) => String(e) },
   });
 
-  const counts = pool.planPoolQueues(db, { dryRun: false, lastSleepAt: Date.now() });
+  const counts = await pool.planPoolQueues(db, { dryRun: false, lastSleepAt: Date.now() });
   assert.equal(counts.files, 0, '空 sessions 目录：0 个文件');
   assert.equal(counts.sweep, 1, '作废清扫每天一条');
   assert.equal(counts.tidy, 1, '实体整理每天一条');
@@ -192,7 +192,7 @@ test('pool-pass: pooledSleepPass 记 curate_run 账，owner 是本实例的 slee
   assert.equal(String(rows[0].owner), SLEEP_OWNER, 'owner 是本实例的 sleepOwner，不是空串');
 });
 
-test('setup: 启动时打出拼 prompt 窗口日志（windowSessionOf 走 env）', () => {
+test('setup: 启动时打出拼 prompt 窗口日志（windowSessionOf 走 env）', async () => {
   const { dir, db } = freshDb('setup');
   const warns = [];
   const ctx = {
@@ -236,7 +236,7 @@ test('setup: 启动时打出拼 prompt 窗口日志（windowSessionOf 走 env）
   );
 });
 
-test('scheduler: archive 钩子真把 .md 写进 archiveDir', () => {
+test('scheduler: archive 钩子真把 .md 写进 archiveDir', async () => {
   const dir = tmpDir('archive');
   const archiveDir = path.join(dir, 'archive');
   let service = null;

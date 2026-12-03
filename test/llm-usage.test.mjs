@@ -34,7 +34,7 @@ async function drain(stream) {
   return out;
 }
 
-test('usageFrom：认 camel / snake / completionTokens，认不出返回 null', () => {
+test('usageFrom：认 camel / snake / completionTokens，认不出返回 null', async () => {
   assert.deepEqual(usageFrom({ type: 'usage', usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 3, reasoningTokens: 2 } }), {
     input: 10, output: 5, cacheRead: 3, reasoning: 2,
   });
@@ -44,7 +44,7 @@ test('usageFrom：认 camel / snake / completionTokens，认不出返回 null', 
   assert.equal(usageFrom({ type: 'text-delta', text: 'x' }), null);
 });
 
-test('formatUsageLine：固定字段顺序，拿不到的数写 ?', () => {
+test('formatUsageLine：固定字段顺序，拿不到的数写 ?', async () => {
   const line = formatUsageLine({ site: 'merge', provider: 'magpie', model: 'group/ds', usage: { input: 1, output: 2, cacheRead: 0, reasoning: 3 }, ms: 12, ok: true });
   assert.equal(line, '[usage] site=merge provider=magpie model=group/ds in=1 out=2 cacheRead=0 reason=3 ms=12 ok=1');
   const unknown = formatUsageLine({ site: 'split', ms: 5, ok: false, error: new Error('断流') });

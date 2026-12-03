@@ -126,10 +126,10 @@ function fakeLlm({ badWords = [] } = {}) {
   return llm;
 }
 
-function seedOps(db, rows, order = 'asc') {
+async function seedOps(db, rows, order = 'asc') {
   const list = order === 'desc' ? [...rows].reverse() : rows;
   for (const row of list) {
-    enqueue(db, 'split_item', row.id, { source_id: row.id, text: row.text, type: 'world' });
+    await enqueue(db, 'split_item', row.id, { source_id: row.id, text: row.text, type: 'world' });
   }
 }
 
@@ -148,7 +148,7 @@ test('20 条 + 并发 4：全部处理、写库峰值 1、顺序无关结果一�
     const rows = sourceRows(20);
     const store = fakeStore(rows);
     const llm = fakeLlm();
-    seedOps(db, rows, order);
+    await seedOps(db, rows, order);
     const logs = [];
     const stats = await consumeSplitOps({
       db, store, llm, limit: Infinity, concurrency: 4, log: (line) => logs.push(line),
@@ -188,7 +188,7 @@ test('单条失败：其他照常、只 attempts+1、同轮不原地重试', asy
   rows[1].text = `${rows[1].text}坏条`;
   const store = fakeStore(rows);
   const llm = fakeLlm({ badWords: ['坏条'] });
-  seedOps(db, rows);
+  await seedOps(db, rows);
 
   const logs = [];
   const stats = await consumeSplitOps({
@@ -221,7 +221,7 @@ test('自适应关闭 → 用固定值；固定值就是实际路数', async () 
   const rows = sourceRows(8);
   const store = fakeStore(rows);
   const llm = fakeLlm();
-  seedOps(db, rows);
+  await seedOps(db, rows);
   const stats = await consumeSplitOps({
     db, store, llm, limit: Infinity, concurrency: pick.conc,
   });
@@ -242,7 +242,7 @@ test('预领粒度：同时在 running 的条数不超过领活批次（不重�
     const n = Number(db.prepare("SELECT count(*) AS n FROM pending_ops WHERE status = 'running'").get()?.n ?? 0);
     runningPeak = Math.max(runningPeak, n);
   });
-  seedOps(db, rows);
+  await seedOps(db, rows);
 
   const stats = await consumeSplitOps({ db, store, llm, limit: Infinity, concurrency: 4 });
   db.close();

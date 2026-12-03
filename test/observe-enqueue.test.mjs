@@ -28,6 +28,9 @@ import { hasObserveTaskTable } from '../lib/store/observe-queue.js';
 import { notifyEntitiesChanged } from '../lib/store/observe-notify.js';
 import { applyObserveSchema } from '../scripts/apply-observe-schema.mjs';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -65,7 +68,7 @@ INSERT INTO meta(key, value) VALUES ('dim', '4');
 `;
 
 /** 临时库 + store；withObserve=false 用来验「缺表」，observe=false 用来验开关。 */
-function makeStore({ observe = true, withObserve = true } = {}) {
+async function makeStore({ observe = true, withObserve = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-observe-enqueue-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -91,7 +94,7 @@ function makeStore({ observe = true, withObserve = true } = {}) {
     pipeline: { textLint: false, writeGate: false },
     observe: { enabled: observe },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   // entity-graph 的开关平时由插件 apply() 设（index.ts）；测试绕过 apply，这里照同一口径设。
   entityGraphOf(store.db()).setObserveEnabled(observe);
   return { store, dir, dbPath, cfg };
@@ -108,7 +111,7 @@ function rowOf(store, key) {
 }
 
 test('新建记忆：实体登记为 pending、reason=new-memory', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const rec = await store.save('2026-11-21 树莓派温度 45 度', ['infra'], 'agent', {
     type: 'world', entities: ['树莓派'],
   });
@@ -123,7 +126,7 @@ test('新建记忆：实体登记为 pending、reason=new-memory', async () => {
 });
 
 test('正文改写：旧实体 A 和新实体 B 都登记，reason=rewrite', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const rec = await store.save('2026-11-20 Alpha 的情况', ['x'], 'agent', {
     type: 'world', entities: ['Alpha'],
   });
@@ -137,7 +140,7 @@ test('正文改写：旧实体 A 和新实体 B 都登记，reason=rewrite', asy
 });
 
 test('合并：源条实体和新条实体都有行，reason=merge', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const one = await store.save('2026-11-20 源甲的一条', ['x'], 'agent', { type: 'world', entities: ['源甲'] });
   const two = await store.save('2026-11-20 源乙的一条', ['x'], 'agent', { type: 'world', entities: ['源乙'] });
   const merged = await store.merge([one.id, two.id], '2026-11-21 源甲和源乙合成一条', ['x'], { type: 'world' });
@@ -150,7 +153,7 @@ test('合并：源条实体和新条实体都有行，reason=merge', async () =>
 });
 
 test('归档：被归档条实体有行，reason=archive', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const rec = await store.save('2026-11-21 归档目标实体的一条', ['x'], 'agent', {
     type: 'world', entities: ['归档目标实体'],
   });
@@ -159,17 +162,17 @@ test('归档：被归档条实体有行，reason=archive', async () => {
 });
 
 test('挂载晚到：origin=agent 后补挂载登记 mount-late，origin=rule 不重复登记', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const db = store.db();
   const ins = db.prepare('INSERT INTO entities(norm, display, etype) VALUES (?, ?, ?)');
   const late = ins.run('晚到实体', '晚到实体', 'concept').lastInsertRowid;
   const sync = ins.run('同步实体', '同步实体', 'concept').lastInsertRowid;
 
-  assert.equal(insertMemoryEntity(db, { memoryId: 'm_late', entityId: Number(late), origin: 'agent' }), true);
+  assert.equal(await insertMemoryEntity(db, { memoryId: 'm_late', entityId: Number(late), origin: 'agent' }), true);
   assert.equal(String(rowOf(store, '晚到实体').reason), 'mount-late');
   assert.equal(Number(rowOf(store, '晚到实体').entity_id), Number(late), 'entity_id 要一起写进队列行');
 
-  assert.equal(insertMemoryEntity(db, { memoryId: 'm_rule', entityId: Number(sync), origin: 'rule' }), true);
+  assert.equal(await insertMemoryEntity(db, { memoryId: 'm_rule', entityId: Number(sync), origin: 'rule' }), true);
   assert.equal(
     db.prepare('SELECT count(*) AS n FROM observe_task WHERE entity_key = ?').get('同步实体').n,
     0,
@@ -178,7 +181,7 @@ test('挂载晚到：origin=agent 后补挂载登记 mount-late，origin=rule �
 });
 
 test('拆分：父条实体与子段实体都有行，reason=split', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const rec = await store.save('2026-11-21 父实体的一条长记忆', ['x'], 'agent', {
     type: 'world', entities: ['父实体'],
   });
@@ -195,7 +198,7 @@ test('拆分：父条实体与子段实体都有行，reason=split', async () =>
 });
 
 test('observe.enabled=false：一行都不写，原写入照常', async () => {
-  const { store } = makeStore({ observe: false });
+  const { store } = await makeStore({ observe: false });
   const rec = await store.save('2026-11-21 开关关着的一条', ['x'], 'agent', {
     type: 'world', entities: ['关着实体'],
   });
@@ -205,14 +208,14 @@ test('observe.enabled=false：一行都不写，原写入照常', async () => {
 });
 
 test('外层事务回滚：observe_task 不留行', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const db = store.db();
   const eid = db.prepare('INSERT INTO entities(norm, display, etype) VALUES (?, ?, ?)')
     .run('回滚实体', '回滚实体', 'concept').lastInsertRowid;
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    insertMemoryEntity(db, { memoryId: 'm_rollback', entityId: Number(eid), origin: 'agent' });
+    await insertMemoryEntity(db, { memoryId: 'm_rollback', entityId: Number(eid), origin: 'agent' });
     assert.ok(rowOf(store, '回滚实体'), '回滚前登记确实写进去了');
     throw new Error('人为抛错');
   } catch {
@@ -228,8 +231,8 @@ test('外层事务回滚：observe_task 不留行', async () => {
 });
 
 test('缺 observe_task 表：不报错，原写入不受影响', async () => {
-  const { store } = makeStore({ withObserve: false });
-  assert.equal(hasObserveTaskTable(store.db()), false);
+  const { store } = await makeStore({ withObserve: false });
+  assert.equal(await hasObserveTaskTable(store.db()), false);
   const rec = await store.save('2026-11-21 老库还没跑迁移的一条', ['x'], 'agent', {
     type: 'world', entities: ['老库实体'],
   });
@@ -238,7 +241,7 @@ test('缺 observe_task 表：不报错，原写入不受影响', async () => {
 });
 
 test('同一实体重复登记：只有一行，version 递增（大小写归一后算同一个键）', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   await store.save('2026-11-20 Raspberry Pi 第一次', ['x'], 'agent', { type: 'world', entities: ['Raspberry Pi'] });
   await store.save('2026-11-21 raspberry pi 第二次', ['x'], 'agent', { type: 'world', entities: ['raspberry pi'] });
 
@@ -247,8 +250,8 @@ test('同一实体重复登记：只有一行，version 递增（大小写归一
   assert.equal(Number(rows[0].version), 2, '第二次登记只涨 version');
 });
 
-test('登记端按 etype 收口：file/config/tool/unknown 跳过，person 与查不到 etype 的照旧入队', () => {
-  const { store } = makeStore();
+test('登记端按 etype 收口：file/config/tool/unknown 跳过，person 与查不到 etype 的照旧入队', async () => {
+  const { store } = await makeStore();
   const db = store.db();
   const ins = db.prepare('INSERT INTO entities(norm, display, etype) VALUES (?, ?, ?)');
   for (const [norm, etype] of [
@@ -260,7 +263,7 @@ test('登记端按 etype 收口：file/config/tool/unknown 跳过，person 与�
     ['树莓派', 'device'],
   ]) ins.run(norm, norm, etype);
 
-  const n = notifyEntitiesChanged(
+  const n = await notifyEntitiesChanged(
     db,
     ['readonly', 'providers.json', 'bash', '某个未知', 'Anri', '树莓派', '没有实体行'],
     'new-memory',
@@ -271,7 +274,7 @@ test('登记端按 etype 收口：file/config/tool/unknown 跳过，person 与�
 
   // 缺 entities 表 = 查不到 etype：照旧放行，别把未知当脏
   db.exec('DROP TABLE entities');
-  assert.equal(notifyEntitiesChanged(db, ['another'], 'rewrite'), 1, '缺 entities 表照旧登记');
+  assert.equal(await notifyEntitiesChanged(db, ['another'], 'rewrite'), 1, '缺 entities 表照旧登记');
   assert.ok(
     observeRows(store).some((row) => String(row.entity_key) === 'another'),
     '缺表时新键也要有行',

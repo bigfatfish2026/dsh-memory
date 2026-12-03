@@ -249,7 +249,7 @@ test('串行闸：两批并发调用，桥侧同一时刻只有一个在途请�
   }
 });
 
-test('配置归一：开关只认严格 true，batchSize 夹到硬上限，baseUrl 去尾斜杠', () => {
+test('配置归一：开关只认严格 true，batchSize 夹到硬上限，baseUrl 去尾斜杠', async () => {
   assert.equal(conflictDecideCfgOf(undefined).enabled, false);
   assert.equal(conflictDecideCfgOf({ enabled: 'true' }).enabled, false, '字符串 true 不许误开');
   assert.equal(conflictDecideCfgOf({ enabled: true }).batchSize, 8);

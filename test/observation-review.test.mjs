@@ -27,6 +27,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { applyCurateSchema } from '../scripts/apply-curate-schema.mjs';
 import { applyObserveSchema } from '../scripts/apply-observe-schema.mjs';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -65,7 +68,7 @@ INSERT INTO meta(key, value) VALUES ('dim', '4');
 `;
 
 /** 临时库 + 真 store；observe/pipeline 开关按测试需要打开。 */
-function makeStore() {
+async function makeStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-observation-review-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -91,7 +94,7 @@ function makeStore() {
     pipeline: { textLint: false, writeGate: false },
     observe: { enabled: true },
   };
-  return { store: createStore(cfg), cfg, dir, dbPath };
+  return { store: await readyStore(cfg), cfg, dir, dbPath };
 }
 
 function count(store, sql, ...params) {
@@ -143,10 +146,10 @@ async function seedObservation(store, evidenceIds, text = '树莓派 2026-11-21 
 }
 
 test('证据归档且只剩 1 个独立来源：观察 archived、reason 与 epoch 正确、队列有登记', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store, 2);
   const obs = await seedObservation(store, [a.id, b.id]);
-  const epochBefore = store.observationVersion();
+  const epochBefore = await store.observationVersion();
   clearQueue(store);
 
   await store.archive(a.id, '过期了');
@@ -155,16 +158,16 @@ test('证据归档且只剩 1 个独立来源：观察 archived、reason 与 epo
   assert.equal(String(row.status), 'archived', '独立来源不足 2 条必须归档');
   assert.equal(String(row.reason), 'evidence-archive');
   assert.deepEqual(edgesOf(store, obs.id), [b.id], '失效证据的边必须删掉');
-  assert.equal(store.observationVersion(), epochBefore + 1, '任何状态变化都要 bump 观察版本');
+  assert.equal(await store.observationVersion(), epochBefore + 1, '任何状态变化都要 bump 观察版本');
   assert.equal(count(store, 'SELECT count(*) AS n FROM observe_task'), 1, '归档写路径仍要登记实体');
   assert.equal(String(queueRows(store)[0].entity_key), '树莓派');
 });
 
 test('证据归档但还有 2 个独立来源：转 pending_review，并登记 review 任务', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b, c] = await seedEvidence(store, 3);
   const obs = await seedObservation(store, [a.id, b.id, c.id]);
-  const epochBefore = store.observationVersion();
+  const epochBefore = await store.observationVersion();
   clearQueue(store);
 
   await store.archive(a.id, '过期了');
@@ -174,14 +177,14 @@ test('证据归档但还有 2 个独立来源：转 pending_review，并登记 r
   assert.equal(String(row.reason), 'evidence-archive');
   assert.deepEqual(edgesOf(store, obs.id), [b.id, c.id]);
   assert.equal(extraOf(row).needsModelReview, undefined, '归档不额外标 needsModelReview');
-  assert.equal(store.observationVersion(), epochBefore + 1);
+  assert.equal(await store.observationVersion(), epochBefore + 1);
   assert.equal(queueRows(store).length, 1);
   assert.equal(String(queueRows(store)[0].reason), 'review');
   assert.equal(count(store, "SELECT count(*) AS n FROM observe_task WHERE status='pending'"), 1);
 });
 
 test('合并：证据边 dst 改成后继，后继 active；后继不活则删边', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store, 2);
   const obs = await seedObservation(store, [a.id, b.id]);
   clearQueue(store);
@@ -203,14 +206,14 @@ test('合并：证据边 dst 改成后继，后继 active；后继不活则删�
 });
 
 test('合并后继被归档：删边而不是改指死条', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store, 2);
   const dead = await seedEvidence(store, 1);
   await store.archive(dead[0].id, '先归档，等会儿当不合法后继');
   const obs = await seedObservation(store, [a.id, b.id]);
   clearQueue(store);
 
-  const result = reviewObservationsOnEvidenceChange(store.db(), {
+  const result = await reviewObservationsOnEvidenceChange(store.db(), {
     kind: 'merge',
     evidenceIds: [a.id],
     successorOf: { [a.id]: dead[0].id },
@@ -222,10 +225,10 @@ test('合并后继被归档：删边而不是改指死条', async () => {
 });
 
 test('正文改写：pending_review、证据边不动、needsModelReview=true', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store, 2);
   const obs = await seedObservation(store, [a.id, b.id]);
-  const epochBefore = store.observationVersion();
+  const epochBefore = await store.observationVersion();
   clearQueue(store);
 
   await store.update(a.id, { text: '2026-11-21 树莓派温度 46 度，风扇转速略有波动' });
@@ -236,12 +239,12 @@ test('正文改写：pending_review、证据边不动、needsModelReview=true', 
   assert.deepEqual(edgesOf(store, obs.id), [a.id, b.id], '改写不改边');
   assert.equal(extraOf(row).needsModelReview, true);
   assert.equal(extraOf(row).autoObservation, true, '原有 extra 标记必须保留');
-  assert.equal(store.observationVersion(), epochBefore + 1);
+  assert.equal(await store.observationVersion(), epochBefore + 1);
   assert.equal(String(queueRows(store)[0].reason), 'review');
 });
 
 test('来源根去重：同一原条两片只算 1 个来源，归档一片后仍归档', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store, 2);
   // 模拟拆分：两片来源都指向同一个父条 id
   store.db().prepare('UPDATE memories SET source = ? WHERE id IN (?, ?)')
@@ -258,7 +261,7 @@ test('来源根去重：同一原条两片只算 1 个来源，归档一片后�
 });
 
 test('手工观察（无 autoObservation）不被碰', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store, 2);
   const obs = await seedObservation(store, [a.id, b.id]);
   // 去掉自动标记：模拟手工写的 observation（仍保留证据边）
@@ -274,12 +277,12 @@ test('手工观察（无 autoObservation）不被碰', async () => {
 });
 
 test('防循环：观察自己被归档时不产生新的 review 登记', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store, 2);
   const obs = await seedObservation(store, [a.id, b.id]);
   clearQueue(store);
 
-  const result = reviewObservationsOnEvidenceChange(store.db(), {
+  const result = await reviewObservationsOnEvidenceChange(store.db(), {
     kind: 'archive',
     evidenceIds: [a.id, b.id],
   });
@@ -292,11 +295,11 @@ test('防循环：观察自己被归档时不产生新的 review 登记', async 
 });
 
 test('没有 derived_from 边：无操作、不报错', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a] = await seedEvidence(store, 1);
   clearQueue(store);
 
-  const result = reviewObservationsOnEvidenceChange(store.db(), {
+  const result = await reviewObservationsOnEvidenceChange(store.db(), {
     kind: 'archive',
     evidenceIds: [a.id],
   });
@@ -310,10 +313,10 @@ test('没有 derived_from 边：无操作、不报错', async () => {
 });
 
 test('独立解挂：边保留但转 pending_review，needsModelReview=true', async () => {
-  const { store } = makeStore();
+  const { store } = await makeStore();
   const [a, b] = await seedEvidence(store, 2);
   const obs = await seedObservation(store, [a.id, b.id]);
-  const epochBefore = store.observationVersion();
+  const epochBefore = await store.observationVersion();
   clearQueue(store);
   // 显式 entities 的 save 不落 memory_entity（粗实体为空），这里直接补一行挂载
   store.db().prepare(
@@ -321,7 +324,7 @@ test('独立解挂：边保留但转 pending_review，needsModelReview=true', as
      VALUES (?, 1, 'about', '', 'active', '{}', 0, '', 'rule')`,
   ).run(a.id);
 
-  const removed = entityGraphOf(store.db()).deleteMemoryEntity({ memoryId: a.id });
+  const removed = await entityGraphOf(store.db()).deleteMemoryEntity({ memoryId: a.id });
   assert.equal(removed > 0, true, 'a 必须先有挂载');
 
   const row = rowOf(store, obs.id);
@@ -329,5 +332,5 @@ test('独立解挂：边保留但转 pending_review，needsModelReview=true', as
   assert.equal(String(row.reason), 'evidence-unmount');
   assert.deepEqual(edgesOf(store, obs.id), [a.id, b.id], '解挂不改证据边');
   assert.equal(extraOf(row).needsModelReview, true);
-  assert.equal(store.observationVersion(), epochBefore + 1);
+  assert.equal(await store.observationVersion(), epochBefore + 1);
 });

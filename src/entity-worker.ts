@@ -20,7 +20,11 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import type { BackendAsync } from './store/backend-async.js';
+import type { StoreDb } from './store/sql/types.js';
+import { backendTarget, syncDbOf } from './store/backend-target.js';
 import { backendOf } from './store/sqlite-backend.js';
+import type { BackendTarget } from './store/backend-target.js';
 import { isWorkerSession } from './consolidate.js';
 import * as paths from './shared/paths.js';
 import { extractEntities, judgeLinks } from './agents/entity.js';
@@ -40,7 +44,7 @@ import {
 import type { CurateClaim } from './entity-queue.js';
 import { gateEntityName, upsertEntity, insertMemoryEntity, entityIssue } from './entity-gate.js';
 import { personResolverOf } from './person-resolve.js';
-import { roleNormSet } from './person-relation.js';
+import { roleNormSetAsync } from './person-relation.js';
 import { hasMemoryLinkTable, writeSupersedesLink } from './memory-link.js';
 import { keyLog } from './file-log.js';
 import type { KeyLogConfig } from './file-log.js';
@@ -49,7 +53,6 @@ import type { LlmServiceLike } from './llm-service.js';
 import { selectCurateConcurrency, formatStageAdaptiveLog } from './concurrency.js';
 import type { ConcurrencyConfig } from './concurrency.js';
 import { ensureDirFor } from './shared/fs.js';
-import { withTransaction, withSavepoint } from './shared/tx.js';
 import type { LedgerCounts, LedgerId } from './ledger.js';
 
 /** entityQueue 这一段读到的配置面；其余键照旧透传。 */
@@ -138,7 +141,26 @@ export interface EntityQueueOnceResult {
 
 /** store 只用到 db() 一个方法。 */
 export interface QueueStoreLike {
+  backend?: BackendAsync<StoreDb>;
   db?: () => DatabaseSync;
+}
+
+/** 事务/保存点：调用方给的是 BackendAsync，同步 SQL 全走 await backend.*。 */
+async function withBackendTransaction<T>(backend: BackendAsync<StoreDb>, fn: () => Promise<T>): Promise<T> {
+  return backend.transaction(async () => fn());
+}
+
+async function withBackendSavepoint<T>(backend: BackendAsync<StoreDb>, name: string, fn: () => Promise<T>): Promise<T> {
+  await backend.exec(`SAVEPOINT ${name}`);
+  try {
+    const out = await fn();
+    await backend.exec(`RELEASE ${name}`);
+    return out;
+  } catch (error) {
+    try { await backend.exec(`ROLLBACK TO ${name}`); } catch { /* savepoint 自己没了由外层兜底 */ }
+    try { await backend.exec(`RELEASE ${name}`); } catch { /* 同上 */ }
+    throw error;
+  }
 }
 
 /** setupEntityQueue 的返回面：tick / stats / dispose。 */
@@ -168,10 +190,10 @@ const LINK_CANDIDATES = 3;
  * 时机：必须在本条 memory_entity 落库之后调用。本条没有
  * 实体行时 me1 join 恒空——第一次进队列的记忆在抽实体之前算候选，永远只能拿到空数组。
  */
-export function linkCandidates(db: DatabaseSync | null | undefined, memoryId: unknown, { limit = LINK_CANDIDATES }: { limit?: number } = {}): LinkCandidateRow[] {
-  if (!db || !memoryId) return [];
+export async function linkCandidates(target: BackendTarget | null | undefined, memoryId: unknown, { limit = LINK_CANDIDATES }: { limit?: number } = {}): Promise<LinkCandidateRow[]> {
+  if (!target || !memoryId) return [];
   try {
-    return backendOf(db).entities.linkCandidates(String(memoryId), Math.max(1, Number(limit) || LINK_CANDIDATES))
+    return (await backendTarget(target).entities.linkCandidates(String(memoryId), Math.max(1, Number(limit) || LINK_CANDIDATES)))
       .map((r) => ({ id: String(r.id), text: String(r.text || ''), ts: String(r.ts || '') }));
   } catch {
     return [];
@@ -200,10 +222,10 @@ export function entityLog(cfg: EntityWorkerConfig | null | undefined, line: stri
   keyLog(cfg, line);
 }
 
-function startRun(db: DatabaseSync, { now = Date.now(), channel = 'curate' }: { now?: number; channel?: string } = {}): string | null {
+async function startRun(target: BackendTarget, { now = Date.now(), channel = 'curate' }: { now?: number; channel?: string } = {}): Promise<string | null> {
   const runId = `r_${now.toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
   try {
-    backendOf(db).queues.startCurateRun({
+    await backendTarget(target).queues.startCurateRun({
       runId, channel, stage: 'entity_extract', owner: leaseOwner(), leaseExpires: now + LEASE_MS, now,
     });
   } catch {
@@ -212,10 +234,10 @@ function startRun(db: DatabaseSync, { now = Date.now(), channel = 'curate' }: { 
   return runId;
 }
 
-function finishRun(db: DatabaseSync, runId: string | null, { state = 'done', cursor = {}, budget = {}, now = Date.now(), stopReason = '' }: { state?: string; cursor?: Record<string, unknown>; budget?: Record<string, unknown>; now?: number; stopReason?: unknown } = {}): void {
+async function finishRun(target: BackendTarget, runId: string | null, { state = 'done', cursor = {}, budget = {}, now = Date.now(), stopReason = '' }: { state?: string; cursor?: Record<string, unknown>; budget?: Record<string, unknown>; now?: number; stopReason?: unknown } = {}): Promise<void> {
   if (!runId) return;
   try {
-    backendOf(db).queues.finishCurateRun({
+    await backendTarget(target).queues.finishCurateRun({
       runId, state, cursor: JSON.stringify(cursor), budget: JSON.stringify(budget), now,
       stopReason: String(stopReason),
     });
@@ -238,10 +260,10 @@ function finishRun(db: DatabaseSync, runId: string | null, { state = 'done', cur
  *
  * @returns {number} 回收了几条
  */
-export function reapStaleRuns(db: DatabaseSync | null | undefined, { now = Date.now(), state = 'aborted' }: { now?: number; state?: string } = {}): number {
-  if (!db) return 0;
+export async function reapStaleRuns(target: BackendTarget | null | undefined, { now = Date.now(), state = 'aborted' }: { now?: number; state?: string } = {}): Promise<number> {
+  if (!target) return 0;
   try {
-    return backendOf(db).queues.reapCurateRuns(now, state);
+    return await backendTarget(target).queues.reapCurateRuns(now, state);
   } catch {
     // 表不在（老库没跑 apply-curate-schema）/ 表坏了：不拦队列本身
     return 0;
@@ -252,8 +274,8 @@ export function reapStaleRuns(db: DatabaseSync | null | undefined, { now = Date.
  * 消费一批。
  * @returns {Promise<null|{claimed:number, accepted:number, rejected:object, failed:number, done:number}>}
  */
-export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), owner = leaseOwner() }: {
-  db: DatabaseSync;
+export async function consumeEntityBatch({ target, cfg, llm, log, now = Date.now(), owner = leaseOwner() }: {
+  target: BackendTarget;
   cfg?: EntityWorkerConfig;
   llm: LlmServiceLike | null | undefined;
   log?: ((line: string) => void) | null;
@@ -263,24 +285,26 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   const q = cfg?.entityQueue || {};
   const genericDf = Number(q.genericDf ?? 0.05);
   const genericDfMin = Number(q.genericDfMin ?? 20);
-  const claimed = claimBatch(db, { owner, batch: Number(q.batch) || BATCH, now, leaseMs: Number(q.leaseMs) || LEASE_MS });
+  const claimed = await claimBatch(target, { owner, batch: Number(q.batch) || BATCH, now, leaseMs: Number(q.leaseMs) || LEASE_MS });
   if (!claimed.length) return null;
 
   // memories.scope 是 S4 新列：老库没跑迁移脚本时按老列读，scope 缺省按 unknown
   // （这里仍走同步兼容面：本函数的 db 是 DatabaseSync，异步化留给业务层那批票）
-  const mem = backendOf(db).memories;
-  const memCols = mem.hasColumn('scope') ? ['id', 'text', 'ts', 'scope'] : ['id', 'text', 'ts'];
-  const rows = claimed.map((c) => ({ ...c, mem: mem.findById(String(c.dedupe_key), memCols) as LinkCandidateRow | undefined }));
+  const backend = backendTarget(target);
+  const mem = backend.memories;
+  const memCols = await mem.hasColumn('scope') ? ['id', 'text', 'ts', 'scope'] : ['id', 'text', 'ts'];
+  const rows = [];
+  for (const c of claimed) rows.push({ ...c, mem: await mem.findById(String(c.dedupe_key), memCols) as LinkCandidateRow | undefined });
   const alive = rows.filter((r) => r.mem) as Array<ClaimedRow & { mem: LinkCandidateRow }>;
   for (const r of rows.filter((x) => !x.mem)) {
     // A3 的反面：记忆已经不在了（软删有行，硬删没有），不重试
-    markSkipped(db, [r.id], { now, reason: 'memory_missing' });
+    await markSkipped(target, [r.id], { now, reason: 'memory_missing' });
   }
   if (!alive.length) return { claimed: claimed.length, accepted: 0, rejected: { memory_missing: claimed.length }, failed: 0, done: 0 };
 
   // 关系候选必须在本条 memory_entity 落库之后才算。
   // 这里只判断表在不在：memory_link 没建就整段跳过，只抽实体——别让新表缺失把老队列带崩。
-  const linkTable = hasMemoryLinkTable(db);
+  const linkTable = hasMemoryLinkTable(syncDbOf(target));
 
   let items: ExtractedEntity[] = [];
   let llmCalls = 1;
@@ -308,7 +332,7 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
     // 没给 items 键/结构坏/空响应，一律算一次尝试，不许静默 markDone。
     if (!items.length && got?.emptyAnswer !== true) {
       const msg = 'empty_items';
-      for (const r of alive) failOne(db, { id: r.id, attempts: r.attempts, error: msg, now });
+      for (const r of alive) await failOne(target, { id: r.id, attempts: r.attempts, error: msg, now });
       log?.(`[entity-queue] 一批 ${alive.length} 条空返回（没给 items 结构），attempts+1：${msg}`);
       return {
         claimed: claimed.length, accepted: 0, rejected: { empty_items: alive.length }, failed: alive.length, done: 0, llmCalls, error: msg,
@@ -316,7 +340,7 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
     }
   } catch (error) {
     const msg = String((error && (error as { message?: unknown }).message) || error);
-    for (const r of alive) failOne(db, { id: r.id, attempts: r.attempts, error: msg, now });
+    for (const r of alive) await failOne(target, { id: r.id, attempts: r.attempts, error: msg, now });
     log?.(`[entity-queue] 一批 ${alive.length} 条模型失败，attempts+1：${msg}`);
     return { claimed: claimed.length, accepted: 0, rejected: {}, failed: alive.length, done: 0, llmCalls, error: msg };
   }
@@ -336,30 +360,28 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   const rowFailed: FailedRow[] = [];
   const resolveMs: number[] = [];
   // 每库一个解析器（WeakMap 注册表），这里取一次给整批复用
-  const resolver = personResolverOf(db);
+  const resolver = personResolverOf(target);
   // S6：角色名拦截用的两条：角色名集合按表版本缓存（roleNormSet），演员反查每行一条语句。
-  const roles = roleNormSet(db);
-  const roleActorsOf = (() => {
-    try {
-      if (!backendOf(db).tableExists('person_plays')) throw new Error('no person_plays');
-      const people = backendOf(db).people;
-      return { all: (roleNorm: string) => people.playActorsOfRole(roleNorm) };
-    } catch {
-      return null; // 老库没 person_plays：不拦，照旧建实体
-    }
-  })();
+  const roles = await roleNormSetAsync(target);
+  let roleActorsOf: { all: (roleNorm: string) => Promise<Array<Record<string, unknown>>> } | null = null;
   try {
-    withTransaction(db, () => {
+    if (!(await backend.tableExists('person_plays'))) throw new Error('no person_plays');
+    roleActorsOf = { all: (roleNorm: string) => backend.people.playActorsOfRole(roleNorm) };
+  } catch {
+    roleActorsOf = null; // 老库没 person_plays：不拦，照旧建实体
+  }
+  try {
+    await withBackendTransaction(backend, async () => {
       for (const it of items) {
-        const target = alive[it.i - 1];
-        if (!target) continue;
+        const entry = alive[it.i - 1];
+        if (!entry) continue;
         const rowAt = Date.now();
         try {
-          withSavepoint(db, 'entity_row', () => {
-            const g = gateEntityName({
-              db,
-              memoryId: target.mem.id,
-              text: target.mem.text,
+          await withBackendSavepoint(backend, 'entity_row', async () => {
+            const g = await gateEntityName({
+              target,
+              memoryId: entry.mem.id,
+              text: entry.mem.text,
               rawName: it.name,
               etype: it.etype,
               attrs: it.attrs as Record<string, string>,
@@ -369,8 +391,8 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
             if (!g.ok) {
               rejected[g.reason] = (rejected[g.reason] || 0) + 1;
               if (g.reason === 'etype_unknown' || g.reason === 'not_in_source' || g.reason === 'generic') {
-                entityIssue(db, {
-                  memoryId: target.mem.id,
+                await entityIssue(target, {
+                  memoryId: entry.mem.id,
                   norm: g.norm,
                   raw: it.name,
                   reason: g.reason,
@@ -384,17 +406,17 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
             // 不建 person 实体、不落关系边，只记饰演桥（挂到演这个角色的演员，attrs 标 role_mention）。
             // 角色与角色之间的虚构关系归 sbi，记忆库不重复建节点（稿 §7.6 / §11）。
             if (g.etype === 'person' && roles.has(String(g.norm ?? ''))) {
-              const roleScope = String(target.mem.scope ?? '').trim();
+              const roleScope = String(entry.mem.scope ?? '').trim();
               const campId = roleScope.startsWith('c:') ? roleScope.slice(2) : '';
               const actors = roleActorsOf
-                ? (roleActorsOf.all(g.norm) as Array<{ entity_id?: unknown; camp_id?: unknown }>)
+                ? await roleActorsOf.all(g.norm) as Array<{ entity_id?: unknown; camp_id?: unknown }>
                 : [];
               const pick = (campId ? actors.find((a) => String(a.camp_id) === campId) : null) || actors[0];
               const actorId = Number(pick?.entity_id) || 0;
               if (!actorId) {
                 rejected.role_mention_unmapped = (rejected.role_mention_unmapped || 0) + 1;
-                entityIssue(db, {
-                  memoryId: target.mem.id,
+                await entityIssue(target, {
+                  memoryId: entry.mem.id,
                   norm: g.norm,
                   raw: it.name,
                   reason: 'role_mention_unmapped',
@@ -409,32 +431,32 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
                 role_mention: '1',
                 resolve_scope: roleScope || 'unknown',
               };
-              if (insertMemoryEntity(db, {
-                memoryId: target.mem.id,
+              if (await insertMemoryEntity(target, {
+                memoryId: entry.mem.id,
                 entityId: actorId,
-                ts: target.mem.ts,
+                ts: entry.mem.ts,
                 attrs: roleAttrs,
                 origin: 'agent',
                 log: (line) => keyLog(cfg, line),
               })) written += 1;
               accepted += 1;
-              landed.push({ id: target.mem.id, attempts: target.attempts, ms: Date.now() - rowAt });
+              landed.push({ id: entry.mem.id, attempts: entry.attempts, ms: Date.now() - rowAt });
               return;
             }
             // S4-2：person 先过 resolve(name, scope) 再落 memory_entity；
             // 解析不出（none/ambiguous）走 entity_issue + 待审名字行，不硬塞成新实体。
             if (g.etype === 'person') {
-              const scope = String(target.mem.scope ?? '').trim() || 'unknown';
+              const scope = String(entry.mem.scope ?? '').trim() || 'unknown';
               const at = Date.now();
-              const resolved = resolver.resolveAndRecord(it.name, scope, {
+              const resolved = await resolver.resolveAndRecord(it.name, scope, {
                 campId: scope.startsWith('c:') ? scope.slice(2) : '',
               });
               resolveMs.push(Date.now() - at);
               if (resolved.entityId === null) {
                 const reason = resolved.path === 'ambiguous' ? 'person_ambiguous' : 'person_unresolved';
                 rejected[reason] = (rejected[reason] || 0) + 1;
-                entityIssue(db, {
-                  memoryId: target.mem.id,
+                await entityIssue(target, {
+                  memoryId: entry.mem.id,
                   norm: g.norm,
                   raw: it.name,
                   reason,
@@ -460,24 +482,24 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
               if (resolved.candidates.length > 1) {
                 attrs.resolve_candidates = resolved.candidates.slice(0, 5).map((c) => `${c.display}@${c.scope}`).join('|');
               }
-              if (insertMemoryEntity(db, {
-                memoryId: target.mem.id,
+              if (await insertMemoryEntity(target, {
+                memoryId: entry.mem.id,
                 entityId: resolved.entityId,
-                ts: target.mem.ts,
+                ts: entry.mem.ts,
                 attrs,
                 origin: 'agent',
                 log: (line) => keyLog(cfg, line),
               })) written += 1;
               accepted += 1;
-              landed.push({ id: target.mem.id, attempts: target.attempts, ms: Date.now() - rowAt });
+              landed.push({ id: entry.mem.id, attempts: entry.attempts, ms: Date.now() - rowAt });
               return;
             }
-            const ent = upsertEntity(db, {
+            const ent = await upsertEntity(target, {
               norm: g.norm,
               display: g.display,
               etype: g.etype,
               attrs: g.attrs,
-              ts: target.mem.ts,
+              ts: entry.mem.ts,
               now,
               // surface_conflict / 加载失败这类行只有 upsertEntity 内部知道，把出口传进去
               log: (line) => keyLog(cfg, line),
@@ -485,32 +507,32 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
               // 这里再 touch 一次就会让同一次出现记两遍
               countSurface: false,
             });
-            if (insertMemoryEntity(db, {
-              memoryId: target.mem.id,
+            if (await insertMemoryEntity(target, {
+              memoryId: entry.mem.id,
               entityId: ent.id,
-              ts: target.mem.ts,
+              ts: entry.mem.ts,
               attrs: g.attrs,
               origin: 'agent',
               log: (line) => keyLog(cfg, line),
             })) written += 1;
             accepted += 1;
-            landed.push({ id: target.mem.id, attempts: target.attempts, ms: Date.now() - rowAt });
+            landed.push({ id: entry.mem.id, attempts: entry.attempts, ms: Date.now() - rowAt });
           });
         } catch (error) {
-          rowFailed.push({ row: target, error });
+          rowFailed.push({ row: entry, error });
         }
       }
     });
   } catch (error) {
     const msg = String((error && (error as { message?: unknown }).message) || error);
-    for (const r of alive) failOne(db, { id: r.id, attempts: r.attempts, error: `db: ${msg}`, now });
+    for (const r of alive) await failOne(target, { id: r.id, attempts: r.attempts, error: `db: ${msg}`, now });
     log?.(`[entity-queue] 一批实体落库失败（事务整体坏了），整批退回：${msg}`);
     return { claimed: claimed.length, accepted: 0, rejected, failed: alive.length, done: 0, llmCalls, error: msg };
   }
   // 单条失败在事务外记账：事务已提交，failOne 不会被回滚吞掉；这一条只坏它自己。
   for (const f of rowFailed) {
     const reason = `row: ${String((f.error && (f.error as { message?: unknown }).message) || f.error)}`;
-    failOne(db, { id: f.row.id, attempts: f.row.attempts, error: reason, now });
+    await failOne(target, { id: f.row.id, attempts: f.row.attempts, error: reason, now });
     rejected.row_error = (rejected.row_error || 0) + 1;
     log?.(`[entity-queue] fail id=${f.row.mem.id} attempts=${f.row.attempts} reason=${reason}`);
   }
@@ -520,7 +542,7 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   const candidates = new Map<string, LinkCandidateRow[]>();
   if (linkTable) {
     for (const r of alive) {
-      const list = linkCandidates(db, r.mem.id);
+      const list = await linkCandidates(target, r.mem.id);
       if (list.length) candidates.set(r.mem.id, list);
     }
   }
@@ -557,25 +579,25 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
   // 只认 rel=supersedes；parallel / unrelated 不落边；模型给了候选外的 id 一律丢。
   let failedIds = new Set<LedgerId>();
   try {
-    withTransaction(db, () => {
+    await withBackendTransaction(backend, async () => {
     if (linkTable && links.length) {
       for (const link of links) {
         if (link.rel !== 'supersedes') continue;
         const src = alive[link.i - 1]?.mem?.id;
         if (!src) continue;
         const allowed = candidates.get(src) || [];
-        const target = String(link.target_memory_id || '').trim();
-        if (!allowed.some((c) => c.id === target)) {
-          log?.(`[entity-queue] 取代边跳过 ${src}→${target || '(空)'}：target 不在候选里`);
+        const dstId = String(link.target_memory_id || '').trim();
+        if (!allowed.some((c) => c.id === dstId)) {
+          log?.(`[entity-queue] 取代边跳过 ${src}→${dstId || '(空)'}：target 不在候选里`);
           continue;
         }
-        const w = writeSupersedesLink(db, { src, dst: target, origin: 'queue', attrKey: '', now });
+        const w = writeSupersedesLink(syncDbOf(target)!, { src, dst: dstId, origin: 'queue', attrKey: '', now });
         if (w.ok) linked += 1;
-        else log?.(`[entity-queue] 取代边跳过 ${src}→${target}：${w.reason}`);
+        else log?.(`[entity-queue] 取代边跳过 ${src}→${dstId}：${w.reason}`);
       }
     }
     failedIds = new Set(rowFailed.map((f) => f.row.id));
-    done = markDone(db, alive.filter((r) => !failedIds.has(r.id)).map((r) => r.id), { now });
+    done = await markDone(target, alive.filter((r) => !failedIds.has(r.id)).map((r) => r.id), { now });
     });
     // 逐条进度日志（AGENTS「进度日志：落地就打」）：id 用记忆 id（= dedupe_key），一条一行。
     // 明确空返回的批没有实体落地，ms 记 0，但照样留一行「这条收尾了」，别让人以为没跑。
@@ -587,7 +609,7 @@ export async function consumeEntityBatch({ db, cfg, llm, log, now = Date.now(), 
     }
   } catch (error) {
     const msg = String((error && (error as { message?: unknown }).message) || error);
-    for (const r of alive) failOne(db, { id: r.id, attempts: r.attempts, error: `db: ${msg}`, now });
+    for (const r of alive) await failOne(target, { id: r.id, attempts: r.attempts, error: `db: ${msg}`, now });
     log?.(`[entity-queue] 一批收尾失败（实体已落库，重跑幂等）：${msg}`);
     return { claimed: claimed.length, accepted, written, rejected, failed: alive.length, done: 0, llmCalls, error: msg };
   }
@@ -649,9 +671,9 @@ export async function runEntityQueueOnce({
   if (sessionId || header) {
     if (isWorkerSession({ header, sessionId })) return { skipped: 'worker_session' };
   }
-  const db = store?.db ? store.db() : null;
-  if (!db) return { skipped: 'no_db' };
-  if (!hasCurateTables(db)) return { skipped: 'no_tables' };
+  const target = store?.backend ?? (store?.db ? store.db() : null);
+  if (!target) return { skipped: 'no_db' };
+  if (!(await hasCurateTables(target))) return { skipped: 'no_tables' };
   if (!llm || typeof llm.stream !== 'function') return { skipped: 'no_llm' };
 
   const q = cfg?.entityQueue || {};
@@ -663,25 +685,25 @@ export async function runEntityQueueOnce({
   const override = Number(q.concurrency) || 0;
   const concurrency = Math.max(1, Math.min(64, override > 0 ? Math.min(override, pick.conc) : pick.conc));
   if (pick.adaptive) slog(formatStageAdaptiveLog('entity-queue', pick));
-  const reaped = reapExpired(db, { now });
+  const reaped = await reapExpired(target, { now });
   if (reaped) slog(`[entity-queue] 租约过期捞回 ready：${reaped} 条`);
   // 每轮开跑时顺手收掉上一实例留下的僵尸 run（进程崩在中途时 startRun 那行不会收尾）
-  const staleRuns = reapStaleRuns(db, { now });
+  const staleRuns = await reapStaleRuns(target, { now });
   if (staleRuns) slog(`[entity-queue] curate_run 僵尸回收：${staleRuns} 条 executing→aborted（租约过期）`);
 
-  const runId = startRun(db, { now });
+  const runId = await startRun(target, { now });
   const t0 = Date.now();
   const total: EntityQueueOnceResult & { claimed: number; accepted: number; written: number; linked: number; skipped: number; candidates: number; failed: number; done: number; rejected: Record<string, number> } = { claimed: 0, accepted: 0, written: 0, linked: 0, skipped: 0, candidates: 0, failed: 0, done: 0, rejected: {} };
   let used = 0;
   let calls = 0;
 
   // 函数声明会被提升，TS 不保留外层 const 的收窄；先把已判空/已收窄的句柄固定成别名再进闭包。
-  const runDb = db;
+  const runTarget = target;
   const runCfg = cfg;
   async function loop(): Promise<void> {
     while (used < budget) {
       used += 1;
-      const r = await consumeEntityBatch({ db: runDb, cfg: runCfg, llm, log: slog, now: Date.now() });
+      const r = await consumeEntityBatch({ target: runTarget, cfg: runCfg, llm, log: slog, now: Date.now() });
       if (!r) return;
       // 一批现在最多两次模型调用：抽实体一次，实体落库后判关系再来一次。
       calls += Number(r.llmCalls) || 1;
@@ -700,14 +722,14 @@ export async function runEntityQueueOnce({
   try {
     await Promise.all(Array.from({ length: concurrency }, () => loop()));
   } catch (error) {
-    finishRun(db, runId, { state: 'failed', budget: { llm_calls: calls, ms: Date.now() - t0 }, now: Date.now(), stopReason: String((error as { message?: unknown } | null | undefined)?.message || error) });
+    await finishRun(target, runId, { state: 'failed', budget: { llm_calls: calls, ms: Date.now() - t0 }, now: Date.now(), stopReason: String((error as { message?: unknown } | null | undefined)?.message || error) });
     throw error;
   }
   const ms = Date.now() - t0;
-  finishRun(db, runId, { state: 'done', cursor: {}, budget: { llm_calls: calls, ms, ops: total.claimed }, now: Date.now() });
+  await finishRun(target, runId, { state: 'done', cursor: {}, budget: { llm_calls: calls, ms, ops: total.claimed }, now: Date.now() });
   total.ms = ms;
   total.llmCalls = calls;
-  total.queue = queueStats(db);
+  total.queue = await queueStats(target);
   if (total.claimed) {
     slog(
       `[entity-queue] 一轮 ${ms}ms：领 ${total.claimed} 落 ${total.accepted}（新行 ${total.written}，取代边 ${total.linked}）` +
@@ -729,7 +751,7 @@ export function setupEntityQueue(ctx: unknown, store: QueueStoreLike, cfg: Entit
   const q = cfg?.entityQueue || {};
   const disabled = q.enabled === false || q.consume === false;
   const tickMs = Math.max(60000, Number(q.tickMs) || 10 * 60000);
-  const state: { running: boolean; ticks: number; last: EntityQueueOnceResult | null; lastError: string } = { running: false, ticks: 0, last: null, lastError: '' };
+  const state: { running: boolean; ticks: number; last: EntityQueueOnceResult | null; lastError: string; lastQueue: LedgerCounts | null } = { running: false, ticks: 0, last: null, lastError: '', lastQueue: null };
   let timer: ReturnType<typeof setInterval> | null = null;
   let firstTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
@@ -743,6 +765,7 @@ export function setupEntityQueue(ctx: unknown, store: QueueStoreLike, cfg: Entit
       state.ticks += 1;
       state.last = r;
       state.lastError = '';
+      if (r?.queue !== undefined) state.lastQueue = r.queue ?? null;
       if (r?.skipped && r.skipped !== 'no_llm') entityLog(cfg, `[entity-queue] tick(${reason}) 跳过：${r.skipped}`);
       return r;
     } catch (error) {
@@ -756,7 +779,8 @@ export function setupEntityQueue(ctx: unknown, store: QueueStoreLike, cfg: Entit
 
   const start = (): void => {
     if (disabled || timer) return;
-    if (!hasCurateTables(store.db!())) {
+    const db = store?.db ? store.db() : null;
+    if (!db || !backendOf(db).queues.hasCurateTables()) {
       entityLog(cfg, '[entity-queue] curate_queue 不在，调度不挂（先跑 scripts/apply-curate-schema.mjs）');
       return;
     }
@@ -765,7 +789,7 @@ export function setupEntityQueue(ctx: unknown, store: QueueStoreLike, cfg: Entit
     firstTimer = setTimeout(() => void tick('first'), FIRST_TICK_MS);
     if (typeof firstTimer.unref === 'function') firstTimer.unref();
     // 进程启动时先收一次：上一个进程崩在中途留下的 executing 行不会有人替它 finishRun
-    const staleRuns = reapStaleRuns(store.db!());
+    const staleRuns = backendOf(db).queues.reapCurateRuns(Date.now(), 'aborted');
     if (staleRuns) entityLog(cfg, `[entity-queue] curate_run 僵尸回收：${staleRuns} 条 executing→aborted（进程启动）`);
     entityLog(cfg, `[entity-queue] 调度已挂：每 ${Math.round(tickMs / 1000)}s 一 tick，批 ${Number(q.batch) || BATCH}，并发 ${Number(q.concurrency) > 0 ? Number(q.concurrency) : '自适应'}`);
   };
@@ -774,7 +798,7 @@ export function setupEntityQueue(ctx: unknown, store: QueueStoreLike, cfg: Entit
 
   return {
     tick,
-    stats: () => ({ ...state, disabled, tickMs, queue: hasCurateTables(store.db!()) ? queueStats(store.db!()) : null }),
+    stats: () => ({ ...state, disabled, tickMs, queue: state.lastQueue }),
     dispose() {
       disposed = true;
       if (timer) clearInterval(timer);

@@ -994,7 +994,7 @@ export function setupConsolidate(ctx: ConsolidateCtx, store: ConsolidateStore, c
         if (needsSplitText(text)) {
           let db = null;
           try { db = store.db(); } catch { db = null; }
-          const queued = enqueueSplitItem(db, {
+          const queued = await enqueueSplitItem(db, {
             sourceId: '',
             text,
             tags: item.tags,

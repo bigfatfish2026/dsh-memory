@@ -259,10 +259,10 @@ function sourceOf(store: SplitStore, sourceId: string): MemoryRecord | null {
  * 组的库内现状（2026-11-22）：优先走 store 的库查询（整组判定以库为准），
  * 假 store 只有 metas 时按同一份收口函数 splitGroupFromRecords 收，口径不另写。
  */
-function splitGroupViewOf(store: SplitStore, sourceTag: string): SplitGroupView {
+async function splitGroupViewOf(store: SplitStore, sourceTag: string): Promise<SplitGroupView> {
   if (typeof store.splitGroupOf === 'function') {
     try {
-      return store.splitGroupOf(sourceTag);
+      return await store.splitGroupOf(sourceTag);
     } catch {
       /* 库查询失败就退回内存视图，别让判定本身炸掉拆分 */
     }
@@ -640,17 +640,17 @@ async function runSplitBatch(tasks: SplitTask[], concurrency: number, prepare: (
  * 已经回 pending 的绝不再 markOp：那会把 attempts 加两次。
  * attempts 到 MAX_ATTEMPTS 由 markOp → ledger 判 dead，这里不另设阈值。
  */
-function retryIfRunning(db: DatabaseSync, opId: string | number, reason: string, { now, dryRun, log }: { now: number; dryRun: boolean; log?: ((line: string) => void) | null }): Row | null {
+async function retryIfRunning(db: DatabaseSync, opId: string | number, reason: string, { now, dryRun, log }: { now: number; dryRun: boolean; log?: ((line: string) => void) | null }): Promise<Row | null> {
   let row = null;
   try {
-    const p = backendOf(db).queues.pendingOpStatusAttempts(opId);
+    const p = await backendOf(db).queues.pendingOpStatusAttempts(opId);
     row = p ? { status: p.status, attempts: p.attempts } as Row : null as unknown as Row;
   } catch {
     return null;
   }
   if (!row || row.status !== 'running') return row;
   log?.(`[split] op=${opId} 失败没有落账（仍在 running），补 pending attempts=${(Number(row.attempts) || 0) + 1}`);
-  return markOp(db, opId, 'pending', reason, { now, dryRun, log });
+  return await markOp(db, opId, 'pending', reason, { now, dryRun, log });
 }
 
 /**
@@ -761,7 +761,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
     const want = remaining === Infinity ? batchSize : Math.min(batchSize, remaining);
     let ops: DueOp[] = [];
     try {
-      ops = dueOps(db, want, { kind: 'split_item', now: nowOf(), exclude: failedThisRound });
+      ops = await dueOps(db, want, { kind: 'split_item', now: nowOf(), exclude: failedThisRound });
     } catch (error) {
       log?.(`[split] WARN 领取 split_item 失败：${String((error as Error && (error as Error).message) || error as string)}`);
       break;
@@ -897,7 +897,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
           log?.(`[split] 不可拆出口 item=${sourceId} action=dry len=${text.length} why=precheck dry=1`);
         }
         failedThisRound.push(op.id);
-        const after = recordSplitFailure(db, {
+        const after = await recordSplitFailure(db, {
           sourceId,
           text,
           type: splitTypeOf(store, payload, source),
@@ -931,7 +931,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
           log?.(`[split] 不可拆出口 item=${sourceId} action=dry len=${text.length} why=cache dry=1`);
         }
         failedThisRound.push(op.id);
-        const after = recordSplitFailure(db, {
+        const after = await recordSplitFailure(db, {
           sourceId,
           text,
           type: splitTypeOf(store, payload, source),
@@ -1034,7 +1034,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
         const answer = got?.answer;
         if (!answer) {
           // split() 正常会自己落 pending（attempts+1）；万一没落，这里补成可重试，绝不写 done。
-          retryIfRunning(db, op.id, 'split_fail', { now: nowOf(), dryRun, log });
+          await retryIfRunning(db, op.id, 'split_fail', { now: nowOf(), dryRun, log });
           stats.failed += 1;
           stats.pendingAfter += 1;
           failedThisRound.push(op.id);
@@ -1043,7 +1043,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
         }
         if (answer.unavoidable) {
           // 同上：recordSplitFailure 已落 pending；行还在 running 时才补。
-          retryIfRunning(db, op.id, 'unavoidable', { now: nowOf(), dryRun, log });
+          await retryIfRunning(db, op.id, 'unavoidable', { now: nowOf(), dryRun, log });
           stats.unavoidable += 1;
           stats.pendingAfter += 1;
           failedThisRound.push(op.id);
@@ -1143,7 +1143,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
         // 组完整性以库为准（2026-11-22）：按 source 键数库里已落库的段，加上本次判重承接的
         // 下标，必须盖满 expected 个位置。只看本次调用的返回值不够——上一轮已落库的段、
         // 进程重启后重新领到的 op，都只能靠库里的行认出来。
-        const group = splitGroupViewOf(store, partSource);
+        const group = await splitGroupViewOf(store, partSource);
         const gap = splitGroupGap(group, expected, dedupedIndexes);
         // 组视图里一行都认不出来（注入的假 store 不写 source、或存储面没提供组分）：
         // 退回本次调用的落库账，不能因为「看不见组」就判不完整——真实 store 一定写 source。
@@ -1164,7 +1164,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
           failedThisRound.push(op.id);
           stats.failed += 1;
           stats.pendingAfter += 1;
-          const marked = markOp(db, op.id, 'pending', why, { now: nowOf(), dryRun, log });
+          const marked = await markOp(db, op.id, 'pending', why, { now: nowOf(), dryRun, log });
           // 重试耗尽：ledger 到 MAX_ATTEMPTS 会直接转 dead。这一刻把已经落库的半成品归档，
           // 不留 pending_split 残段在库里等一个不会到来的下一轮。
           const cleaned = String(marked?.status) === 'dead'
@@ -1195,7 +1195,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
             stats.versionMismatch += 1;
             stats.failed += 1;
             stats.pendingAfter += 1;
-            const marked = markOp(db, op.id, 'pending', 'text_changed_during_split', { now: nowOf(), dryRun, log });
+            const marked = await markOp(db, op.id, 'pending', 'text_changed_during_split', { now: nowOf(), dryRun, log });
             log?.(
               `[split] item=${sourceId} 拆中正文被改，op ${String(marked?.status) === 'dead' ? '已判 dead' : '回 pending'}`
                 + `（attempts=${marked?.attempts ?? '?'}）`
@@ -1286,7 +1286,7 @@ export async function consumeSplitOps(opts: SplitConsumeOpts = {}): Promise<Spli
           }
           // done 前再核一次（以库为准，2026-11-22）：段位必须盖满 expected，有原条时父条
           // 必须已经归档。少了这一步就会出现「done 任务放行残句」——返回值说齐了，库里却没齐。
-          const finalView = splitGroupViewOf(store, partSource);
+          const finalView = await splitGroupViewOf(store, partSource);
           const finalGap = splitGroupGap(finalView, expected, dedupedIndexes);
           const finalSeen = finalView.rows.length > 0;
           const groupOk = finalSeen ? finalGap.complete : (inserted + deduped >= expected);

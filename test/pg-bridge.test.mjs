@@ -12,7 +12,7 @@ const cfg = {
   host: '127.0.0.1', port: 5433, database: 'dsh', user: 'postgres', password: 'unused-for-ping', schema: 'memory',
 };
 
-test('桥：正常往返（ping 原样带回）', () => {
+test('桥：正常往返（ping 原样带回）', async () => {
   const bridge = createPgBridge(cfg, { timeoutMs: 5000 });
   try {
     assert.deepEqual(bridge.call('ping', { a: 1, b: 'x' }), { a: 1, b: 'x' });
@@ -21,7 +21,7 @@ test('桥：正常往返（ping 原样带回）', () => {
   }
 });
 
-test('桥：超时抛错并自愈（下次调用还能用）', () => {
+test('桥：超时抛错并自愈（下次调用还能用）', async () => {
   const bridge = createPgBridge(cfg, { timeoutMs: 100 });
   try {
     assert.throws(() => bridge.call('sleep', { ms: 400 }), /超时/);
@@ -32,7 +32,7 @@ test('桥：超时抛错并自愈（下次调用还能用）', () => {
   }
 });
 
-test('桥：worker 崩溃后下一次调用报错，重建后恢复', () => {
+test('桥：worker 崩溃后下一次调用报错，重建后恢复', async () => {
   const bridge = createPgBridge(cfg, { timeoutMs: 150 });
   try {
     assert.throws(() => bridge.call('crash'), /超时/);
@@ -42,7 +42,7 @@ test('桥：worker 崩溃后下一次调用报错，重建后恢复', () => {
   }
 });
 
-test('桥：超过共享内存容量的结果走临时文件', () => {
+test('桥：超过共享内存容量的结果走临时文件', async () => {
   const bridge = createPgBridge(cfg, { timeoutMs: 5000, capacity: 64 * 1024 });
   try {
     const big = 'x'.repeat(200_000);
@@ -54,7 +54,7 @@ test('桥：超过共享内存容量的结果走临时文件', () => {
   }
 });
 
-test('桥：两个实例各自一条 worker，调用不串音', () => {
+test('桥：两个实例各自一条 worker，调用不串音', async () => {
   const a = createPgBridge(cfg, { timeoutMs: 5000 });
   const b = createPgBridge(cfg, { timeoutMs: 5000 });
   try {
@@ -68,7 +68,7 @@ test('桥：两个实例各自一条 worker，调用不串音', () => {
   }
 });
 
-test('桥：未知方法抛错，错误文本带方法名', () => {
+test('桥：未知方法抛错，错误文本带方法名', async () => {
   const bridge = createPgBridge(cfg, { timeoutMs: 5000 });
   try {
     assert.throws(() => bridge.call('nope'), /未知 worker 方法：nope/);
@@ -77,7 +77,7 @@ test('桥：未知方法抛错，错误文本带方法名', () => {
   }
 });
 
-test('桥：关闭后调用报「已关闭」', () => {
+test('桥：关闭后调用报「已关闭」', async () => {
   const bridge = createPgBridge(cfg, { timeoutMs: 5000 });
   bridge.close();
   assert.throws(() => bridge.call('ping'), /已关闭|已退出/);

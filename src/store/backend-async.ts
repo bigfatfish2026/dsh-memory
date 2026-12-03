@@ -47,6 +47,8 @@ export interface BackendAsync<DB = StoreDb> {
   /** 人看懂的位置：库文件路径。 */
   readonly location: string;
   readonly dbPath: string;
+  /** 给还没迁完的同步模块留的物理连接出口；新代码别用。 */
+  readonly syncDb?: () => import('node:sqlite').DatabaseSync;
 
   /** 打开（或复用）Kysely 连接；PRAGMA 由实现负责。 */
   connect(): Promise<Kysely<DB>>;

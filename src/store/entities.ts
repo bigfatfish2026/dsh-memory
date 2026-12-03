@@ -14,10 +14,9 @@ import { clamp01, dateOnly, normalizeType } from './types.js';
 import { isActive } from './rows.js';
 import { logStore } from './log.js';
 import type { CoarseHit, EntityView, MemoryRecord, StoreState } from './types.js';
-import type { DatabaseSync } from 'node:sqlite';
 
 /** 事务内写粗实体行：命中就 role='about', origin='rule'，幂等。 */
-export function writeCoarseEntities(state: StoreState, d: DatabaseSync, memoryId: string, hits: CoarseHit[] | null | undefined, ts?: string): number {
+export async function writeCoarseEntities(state: StoreState, memoryId: string, hits: CoarseHit[] | null | undefined, ts?: string): Promise<number> {
   if (!hits?.length) return 0;
   const { cfg } = state;
   let n = 0;
@@ -25,7 +24,7 @@ export function writeCoarseEntities(state: StoreState, d: DatabaseSync, memoryId
     try {
       // 同步写入就在这行记账：memory_entity 真插进去时由 insertMemoryEntity 同事务维护
       // entity_surface（count+1 / 建 surface 行），不再等异步 entity_extract 补
-      if (insertMemoryEntity(d, {
+      if (await insertMemoryEntity(state.backend, {
         memoryId,
         entityId: h.id,
         ts,
@@ -56,11 +55,11 @@ export function entityMatches(m: MemoryRecord, name: unknown): boolean {
  * 走 person_names/person_identifiers 反查实体，再按 memory_entity 取记忆；
  * 三表不在或解析不到就是空集，entityView 行为与今天一致。
  */
-function mountedMemoryIds(state: StoreState, name: unknown): Set<string> {
+async function mountedMemoryIds(state: StoreState, name: unknown): Promise<Set<string>> {
   try {
-    const resolver = personResolverOf(state.connect());
-    const ids = resolver.entityIdsForQuery(name);
-    return ids.length ? new Set(resolver.memoryIdsOf(ids)) : new Set();
+    const resolver = personResolverOf(state.backend);
+    const ids = await resolver.entityIdsForQuery(name);
+    return ids.length ? new Set(await resolver.memoryIdsOf(ids)) : new Set();
   } catch {
     return new Set();
   }
@@ -102,10 +101,10 @@ function viewFromPool(pool: MemoryRecord[], name: unknown, limit: number): Entit
 }
 
 /** 按实体聚合：观察网络（S）的本机简化版，不生成摘要，只把相关的 W/B/O 摆齐 */
-export function entityView(state: StoreState, name: unknown, limit: number = 8): EntityView {
+export async function entityView(state: StoreState, name: unknown, limit: number = 8): Promise<EntityView> {
   // 计数与列表同一口径：隐藏的自动观察（待复核 / evidence- 归档）不计数也不列出；
   // 手工 observation 没有 autoObservation 标记，isHiddenObservation 为假，行为不变。
-  const mounted = mountedMemoryIds(state, name);
+  const mounted = await mountedMemoryIds(state, name);
   const pool = state.metas.filter(
     (m) => isActive(m) && !isHiddenObservation(m) && (entityMatches(m, name) || mounted.has(m.id)),
   );
@@ -116,12 +115,12 @@ export function entityView(state: StoreState, name: unknown, limit: number = 8):
  * 按 entity_id 精确聚合（memory_entity 工具用）：只算挂在这些实体上的记忆，
  * 不再按文本包含捞——「鱼鱼」有歧义时，不能把另一个鱼鱼的条目混进来。
  */
-export function entityViewOf(state: StoreState, entityIds: number[], name: unknown, limit: number = 8): EntityView {
+export async function entityViewOf(state: StoreState, entityIds: number[], name: unknown, limit: number = 8): Promise<EntityView> {
   const ids = [...new Set(entityIds.map(Number).filter((n) => Number.isFinite(n)))];
   if (!ids.length) return viewFromPool([], name, limit);
   let mounted = new Set<string>();
   try {
-    mounted = new Set(personResolverOf(state.connect()).memoryIdsOf(ids));
+    mounted = new Set(await personResolverOf(state.backend).memoryIdsOf(ids));
   } catch {
     mounted = new Set();
   }

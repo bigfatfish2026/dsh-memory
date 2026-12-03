@@ -20,12 +20,11 @@ import type {
   CoarseHit, DiscardedRecord, MemoryPatch, MemoryRecord, MemoryView, RecordMeta, SavedRecord,
   StoreState, WriteGateResult,
 } from './types.js';
-import type { DatabaseSync } from 'node:sqlite';
 
 /** commitWrite 的入参：事务体 + 事务外要同步的内存账。 */
 interface CommitWriteInput {
   action: string;
-  work: (d: DatabaseSync) => Promise<number> | number;
+  work: () => Promise<number> | number;
   nextMetas: MemoryRecord[];
   rowSeqId?: string | null;
   enqueueId?: string | null;
@@ -82,7 +81,7 @@ interface MergeFields {
  * 事件只在这里动，save / update / merge 共用。
  */
 export async function commitWrite(state: StoreState, { action, work, nextMetas, rowSeqId, enqueueId = null }: CommitWriteInput): Promise<number> {
-  const seq = await state.writeTx(action, () => work(state.connect()));
+  const seq = await state.writeTx(action, () => work());
   state.metas = nextMetas;
   if (rowSeqId) {
     state.rowSeqById.set(rowSeqId, seq);
@@ -113,15 +112,17 @@ function mergeReviewUpdates(nextMetas: MemoryRecord[], results: ReviewResult[]):
  * 再对每个源条单独 updateMemory，三笔以上事务；中途抛错就留下「新条已落、源条还 active」。
  * 抽成这个函数后 merge 能在同一笔里再写源条的 merged 状态。
  */
-export async function writeNewRecordTx(state: StoreState, d: DatabaseSync, { record, supersededUpdates = [], coarseHits = [], vec }: WriteNewRecordInput): Promise<number> {
+export async function writeNewRecordTx(state: StoreState, { record, supersededUpdates = [], coarseHits = [], vec }: WriteNewRecordInput): Promise<number> {
   const rowSeq = await allocRowSeq(state);
   await upsertRow(state, record, rowSeq);
   for (const update of supersededUpdates) {
     await upsertRow(state, update, (await existingRowSeq(state, update.id)) ?? await allocRowSeq(state));
   }
   // 粗实体跟记忆同事务：新条落库那一刻就有实体，近邻/实体通道不空窗
-  writeCoarseEntities(state, d, record.id, coarseHits, record.ts);
-  state.vecDb!.insert(record.id, Float32Array.from(vec));
+  await writeCoarseEntities(state, record.id, coarseHits, record.ts);
+  const vector = Float32Array.from(vec);
+  await state.backend.vectors.insert(record.id, vector);
+  state.vecIndex.set(record.id, vector);
   return rowSeq;
 }
 
@@ -192,7 +193,7 @@ export async function saveMemory(
   const trimmed = String(text || '').trim();
   if (!trimmed) throw new Error('text is empty');
   // 正文 lint 在 embed / 过闸之前：不合格的条目不花 embedding 的钱，也不进任何表
-  if (!meta.__lintChecked) assertTextLint(state, 'save', trimmed, source, meta.__lintReview);
+  if (!meta.__lintChecked) await assertTextLint(state, 'save', trimmed, source, meta.__lintReview);
   const tagList = Array.isArray(tags) ? tags.map(String) : [];
   const type = normalizeType(meta.type, tagList, trimmed);
 
@@ -235,14 +236,14 @@ export async function saveMemory(
   const nextMetas = state.metas
     .map((m) => supersededUpdates.find((u) => u.id === m.id) || m)
     .concat(record);
-  // 向量与正文同事务：vecDb 用的是同一个 sqlite 连接；rowSeq 也在事务里取（见 allocRowSeq）
+  // 向量与正文同事务：都走 state.backend（同一连接/同一笔）；rowSeq 也在事务里取（见 allocRowSeq）
   await commitWrite(state, {
     action: 'save',
-    work: async (d) => {
-      const rowSeq = await writeNewRecordTx(state, d, { record, supersededUpdates, coarseHits, vec });
+    work: async () => {
+      const rowSeq = await writeNewRecordTx(state, { record, supersededUpdates, coarseHits, vec });
       // 新条实体与记忆同笔事务登记（docs/observation-plan-v2.md §4）：交给 observation 侧重算。
       // 拆分子段传 __observeReason='split'；其余新建路径默认 'new-memory'。
-      notifyEntityNamesChanged(d, state.cfg, record.entities || [], String(meta.__observeReason || 'new-memory'));
+      await notifyEntityNamesChanged(state.backend, state.cfg, record.entities || [], String(meta.__observeReason || 'new-memory'));
       return rowSeq;
     },
     nextMetas,
@@ -261,10 +262,10 @@ async function prepareTextRevision(state: StoreState, id: string, prev: MemoryRe
   const trimmed = String(patch.text).trim();
   if (!trimmed) throw new Error('text is empty');
   // 只有正文变了才判（archive / 置信度调整不引入新事实）
-  if (!patch.__lintChecked) assertTextLint(state, 'update', trimmed, 'update', patch.__lintReview);
+  if (!patch.__lintChecked) await assertTextLint(state, 'update', trimmed, 'update', patch.__lintReview);
   const [vec] = await state.embedTexts([trimmed]);
   if (!vec || !vec.length) throw new Error('embedding returned empty vector');
-  if (state.dim === 0) state.dim = state.vecDb!.dim || vec.length;
+  if (state.dim === 0) state.dim = state.backend.vectors.dim || vec.length;
   if (vec.length !== state.dim) throw new Error(`dimension mismatch: got ${vec.length}, expected ${state.dim}`);
   // 只有正文变了才需要过闸：archive / 置信度调整这类不引入新事实
   // 2026-11-05 t-fix-first-run：排除它自己与它 supersedes 的 id——否则改一个字就把自己判成重复，
@@ -368,27 +369,30 @@ export async function updateMemory(state: StoreState, id: string, patch: MemoryP
   }
   await commitWrite(state, {
     action: 'update',
-    work: async (d) => {
+    work: async () => {
       // 旧挂载必须在 deleteMemoryEntity 之前取：改写/归档的受影响实体是「旧 ∪ 新」，
       // 光看 memories.entities 老列会漏掉 agent 后补的挂载（docs/observation-plan-v2.md §4）。
       const observeChanged = patch.text !== undefined || patch.entities !== undefined || patch.status === 'archived';
-      const priorKeys = observeChanged ? entityKeysMountedOn(d, id) : [];
+      const priorKeys = observeChanged ? await entityKeysMountedOn(state.backend, id) : [];
       const rowSeq = (await existingRowSeq(state, id)) ?? await allocRowSeq(state);
       await upsertRow(state, next, rowSeq);
-      if (nextVec) state.vecDb!.replace(id, nextVec);
+      if (nextVec) {
+        await state.backend.vectors.replace(id, nextVec);
+        state.vecIndex.set(id, nextVec);
+      }
       if (archiveRow) await upsertRow(state, archiveRow, (await existingRowSeq(state, archiveRow.id)) ?? await allocRowSeq(state));
       // 正文重写后旧挂载要跟着换：按 memory_id 全删（rule / agent 一起清），
       // 只删 origin='rule' 的话 agent 从旧正文抽出来的挂载会留在新正文上（2026-11-15，审计实体中-8）。
       // 老库没有 origin 列时整段跳过——宁可留旧行，也不能误删
-      if (coarseHits && hasOriginColumn(d)) {
-        deleteMemoryEntity(d, { memoryId: id, skipReview: true });
-        writeCoarseEntities(state, d, id, coarseHits, next.ts || '');
+      if (coarseHits && await hasOriginColumn(state.backend)) {
+        await deleteMemoryEntity(state.backend, { memoryId: id, skipReview: true });
+        await writeCoarseEntities(state, id, coarseHits, next.ts || '');
       }
       // 归档 reason='archive'；正文/实体改写 reason='rewrite'；拆分由 archive 的
       // opts.observeReason 覆盖成 'split'，并把子段实体一起带进来（同一笔事务）。
       if (observeChanged) {
         const reason = String(patch.__observeReason || (patch.status === 'archived' ? 'archive' : 'rewrite'));
-        notifyEntityNamesChanged(d, state.cfg, [
+        await notifyEntityNamesChanged(state.backend, state.cfg, [
           ...priorKeys,
           ...entityKeysOf(prev.entities || []),
           ...entityKeysOf(next.entities || []),
@@ -401,7 +405,7 @@ export async function updateMemory(state: StoreState, id: string, patch: MemoryP
         && String(prev.status || 'active').toLowerCase() !== 'archived';
       const textChanged = patch.text !== undefined && String(next.text) !== String(prev.text || '');
       if (becameArchived || textChanged) {
-        mergeReviewUpdates(nextMetas, [reviewObservationsOnEvidenceChange(d, {
+        mergeReviewUpdates(nextMetas, [await reviewObservationsOnEvidenceChange(state.backend, {
           kind: becameArchived ? 'archive' : 'rewrite',
           evidenceIds: [id],
         }, { cfg: state.cfg })]);
@@ -480,7 +484,7 @@ export async function mergeMemories(
   if (list.length < 2) throw new Error('merge needs at least 2 existing ids');
   const trimmed = String(text || '').trim();
   if (!trimmed) throw new Error('text is empty');
-  if (!meta.__lintChecked) assertTextLint(state, 'merge', trimmed, meta.sourceFile || 'merge', meta.__lintReview);
+  if (!meta.__lintChecked) await assertTextLint(state, 'merge', trimmed, meta.sourceFile || 'merge', meta.__lintReview);
   const tagList = Array.isArray(tags) ? tags.map(String) : [];
   const sources = list.map((id) => state.metas.find((m) => m.id === id)) as MemoryRecord[];
   const { entities, type, confidence, validFrom, scope } = aggregateMergeFields(sources, meta);
@@ -534,15 +538,15 @@ export async function mergeMemories(
 
   await commitWrite(state, {
     action: 'merge',
-    work: async (d) => {
+    work: async () => {
       // 源条挂载在这笔事务里会被删，实体键必须在删除前取；和源条 entities、新条实体并集登记
       const sourceKeys: string[] = [];
       for (const id of list) {
-        sourceKeys.push(...entityKeysMountedOn(d, id));
+        sourceKeys.push(...await entityKeysMountedOn(state.backend, id));
         const prior = state.metas.find((m) => m.id === id);
         sourceKeys.push(...entityKeysOf(prior?.entities || []));
       }
-      const rowSeq = await writeNewRecordTx(state, d, { record, supersededUpdates, vec });
+      const rowSeq = await writeNewRecordTx(state, { record, supersededUpdates, vec });
       for (const update of mergedUpdates) {
         await upsertRow(state, update, (await existingRowSeq(state, update.id)) ?? await allocRowSeq(state));
       }
@@ -550,12 +554,12 @@ export async function mergeMemories(
       // 也不该再被实体通道召回（审计实体中-7/中-8/中-9 的删除面）。
       for (const id of list) {
         try {
-          deleteMemoryEntity(d, { memoryId: id, skipReview: true });
+          await deleteMemoryEntity(state.backend, { memoryId: id, skipReview: true });
         } catch (error) {
           logStore(state.cfg, 'WARN', '合并时清挂载失败（合并照做）', `${id}：${String((error && (error as { message?: unknown }).message) || error)}`);
         }
       }
-      notifyEntityNamesChanged(d, state.cfg, [
+      await notifyEntityNamesChanged(state.backend, state.cfg, [
         ...sourceKeys,
         ...entityKeysOf(record.entities || []),
         ...entityKeysOf([...entities]),
@@ -564,7 +568,7 @@ export async function mergeMemories(
       // 新条与源条的 merged 状态都已在本笔事务里落库，后继校验读到的是最新状态。
       const successorOf: Record<string, string> = {};
       for (const id of list) successorOf[id] = record.id;
-      mergeReviewUpdates(nextMetas, [reviewObservationsOnEvidenceChange(d, {
+      mergeReviewUpdates(nextMetas, [await reviewObservationsOnEvidenceChange(state.backend, {
         kind: 'merge',
         evidenceIds: list,
         successorOf,

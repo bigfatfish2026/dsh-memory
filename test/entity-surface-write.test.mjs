@@ -66,12 +66,12 @@ function seedSurface(db, { surface, norm, entityId, count = 1, source = 'migrate
   ).run(surface, norm, Number(entityId), source, Number(count));
 }
 
-test('命中已有 surface：不建新实体，只加 count 和 last_seen', () => {
+test('命中已有 surface：不建新实体，只加 count 和 last_seen', async () => {
   const db = makeDb();
   seedEntity(db, { id: 7, norm: '树莓派', etype: 'device' });
   seedSurface(db, { surface: '树莓派', norm: '树莓派', entityId: 7, count: 3 });
 
-  const ent = upsertEntity(db, { norm: '树莓派', display: '树莓派', etype: 'device' });
+  const ent = await upsertEntity(db, { norm: '树莓派', display: '树莓派', etype: 'device' });
   assert.equal(ent.id, 7);
   assert.equal(countOf(db, 'SELECT count(*) n FROM entities'), 1, '不许建新实体');
   const row = surfaceRow(db, '树莓派');
@@ -79,9 +79,9 @@ test('命中已有 surface：不建新实体，只加 count 和 last_seen', () =
   assert.ok(row.last_seen, 'last_seen 要有值');
 });
 
-test('未命中：建 entities 行 + surface 行（source=gate），norm 双写到 entities', () => {
+test('未命中：建 entities 行 + surface 行（source=gate），norm 双写到 entities', async () => {
   const db = makeDb();
-  const ent = upsertEntity(db, { norm: 'mikan', display: 'mikan', etype: 'service' });
+  const ent = await upsertEntity(db, { norm: 'mikan', display: 'mikan', etype: 'service' });
   assert.ok(ent.id > 0);
   const e = db.prepare('SELECT norm, display, etype, mem_count FROM entities WHERE id=?').get(ent.id);
   assert.equal(e.norm, 'mikan', 'entities.norm 继续双写');
@@ -94,18 +94,18 @@ test('未命中：建 entities 行 + surface 行（source=gate），norm 双写�
   assert.equal(Number(s.count), 1);
 });
 
-test('同 norm 新写法：挂到已有实体，不另建', () => {
+test('同 norm 新写法：挂到已有实体，不另建', async () => {
   const db = makeDb();
   seedEntity(db, { id: 3, norm: 'home assistant', etype: 'device' });
   seedSurface(db, { surface: 'home assistant', norm: 'home assistant', entityId: 3 });
 
-  const ent = upsertEntity(db, { norm: 'home assistant', display: 'Home-Assistant', etype: 'device' });
+  const ent = await upsertEntity(db, { norm: 'home assistant', display: 'Home-Assistant', etype: 'device' });
   assert.equal(ent.id, 3);
   assert.equal(countOf(db, 'SELECT count(*) n FROM entities'), 1);
   assert.equal(Number(surfaceRow(db, 'Home-Assistant').entity_id), 3);
 });
 
-test('同 norm 不同 entity：落 entity_issue(surface_conflict)，用已有那条的 entity_id', () => {
+test('同 norm 不同 entity：落 entity_issue(surface_conflict)，用已有那条的 entity_id', async () => {
   const db = makeDb();
   seedEntity(db, { id: 1, norm: 'n', etype: 'concept' });
   seedEntity(db, { id: 2, norm: 'n-other', etype: 'concept' });
@@ -113,11 +113,11 @@ test('同 norm 不同 entity：落 entity_issue(surface_conflict)，用已有那
   seedSurface(db, { surface: 'bb', norm: 'n', entityId: 2 });
 
   // 原文命中：用这条 surface 自己指的实体（已有那条）
-  const hit = upsertEntity(db, { norm: 'n', display: 'bb', etype: 'concept' });
+  const hit = await upsertEntity(db, { norm: 'n', display: 'bb', etype: 'concept' });
   assert.equal(hit.id, 2, '用已有 surface 行的 entity_id');
 
   // 新写法：norm 已指过两个实体，用最小的已有 id，不静默合并
-  const fresh = upsertEntity(db, { norm: 'n', display: 'cc', etype: 'concept' });
+  const fresh = await upsertEntity(db, { norm: 'n', display: 'cc', etype: 'concept' });
   assert.equal(fresh.id, 1, '无原文行时用已有最小 id');
 
   const issues = db.prepare("SELECT entity_norm, raw_name, detail FROM entity_issue WHERE reason='surface_conflict'").all();
@@ -127,10 +127,10 @@ test('同 norm 不同 entity：落 entity_issue(surface_conflict)，用已有那
   assert.equal(countOf(db, 'SELECT count(*) n FROM entities'), 2, '冲突不许建新实体');
 });
 
-test('路径 norm 保留全路径，不做 basename 折叠', () => {
+test('路径 norm 保留全路径，不做 basename 折叠', async () => {
   const db = makeDb();
   const raw = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'entity-gate.js');
-  const ent = upsertEntity(db, { norm: raw, display: raw, etype: 'file' });
+  const ent = await upsertEntity(db, { norm: raw, display: raw, etype: 'file' });
   const s = surfaceRow(db, raw);
   assert.equal(s.norm, raw, 'norm 含 /');
   assert.ok(s.norm.includes('/'));
@@ -139,12 +139,12 @@ test('路径 norm 保留全路径，不做 basename 折叠', () => {
   assert.equal(Number(s.entity_id), ent.id);
 });
 
-test('内存 Map 与库一致；schema 版本变了一整表重载', () => {
+test('内存 Map 与库一致；schema 版本变了一整表重载', async () => {
   const db = makeDb();
-  upsertEntity(db, { norm: 'a', display: 'a', etype: 'concept' });
-  upsertEntity(db, { norm: 'b', display: 'b', etype: 'concept' });
+  await upsertEntity(db, { norm: 'a', display: 'a', etype: 'concept' });
+  await upsertEntity(db, { norm: 'b', display: 'b', etype: 'concept' });
 
-  const cache = loadSurfaceCache(db);
+  const cache = await loadSurfaceCache(db);
   const dbNorms = countOf(db, 'SELECT count(DISTINCT norm) n FROM entity_surface');
   assert.equal(cache.byNorm.size, dbNorms, 'byNorm 与库的 norm 数一致');
   assert.equal(cache.bySurface.size, countOf(db, 'SELECT count(*) n FROM entity_surface'));
@@ -153,15 +153,12 @@ test('内存 Map 与库一致；schema 版本变了一整表重载', () => {
   // 外部直插一行 + 抬版本号：缓存必须整表重载，不能拿着旧 Map
   seedSurface(db, { surface: 'outside', norm: 'outside', entityId: 99 });
   db.prepare("UPDATE meta SET value='3' WHERE key='entity_schema_version'").run();
-  const reloaded = loadSurfaceCache(db);
+  const reloaded = await loadSurfaceCache(db);
   assert.ok(reloaded.byNorm.has('outside'), '版本变了要重读全表');
   assert.equal(reloaded.version, '3');
 });
 
-test('老库没有 entity_surface：直接抛，不回退硬编码', () => {
+test('老库没有 entity_surface：直接抛，不回退硬编码', async () => {
   const db = makeDb({ withSurface: false });
-  assert.throws(
-    () => upsertEntity(db, { norm: 'x', display: 'x', etype: 'concept' }),
-    /entity_surface/,
-  );
+  await assert.rejects(async () => { await upsertEntity(db, { norm: 'x', display: 'x', etype: 'concept' }); }, /entity_surface/);
 });

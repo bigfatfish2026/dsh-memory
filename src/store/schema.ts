@@ -9,8 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createKyselySqliteBackend } from './kysely-sqlite.js';
 import { logStore } from './log.js';
-import { META_ROWS_BASIS, META_ROWS_BASIS_KEY, META_ROWS_KEY, readMetaRows, syncMetaRowCount } from './rows.js';
-import { backendOf } from './sqlite-backend.js';
+import { META_ROWS_BASIS, readMetaRows, syncMetaRowCount } from './rows.js';
 import type { StoreState } from './types.js';
 
 /**
@@ -131,45 +130,6 @@ export async function syncMetaRowsOnBoot(state: StoreState): Promise<{ before: n
       logStore(cfg, 'INFO', 'meta.rows 与 memories 一致', `rows=${after ?? actual} 基准=${META_ROWS_BASIS}（校准前基准=${beforeBasis}）`);
     }
     return { before, after, actual, fixed };
-  } catch (error) {
-    logStore(cfg, 'WARN', 'meta.rows 对账失败（不影响启动）', String((error && (error as { message?: unknown }).message) || error));
-    return null;
-  }
-}
-
-
-/**
- * syncMetaRowsOnBoot 的同步版：构造 MemoryStore 时就知道 meta.rows 是否陈旧，
- * 构造一返回（不用等异步初始化）库里的账就是准的。
- */
-export function syncMetaRowsOnBootSync(state: StoreState): { before: number | null; after: number | null; actual: number; fixed: boolean } | null {
-  const { cfg } = state;
-  try {
-    const backend = backendOf(state.connect());
-    const actual = backend.memories.count();
-    let before: number | null = null;
-    if (backend.meta.hasTable()) {
-      const row = backend.meta.get(META_ROWS_KEY);
-      if (row !== undefined && row.value !== null && row.value !== undefined && Number.isFinite(Number(row.value))) before = Number(row.value);
-    }
-    if (before === null && !backend.meta.hasTable()) {
-      logStore(cfg, 'INFO', 'meta.rows 跳过（库没有 meta 表）', `memories 实际 ${actual} 条`);
-      state.metaRows = null;
-      return null;
-    }
-    const basisRow = backend.meta.get(META_ROWS_BASIS_KEY);
-    const beforeBasis = basisRow?.value === undefined || basisRow.value === null ? '(无)' : String(basisRow.value);
-    const fixed = before !== actual;
-    backend.meta.set(META_ROWS_KEY, String(actual));
-    backend.meta.set(META_ROWS_BASIS_KEY, META_ROWS_BASIS);
-    state.metaRows = actual;
-    state.metaRowsBasis = META_ROWS_BASIS;
-    if (fixed) {
-      logStore(cfg, 'WARN', 'meta.rows 陈旧，已校准', `meta.rows ${before ?? '(缺失)'}→${actual}（memories 实际 ${actual} 条，校准前基准=${beforeBasis}）`);
-    } else {
-      logStore(cfg, 'INFO', 'meta.rows 与 memories 一致', `rows=${actual} 基准=${META_ROWS_BASIS}（校准前基准=${beforeBasis}）`);
-    }
-    return { before, after: actual, actual, fixed };
   } catch (error) {
     logStore(cfg, 'WARN', 'meta.rows 对账失败（不影响启动）', String((error && (error as { message?: unknown }).message) || error));
     return null;

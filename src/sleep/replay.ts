@@ -32,7 +32,7 @@ interface ReplayEnv {
   log: (line: string) => void;
   ledger: {
     pendingDb: () => DatabaseSync | null;
-    queueMergeAgentSplit: (op: MergeOp, fp: string, opts?: { dryRun?: boolean }) => string | null;
+    queueMergeAgentSplit: (op: MergeOp, fp: string, opts?: { dryRun?: boolean }) => Promise<string | null>;
     candidateListFor: (cluster: AgentClusterItem[], active: MemoryView[]) => Array<{ id: string; text: string; score: number }>;
   };
   agentOps: { applyAgentOps: (ops: AgentOp[], opts: { cluster: AgentClusterItem[]; dryRun: boolean; fp: string }) => Promise<{ merged: unknown[]; updated: unknown[]; archived: unknown[]; added: unknown[]; rejected: unknown[]; split: unknown[] }> };
@@ -53,9 +53,9 @@ interface ReplayDeps {
   apply: ReplayEnv['agentOps']['applyAgentOps'];
   candidates: ReplayEnv['ledger']['candidateListFor'];
   snapshot: () => SnapshotView;
-  finish: (kind: string, op: DueOp, status: string, err?: unknown, opts?: { increment?: boolean }) => Row | null;
+  finish: (kind: string, op: DueOp, status: string, err?: unknown, opts?: { increment?: boolean }) => Promise<Row | null>;
   bump: (kind: string, key: keyof KindStats) => void;
-  dueAll: (kind: string) => Generator<DueOp, void, unknown>;
+  dueAll: (kind: string) => AsyncGenerator<DueOp, void, unknown>;
   heartbeat: () => number;
   activeNow: () => MemoryView[];
   maxChars: number;
@@ -109,7 +109,7 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
     let itemCacheRound = canPersistItems ? readItemReviewCache(stateStore as never) : {};
     let itemDirty = false;
     const singleBatch = deps.onlyOps?.find((o) => o.kind === 'merge_batch');
-    for (const op of (singleBatch ? [singleBatch] : dueAll('merge_batch'))) {
+    for await (const op of (singleBatch ? [singleBatch] : dueAll('merge_batch'))) {
       heartbeat();
       try {
         const payload = op.payload || {};
@@ -118,7 +118,7 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
         const settled = replayCache[batchLabel];
         if (settled && (settled.v === 'noop' || settled.v === 'acted')) {
           // 批里本来就没活（noop）或活已经落过（acted）：终态 done，下一轮不再出现
-          finish('merge_batch', op, 'done', `cache_${settled.v}`);
+          await finish('merge_batch', op, 'done', `cache_${settled.v}`);
           continue;
         }
         // 2026-11-14：删掉「第 3 次（attempts>=2）就换策略 / 转 split」的固定次数逻辑。
@@ -128,7 +128,7 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
         let cluster = ids.map((id) => byId.get(id)).filter(Boolean) as unknown as MemoryView[];
         if (cluster.length < 2) {
           // 成员被并掉 / 归档了：这条账已经没活可干，终态 done，别每轮重试
-          finish('merge_batch', op, 'done', 'stale_members');
+          await finish('merge_batch', op, 'done', 'stale_members');
           continue;
         }
         // 增量复审（2026-11-23）：账本里的成员逐字没变、已审过的，不再整批重问——
@@ -149,7 +149,7 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
           neighborLimit: itemReviewNeighborsOf(cfg),
         });
         if (shrunk.cluster.length < 2) {
-          finish('merge_batch', op, 'done', 'item_settled');
+          await finish('merge_batch', op, 'done', 'item_settled');
           continue;
         }
         cluster = shrunk.cluster as unknown as MemoryView[];
@@ -186,14 +186,14 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
           summary = shortErr(error);
         }
         if (!answer) {
-          finish('merge_batch', op, 'pending', `replay_fail ${summary}`.slice(0, 500));
+          await finish('merge_batch', op, 'pending', `replay_fail ${summary}`.slice(0, 500));
           continue;
         }
         if (!answer.ops.length) {
           // 两种空要分开：批里本来就没活 → 上面 cache_* / stale_members 已经收口；走到这里
           // 说明批里还有 >=2 条 active 成员、指纹也没被判过，模型却给空 ops：算一次失败，
           // attempts+1，到 MAX_ATTEMPTS(5) 由 markOp 转 dead，不会无限重来。
-          finish('merge_batch', op, 'pending', 'replay_empty');
+          await finish('merge_batch', op, 'pending', 'replay_empty');
           continue;
         }
         const items = [...cluster, ...candidates].map((m) => ({ id: String(m.id), text: String(m.text || '') }));
@@ -204,7 +204,7 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
           log: (line: string) => log(cfg, line),
         });
         if (!checked.valid.length) {
-          finish('merge_batch', op, 'pending', 'replay_invalid');
+          await finish('merge_batch', op, 'pending', 'replay_invalid');
           continue;
         }
         const applied = await applyAgentOps(checked.valid, {
@@ -228,11 +228,11 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
           );
           itemDirty = true;
         }
-        finish('merge_batch', op, acted ? 'done' : 'pending', acted ? null : 'replay_noop');
+        await finish('merge_batch', op, acted ? 'done' : 'pending', acted ? null : 'replay_noop');
       } catch (error) {
         // 单批异常不许把整段拖停：以前抛出去以后剩下的账留在 running，attempts 原地不动，
         // 下一轮租约回收又原样捡起来重跑——那才是真的不收敛。这里按一次失败记上，剩下的照跑。
-        finish('merge_batch', op, 'pending', `replay_error ${shortErr(error)}`.slice(0, 500));
+        await finish('merge_batch', op, 'pending', `replay_error ${shortErr(error)}`.slice(0, 500));
       }
     }
     if (canPersistItems && itemDirty) {
@@ -252,7 +252,7 @@ async function replayMergeOpSegment(deps: ReplayDeps): Promise<void> {
   // ② merge_op：单条修复性重放；正文仍超长就转 split_item，原文一个字不丢
   try {
     const singleMergeOp = deps.onlyOps?.find((o) => o.kind === 'merge_op');
-    for (const op of (singleMergeOp ? [singleMergeOp] : dueAll('merge_op'))) {
+    for await (const op of (singleMergeOp ? [singleMergeOp] : dueAll('merge_op'))) {
       heartbeat();
       const payload = op.payload || {};
       const ids = Array.isArray(payload.ids) ? payload.ids.map(String) : [];
@@ -289,7 +289,7 @@ async function replayMergeOpSegment(deps: ReplayDeps): Promise<void> {
         if (!items.length) {
           // 只有账本原文、源条已经不在 active：不硬写（会和现库重复），记明原因收口
           log(cfg, `[replay] kind=merge_op id=${op.id} action=replay_source_gone ids=${ids.join(',') || '-'}`);
-          finish('merge_op', op, 'done', 'replay_source_gone');
+          await finish('merge_op', op, 'done', 'replay_source_gone');
           continue;
         }
         const applied = await applyAgentOps(checked.valid, {
@@ -299,7 +299,7 @@ async function replayMergeOpSegment(deps: ReplayDeps): Promise<void> {
         });
         const acted = applied.merged.length + applied.updated.length + applied.archived.length +
           applied.added.length + applied.split.length;
-        finish('merge_op', op, acted ? 'done' : 'pending', acted ? null : 'replay_noop');
+        await finish('merge_op', op, acted ? 'done' : 'pending', acted ? null : 'replay_noop');
         continue;
       }
       // 2026-11-14：这条账当初就是因为 payload.reason 被判 invalid 才入队的
@@ -315,28 +315,28 @@ async function replayMergeOpSegment(deps: ReplayDeps): Promise<void> {
         const snapReason = String(snapCheck.invalid[0]?.reason || 'unknown');
         if (!recordedReason || snapReason === recordedReason) {
           log(cfg, `[replay] kind=merge_op id=${op.id} action=dead reason=replay_invalid_permanent ${snapReason}`);
-          finish('merge_op', op, 'dead', `replay_invalid_permanent ${snapReason}`);
+          await finish('merge_op', op, 'dead', `replay_invalid_permanent ${snapReason}`);
           continue;
         }
       }
       if (!checked.valid.length && snapCheck && snapCheck.valid.length) {
         log(cfg, `[replay] kind=merge_op id=${op.id} action=dead reason=replay_source_drift ids=${ids.join(',') || '-'}`);
-        finish('merge_op', op, 'dead', 'replay_source_drift');
+        await finish('merge_op', op, 'dead', 'replay_source_drift');
         continue;
       }
       if (text.length > maxChars) {
-        const queuedId = queueMergeAgentSplit({ ...candidate, index: 0 }, String(payload.batch || op.dedupeKey), { dryRun: false });
+        const queuedId = await queueMergeAgentSplit({ ...candidate, index: 0 }, String(payload.batch || op.dedupeKey), { dryRun: false });
         log(cfg, `[replay] kind=merge_op id=${op.id} action=to_split queued=${queuedId ? 'yes' : 'no'} len=${text.length}`);
-        finish('merge_op', op, queuedId ? 'done' : 'pending', queuedId ? null : 'split_enqueue_failed');
+        await finish('merge_op', op, queuedId ? 'done' : 'pending', queuedId ? null : 'split_enqueue_failed');
         continue;
       }
       // 老账：只有 quote、没有 ids 也没有 source → 重放没有依据，跳过并写明原因，不再无限 pending
       if (!checkItems.length) {
         log(cfg, `[replay] kind=merge_op id=${op.id} action=skip reason=no_source_for_replay quote=${String(payload.quote || '').slice(0, 60)}`);
-        finish('merge_op', op, 'done', 'no_source_for_replay');
+        await finish('merge_op', op, 'done', 'no_source_for_replay');
         continue;
       }
-      finish('merge_op', op, 'pending', `replay_invalid ${checked.invalid[0]?.reason || 'unknown'}`);
+      await finish('merge_op', op, 'pending', `replay_invalid ${checked.invalid[0]?.reason || 'unknown'}`);
     }
   } catch (error) {
     log(cfg, `[replay] WARN merge_op 段失败：${shortErr(error)}`);
@@ -388,7 +388,7 @@ async function replayDedupeCheckSegment(deps: ReplayDeps): Promise<void> {
       log(cfg, '[replay] kind=dedupe_check 跳过：写入闸关着（pipeline.writeGate=false）');
     } else {
       const singleDedupe = deps.onlyOps?.find((o) => o.kind === 'dedupe_check');
-      for (const op of (singleDedupe ? [singleDedupe] : dueAll('dedupe_check'))) {
+      for await (const op of (singleDedupe ? [singleDedupe] : dueAll('dedupe_check'))) {
         heartbeat();
         const payload = op.payload || {};
         const action = String(payload.action || '');
@@ -400,7 +400,7 @@ async function replayDedupeCheckSegment(deps: ReplayDeps): Promise<void> {
         const review = payload.review && typeof payload.review === 'object' ? payload.review : null;
         const markOf = (extra: Record<string, unknown> = {}) => (review ? { ...extra, __lintReview: review } : extra);
         if (!text) {
-          finish('dedupe_check', op, 'dead', 'payload_empty_text');
+          await finish('dedupe_check', op, 'dead', 'payload_empty_text');
           continue;
         }
         let useIds = ids;
@@ -411,7 +411,7 @@ async function replayDedupeCheckSegment(deps: ReplayDeps): Promise<void> {
               entities: candidate.entities,
               sourceFile: candidate.sourceFile,
             }));
-            finish('dedupe_check', op, 'done');
+            await finish('dedupe_check', op, 'done');
           } else {
             if (!useIds.length) {
               useIds = await recallIdsFor(text, candidate.entities, action === 'merge' ? 3 : 1);
@@ -421,21 +421,21 @@ async function replayDedupeCheckSegment(deps: ReplayDeps): Promise<void> {
             }
             if (action === 'update' && useIds.length === 1) {
               await store.update(useIds[0], markOf({ text }));
-              finish('dedupe_check', op, 'done');
+              await finish('dedupe_check', op, 'done');
             } else if (action === 'merge' && useIds.length >= 2) {
               await store.merge(useIds, text, candidate.tags || [], markOf({ sourceFile: candidate.sourceFile }));
-              finish('dedupe_check', op, 'done');
+              await finish('dedupe_check', op, 'done');
             } else if (action === 'merge' && useIds.length === 1) {
               // 召回只够一条：语义上就是「改这一条」，别硬走 merge（store.merge 要 ≥2 条）
               await store.update(useIds[0], markOf({ text }));
               log(cfg, `[replay] kind=dedupe_check id=${op.id} action=merge_fallback_update ids=${useIds[0]}`);
-              finish('dedupe_check', op, 'done');
+              await finish('dedupe_check', op, 'done');
             } else if (action === 'update' && useIds.length > 1) {
-              finish('dedupe_check', op, 'dead', `payload_missing_ids action=update candidates=${useIds.length}`);
+              await finish('dedupe_check', op, 'dead', `payload_missing_ids action=update candidates=${useIds.length}`);
             } else {
               // 召回也没找到可改的条目：账本里没带够信息，重试也是空转
               log(cfg, `[replay] kind=dedupe_check id=${op.id} action=skip reason=payload_missing_ids_no_candidate action=${action || '-'}`);
-              finish('dedupe_check', op, 'dead', `payload_missing_ids_no_candidate action=${action || '-'}`);
+              await finish('dedupe_check', op, 'dead', `payload_missing_ids_no_candidate action=${action || '-'}`);
             }
           }
         } catch (error) {
@@ -443,11 +443,11 @@ async function replayDedupeCheckSegment(deps: ReplayDeps): Promise<void> {
             // store 那一层（enqueueDedupePending）已经 attempts+1、刷新了 next_try_at，这里不重复计数
             const row = { attempts: backendOf(db).queues.pendingOpStatusAttempts(op.id)?.attempts ?? 0 };
             const attempts = Number(row?.attempts) || 0;
-            if (attempts >= MAX_ATTEMPTS) finish('dedupe_check', op, 'dead', shortErr(error));
-            else finish('dedupe_check', op, 'pending', shortErr(error), { increment: false });
+            if (attempts >= MAX_ATTEMPTS) await finish('dedupe_check', op, 'dead', shortErr(error));
+            else await finish('dedupe_check', op, 'pending', shortErr(error), { increment: false });
             continue;
           }
-          finish('dedupe_check', op, 'pending', shortErr(error));
+          await finish('dedupe_check', op, 'pending', shortErr(error));
         }
       }
     }
@@ -489,12 +489,12 @@ async function replayPendingOps({ dryRun = false, skipIds = [], onlyKinds = null
   const triedThisRound = new Set(
     (Array.isArray(skipIds) ? skipIds : []).map((x) => Number(x)).filter((x) => Number.isFinite(x)),
   );
-  function* dueAll(kind: string): Generator<DueOp, void, unknown> {
+  async function* dueAll(kind: string): AsyncGenerator<DueOp, void, unknown> {
     // onlyKinds：同一个 compact 通道里只消费本地活（merge_op / dedupe_check），
     // 问模型的 merge_batch 交给 curate 池，不在这儿抢。
     if (Array.isArray(onlyKinds) && !onlyKinds.includes(kind)) return;
     for (;;) {
-      const rows = dueOps(db, replayConc, { kind, exclude: [...triedThisRound] });
+      const rows = await dueOps(db, replayConc, { kind, exclude: [...triedThisRound] });
       if (!rows.length) return;
       for (const row of rows) {
         triedThisRound.add(Number(row.id));
@@ -503,15 +503,15 @@ async function replayPendingOps({ dryRun = false, skipIds = [], onlyKinds = null
     }
   }
   /** 收尾：写账、记数、打一行。failed 是「还没死、等下一轮」的那部分。 */
-  const finish = (kind: string, op: DueOp, status: string, err: unknown = null, opts: { increment?: boolean } = {}): Row | null => {
+  const finish = async (kind: string, op: DueOp, status: string, err: unknown = null, opts: { increment?: boolean } = {}): Promise<Row | null> => {
     // 防御：段的 kind 和账的 kind 对不上时绝不许写终态（2026-11-15 stale_members 事故）。
     // 原样放回 pending，不记 attempts，交给真正认领它的消费者。
     if (op?.kind && op.kind !== kind) {
-      const released = markOp(db, op.id, 'pending', 'wrong_replay_kind', { increment: false, log: (line: string) => log(cfg, line) });
+      const released = await markOp(db, op.id, 'pending', 'wrong_replay_kind', { increment: false, log: (line: string) => log(cfg, line) });
       log(cfg, `[replay] WARN kind=${kind} 段领到 kind=${op.kind} 的账 id=${op.id}，已原样放回 pending`);
       return released;
     }
-    const after = markOp(db, op.id, status, err, { log: (line: string) => log(cfg, line), ...opts });
+    const after = await markOp(db, op.id, status, err, { log: (line: string) => log(cfg, line), ...opts });
     const final = status === 'pending' ? (after?.status || 'pending') : status;
     if (final === 'done') bump(kind, 'done');
     else if (final === 'dead') bump(kind, 'dead');

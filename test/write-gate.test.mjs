@@ -30,7 +30,7 @@ function countDiscards(dbPath) {
   return n;
 }
 
-test('hashText 规范化空白、全半角和标点', () => {
+test('hashText 规范化空白、全半角和标点', async () => {
   assert.equal(hashText('Ｈｅｌｌｏ，世界！'), hashText('hello 世界'));
   assert.equal(hashText('树莓派 温度：45 度。'), hashText('树莓派温度45度'));
   assert.notEqual(hashText('树莓派温度45度'), hashText('树莓派温度46度'));

@@ -192,6 +192,7 @@ export interface SleepCtx {
 
 /** store 的最小面：睡觉链用到的读写与向量入口。 */
 export interface SleepStore {
+  backend?: import('../store/backend-async.js').BackendAsync<import('../store/sql/types.js').StoreDb>;
   db: () => DatabaseSync;
   listAll: () => MemoryView[];
   snapshot?: () => SnapshotView;

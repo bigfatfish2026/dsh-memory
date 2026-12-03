@@ -7,6 +7,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { createStore } from '../lib/store.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -33,7 +36,7 @@ const toolChunks = (args) => [
   { type: 'finish', reason: { kind: 'stop' } },
 ];
 
-function makeStore({ writeGate, llm = null, seedRows = [] } = {}) {
+async function makeStore({ writeGate, llm = null, seedRows = [] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gate-store-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -70,7 +73,7 @@ function makeStore({ writeGate, llm = null, seedRows = [] } = {}) {
     pipeline: { writeGate, writeGateThreshold: 0.9, textLint: false },
     logger: { info() {}, warn() {} },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   if (llm) store.attachLlm(llm);
   return { store, dir, dbPath };
 }
@@ -95,7 +98,7 @@ function count(dbPath, sql, ...params) {
 
 test('开关关：重复 save / update / merge 全放行，不调 llm、不写 discards', async () => {
   const bomb = { stream() { throw new Error('开关关时不该调模型'); } };
-  const { store, dbPath } = makeStore({ writeGate: false, llm: bomb });
+  const { store, dbPath } = await makeStore({ writeGate: false, llm: bomb });
 
   const first = await store.save('树莓派温度 45 度', ['raspberrypi'], 'test', { type: 'world' });
   const second = await store.save('树莓派温度45度。', [], 'test', { type: 'world' });
@@ -116,7 +119,7 @@ test('开关关：重复 save / update / merge 全放行，不调 llm、不写 d
 
 test('开关开：完全重复被挡在库外，discards 记一笔', async () => {
   const llm = fakeLlm(() => toolChunks(JSON.stringify({ verdict: 'DISTINCT', matchedId: '', reason: '不该走到这里' })));
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [{ id: 'm_1', text: '树莓派温度 45 度' }],
@@ -132,7 +135,7 @@ test('开关开：完全重复被挡在库外，discards 记一笔', async () =>
 
 test('开关开：近似候选交 judged，DISTINCT 才放行', async () => {
   const llm = fakeLlm(() => toolChunks(JSON.stringify({ verdict: 'DISTINCT', matchedId: '', reason: '主题相近但事实不同' })));
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [{ id: 'm_2', text: '树莓派今天有点热' }],
@@ -147,7 +150,7 @@ test('开关开：近似候选交 judged，DISTINCT 才放行', async () => {
 
 test('开关开：update 改成库里已有正文被挡，原条不动', async () => {
   const llm = fakeLlm(() => toolChunks(JSON.stringify({ verdict: 'DISTINCT', matchedId: '', reason: '备用' })));
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [
@@ -170,7 +173,7 @@ test('开关开：memory_merge 跟批外的旧条撞车时被挡，两个源条�
   // 2026-11-05 t-fix-first-run：判重对象必须是「不在本批」的旧条。
   // 跟自己的成员撞不该再拦（那是本票第 1 处要修的 bug），所以这里加一条 m_8 当靶子。
   const llm = fakeLlm(() => toolChunks(JSON.stringify({ verdict: 'DUPLICATE', matchedId: 'm_8', reason: '已有同一件事' })));
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [
@@ -196,7 +199,7 @@ test('开关开：两次裁决都坏 → 抛 WRITE_GATE_PENDING、落 pending_op
     { type: 'text-delta', text: '不是 JSON' },
     { type: 'finish', reason: { kind: 'stop' } },
   ]);
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [{ id: 'm_7', text: '树莓派温度 45 度' }],
@@ -224,7 +227,7 @@ test('开关开：未决原文超长时只留前 120 字，且不带换行', asy
     { type: 'text-delta', text: noisy },
     { type: 'finish', reason: { kind: 'stop' } },
   ]);
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [{ id: 'm_7', text: '树莓派温度 45 度' }],
@@ -241,7 +244,7 @@ test('开关开：三条同主题合并成 1 条 → 能落库，不被自己的
   const llm = fakeLlm(() => {
     throw new Error('本批成员全被排除，模型根本不该被问');
   });
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [
@@ -264,7 +267,7 @@ test('开关开：三条同主题合并成 1 条 → 能落库，不被自己的
 
 test('开关开：update 时自己不进召回，别的旧条照样能挡', async () => {
   const llm = fakeLlm(() => toolChunks(JSON.stringify({ verdict: 'DUPLICATE', matchedId: 'm_2', reason: '已有同一件事' })));
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [
@@ -285,7 +288,7 @@ test('开关开：update 只跟自己同主题 → 直接放行改正文', async
   const llm = fakeLlm(() => {
     throw new Error('只剩自己，不该问模型');
   });
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [{ id: 'm_1', text: '树莓派温度 45 度' }],
@@ -300,7 +303,7 @@ test('开关开：save 带 supersedes 时旧条不参与判重，直接取代', 
   const llm = fakeLlm(() => {
     throw new Error('被取代的旧条该在 excludeIds 里，不该问模型');
   });
-  const { store, dbPath } = makeStore({
+  const { store, dbPath } = await makeStore({
     writeGate: true,
     llm,
     seedRows: [{ id: 'm_1', text: '树莓派温度 45 度' }],

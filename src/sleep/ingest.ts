@@ -16,7 +16,7 @@ import type { MemoryView } from '../store/types.js';
 import type { SleepCfg, SleepStore } from './env.js';
 import type { LintActions, LintAsked } from './lint.js';
 import type { TranscriptConfig } from '../transcript.js';
-import { backendOf } from '../store/sqlite-backend.js';
+import { backendTarget } from '../store/backend-target.js';
 
 /** 入口冲突检查的汇总。 */
 export interface IngestConflictInfo {
@@ -175,10 +175,10 @@ function changedCount(result: IngestActionResult | null | undefined): number {
  * 解析失败等可重试错误在 prepare 里直接抛，由调用方 failFile，不推进 ack（和拆开前一致）。
  */
 async function prepareOneFile(filePath: string): Promise<PreparedFile> {
-  const db = store.db();
+  const target = store.backend ?? backendTarget(store.db());
   const events = readSessionEvents(filePath);
   if (!events) throw new Error('read_fail');
-  const lastAcked = backendOf(db).queues.ingestFileLastAcked(String(filePath));
+  const lastAcked = await target.queues.ingestFileLastAcked(String(filePath));
   const row = { last_acked_ts: lastAcked };
   const acked = Number(row?.last_acked_ts) || 0;
   const lastTs = lastEventTsOf(events);
@@ -229,14 +229,14 @@ async function prepareOneFile(filePath: string): Promise<PreparedFile> {
 
 /** 落地（串行）：applyActions → ackFile；抛错就不推进 ack，由调用方 failFile。 */
 async function commitOneFile(prepared: PreparedFile, { dryRun }: { dryRun: boolean }): Promise<PreparedFile & { result: IngestActionResult }> {
-  const db = store.db();
+  const target = store.backend ?? backendTarget(store.db());
   if (!prepared.actions) {
-    ackFile(db, prepared.path, prepared.ackTs, { dryRun, log: (line) => log(cfg, line) });
+    await ackFile(target, prepared.path, prepared.ackTs, { dryRun, log: (line) => log(cfg, line) });
     return { ...prepared, result: emptyActionResult() };
   }
   const result = await applyActions(prepared.actions, { existing: prepared.existing, dryRun });
   if (prepared.conflictInfo) result.conflictCheck = prepared.conflictInfo;
-  ackFile(db, prepared.path, prepared.ackTs, { dryRun, log: (line) => log(cfg, line) });
+  await ackFile(target, prepared.path, prepared.ackTs, { dryRun, log: (line) => log(cfg, line) });
   return { ...prepared, result };
 }
 
@@ -260,8 +260,8 @@ function shortErr(err: unknown): string {
  * 失败落 pending_ops 重放。§3 的 3.2/3.3/3.4 全在这一段。
  */
 async function ingestByFilePass({ dryRun, lastSleepAt }: { dryRun: boolean; lastSleepAt: number }): Promise<IngestPassResult> {
-  const db = store.db();
-  if (!hasIngestTables(db)) {
+  const target = store.backend ?? backendTarget(store.db());
+  if (!(await hasIngestTables(target))) {
     log(cfg, '[ingest] 库里缺 ingest_files/pending_ops，开关打开也回退老路径（先跑 scripts/apply-pipeline-schema.mjs）');
     return { fallback: true } as unknown as IngestPassResult;
   }
@@ -286,21 +286,21 @@ async function ingestByFilePass({ dryRun, lastSleepAt }: { dryRun: boolean; last
   const total: IngestTotal = { ...emptyActionResult(), conflictCheck: [] };
 
   // ① 先领本轮到期的重放任务（只领已接线的 ingest_file；其余 kind 等后续票）
-  const ops = dueOps(db, Infinity, { kind: 'ingest_file' });
+  const ops = await dueOps(target, Infinity, { kind: 'ingest_file' });
 
   // ② 扫文件 + 首次 bootstrap + 算待处理清单
   const files = scanSessions(cfg.sessionsRoot);
   stats.scanned = files.length;
-  const rows = backendOf(db).queues.ingestFileCount();
+  const rows = await target.queues.ingestFileCount();
   if (!rows && files.length) {
-    const boot = bootstrapLegacy(db, files, lastSleepAt, { dryRun, log: (line) => log(cfg, line) });
+    const boot = await bootstrapLegacy(target, files, lastSleepAt, { dryRun, log: (line) => log(cfg, line) });
     stats.legacy = boot.legacy;
     log(cfg, `[ingest] bootstrap 扫描${boot.scanned} legacy_acked=${boot.legacy} pending=${boot.pending} 读失败=${boot.errors}`);
   }
-  const plan = planFiles(db, files, { lastSleepAt });
+  const plan = await planFiles(target, files, { lastSleepAt });
   if (plan.legacy.length) {
     // 表里已有行、但新冒出来的旧文件：同样按「不重挖历史」口径标掉，别每轮重复判定
-    const boot = bootstrapLegacy(db, plan.legacy, lastSleepAt, { dryRun, log: (line) => log(cfg, line) });
+    const boot = await bootstrapLegacy(target, plan.legacy, lastSleepAt, { dryRun, log: (line) => log(cfg, line) });
     stats.legacy += boot.legacy;
   }
   stats.pending = plan.todo.length;
@@ -334,11 +334,11 @@ async function ingestByFilePass({ dryRun, lastSleepAt }: { dryRun: boolean; last
     commit: async (prepared: unknown) => {
       const op = (prepared as PreparedReplay).op;
       if ((prepared as PreparedReplay).dead) {
-        markOp(db, op.id, 'dead', 'payload 缺 path', { dryRun, log: (line) => log(cfg, line) });
+        await markOp(target, op.id, 'dead', 'payload 缺 path', { dryRun, log: (line) => log(cfg, line) });
         return { dead: true };
       }
       const one = await commitOneFile(prepared as PreparedFile, { dryRun });
-      markOp(db, op.id, 'done', null, { dryRun, log: (line) => log(cfg, line) });
+      await markOp(target, op.id, 'done', null, { dryRun, log: (line) => log(cfg, line) });
       return { one };
     },
     // 重放的文件同样是「本轮落地的文件」，落地那一刻也立刻报一行（replay=1 区分），
@@ -372,7 +372,7 @@ async function ingestByFilePass({ dryRun, lastSleepAt }: { dryRun: boolean; last
     stats.replayFailed += 1;
     // dryRun 一个字节都不往账本里写，重放失败只记日志
     const error = got.error;
-    const after = markOp(db, op.id, 'pending', (error as Error | null)?.message || error, { dryRun, log: (line) => log(cfg, line) });
+    const after = await markOp(target, op.id, 'pending', (error as Error | null)?.message || error, { dryRun, log: (line) => log(cfg, line) });
     log(
       cfg,
       `[retry] id=${op.id} kind=ingest_file attempts=${after?.attempts ?? op.attempts} ` +
@@ -416,7 +416,7 @@ async function ingestByFilePass({ dryRun, lastSleepAt }: { dryRun: boolean; last
     }
     stats.failed += 1;
     const error = got.error;
-    const f = failFile(db, item.path, error, { dryRun, log: (line) => log(cfg, line) });
+    const f = await failFile(target, item.path, error, { dryRun, log: (line) => log(cfg, line) });
     if (dryRun || f.dryRun) continue; // FAIL 行已经即时打过，dryRun 不写账
     if (f.status === 'dead') {
       stats.dead += 1;

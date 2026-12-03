@@ -42,7 +42,7 @@ function seedRun(db, { runId, state = 'executing', leaseIn, channel = 'curate', 
   ).run(runId, channel, state, leaseIn === 0 ? 0 : base + leaseIn, base - 3600000, base - 3600000, base - 3600000);
 }
 
-test('① 过期 executing 回收成 aborted，未过期 / 已收尾的行不动，行不删', () => {
+test('① 过期 executing 回收成 aborted，未过期 / 已收尾的行不动，行不删', async () => {
   const { db } = tmpDb();
   seedRun(db, { runId: 'r_dead_1', leaseIn: -7200000, base: NOW }); // 两小时前就过期（owner 进程已 GONE）
   seedRun(db, { runId: 'r_dead_2', leaseIn: -1000, base: NOW });
@@ -50,7 +50,7 @@ test('① 过期 executing 回收成 aborted，未过期 / 已收尾的行不动
   seedRun(db, { runId: 'r_finished', state: 'done', leaseIn: 0, base: NOW }); // finishRun 写过 lease_expires=0
   const before = db.prepare('SELECT count(*) AS n FROM curate_run').get().n;
 
-  const reaped = reapStaleRuns(db, { now: NOW });
+  const reaped = await reapStaleRuns(db, { now: NOW });
   assert.equal(reaped, 2, '两条过期');
   const rows = Object.fromEntries(db.prepare('SELECT run_id, state, stop_reason FROM curate_run').all().map((r) => [r.run_id, r]));
   assert.equal(rows.r_dead_1.state, 'aborted');
@@ -59,11 +59,11 @@ test('① 过期 executing 回收成 aborted，未过期 / 已收尾的行不动
   assert.equal(rows.r_live.state, 'executing', '没过期的绝不动');
   assert.equal(rows.r_finished.state, 'done', '收尾行不动');
   assert.equal(db.prepare('SELECT count(*) AS n FROM curate_run').get().n, before, '只改状态，不删行');
-  assert.equal(reapStaleRuns(db, { now: NOW }), 0, '重复跑幂等');
+  assert.equal(await reapStaleRuns(db, { now: NOW }), 0, '重复跑幂等');
   db.close();
 });
 
-test('② 进程启动（setupEntityQueue.start）就回收一次僵尸 run', () => {
+test('② 进程启动（setupEntityQueue.start）就回收一次僵尸 run', async () => {
   const { dir, db } = tmpDb();
   seedRun(db, { runId: 'r_stale', leaseIn: -600000 });
   const cfg = {
@@ -102,12 +102,12 @@ test('③ 每轮开跑（runEntityQueueOnce）也回收一次', async () => {
   db.close();
 });
 
-test('④ 没有 curate_run 表 / 没有 db 时不抛错', () => {
+test('④ 没有 curate_run 表 / 没有 db 时不抛错', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-curate-run-bare-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath);
-  assert.equal(reapStaleRuns(db), 0);
-  assert.equal(reapStaleRuns(null), 0);
-  assert.equal(reapStaleRuns(undefined), 0);
+  assert.equal(await reapStaleRuns(db), 0);
+  assert.equal(await reapStaleRuns(null), 0);
+  assert.equal(await reapStaleRuns(undefined), 0);
   db.close();
 });

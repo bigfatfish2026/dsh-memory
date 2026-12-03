@@ -78,7 +78,7 @@ interface ActionCtx {
   byId: Map<string, MemoryView>;
   result: ApplyResult;
   dryRun: boolean;
-  queueSplit: (arg: QueueSplitArg) => boolean;
+  queueSplit: (arg: QueueSplitArg) => Promise<boolean>;
   existing: MemoryView[];
 }
 
@@ -115,8 +115,8 @@ async function applyActions(actions: { merge: ActionItem[]; update: ActionItem[]
 
   // 2026-11-05 t-fix-first-run 改语义：正文超长一律**不丢不截**，原样进 pending_ops(kind='split_item')
   // 交给拆分 agent。这里的入队是写路径唯一出口，别退回「截断 / 丢弃」。
-  const queueSplit = ({ sourceId, text, ids, item, op, reason }: QueueSplitArg): boolean => {
-    const queued = enqueueSplitItem(pendingDb(), {
+  const queueSplit = async ({ sourceId, text, ids, item, op, reason }: QueueSplitArg): Promise<boolean> => {
+    const queued = await enqueueSplitItem(pendingDb(), {
       sourceId,
       text,
       ids,
@@ -152,7 +152,7 @@ async function applyMergeOps(items: ActionItem[], ctx: ActionCtx): Promise<void>
     }
     if (needsSplitText(text)) {
         // 合并结果超长：原条一条都不动，合并后的正文原样入队等拆分
-      if (!queueSplit({ sourceId: ids[0], text, ids, item, op: 'merge', reason: 'merge_over_max' })) {
+      if (!(await queueSplit({ sourceId: ids[0], text, ids, item, op: 'merge', reason: 'merge_over_max' }))) {
         result.rejected.push({ kind: 'merge', reason: '超 200 字且入队失败（没有 pending_ops 可落）', ids });
       }
       continue;
@@ -202,7 +202,7 @@ async function applyUpdateOps(items: ActionItem[], ctx: ActionCtx): Promise<void
     }
     if (needsSplitText(text)) {
         // 修订后的正文超长：原条保持原文不动，新写法原样入队等拆分
-      if (!queueSplit({ sourceId: id, text, ids: [id], item, op: 'update', reason: 'update_over_max' })) {
+      if (!(await queueSplit({ sourceId: id, text, ids: [id], item, op: 'update', reason: 'update_over_max' }))) {
         result.rejected.push({ kind: 'update', reason: '超 200 字且入队失败（没有 pending_ops 可落）', id });
       }
       continue;
@@ -251,7 +251,7 @@ async function applyAddOps(items: ActionItem[], ctx: ActionCtx): Promise<void> {
     }
     if (needsSplitText(text)) {
         // 新条超长：不写库、不截断，原样入队等拆分（拆分后子段才入库）
-      if (!queueSplit({ sourceId: '', text, ids: [], item, op: 'add', reason: 'add_over_max' })) {
+      if (!(await queueSplit({ sourceId: '', text, ids: [], item, op: 'add', reason: 'add_over_max' }))) {
         result.rejected.push({ kind: 'add', reason: '超 200 字且入队失败（没有 pending_ops 可落）' });
       }
       continue;

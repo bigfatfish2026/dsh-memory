@@ -67,7 +67,7 @@ function makeDbFile() {
   return { dbPath, dir };
 }
 
-test('gm-of 13 条：7 条填团实体、6 条只记团名；幂等重跑 changes=0', () => {
+test('gm-of 13 条：7 条填团实体、6 条只记团名；幂等重跑 changes=0', async () => {
   const { dbPath } = makeDbFile();
   const first = seedPersonRelations(dbPath, { apply: true, logger: () => {} });
   assert.equal(first.stats.gmOf.inserted, 13, 'B2–B14 全部落库');
@@ -97,7 +97,7 @@ test('gm-of 13 条：7 条填团实体、6 条只记团名；幂等重跑 change
   assert.equal(second.stats.gmOf.inserted, 0);
 });
 
-test('whois：gm-of 显示成「团《…》」，不把团名当人；芙露提成 person 后解析得到', () => {
+test('whois：gm-of 显示成「团《…》」，不把团名当人；芙露提成 person 后解析得到', async () => {
   const { dbPath } = makeDbFile();
   seedPersonRelations(dbPath, { apply: true, logger: () => {} });
   const db = new DatabaseSync(dbPath);
@@ -122,7 +122,7 @@ test('whois：gm-of 显示成「团《…》」，不把团名当人；芙露提
   db.close();
 });
 
-test('GM_OF_EDGES 清单与候选稿一致：13 条、B2–B14、camp 不重复', () => {
+test('GM_OF_EDGES 清单与候选稿一致：13 条、B2–B14、camp 不重复', async () => {
   assert.equal(GM_OF_EDGES.length, 13);
   assert.deepEqual(GM_OF_EDGES.map((e) => e.key), ['B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B11', 'B12', 'B13', 'B14']);
   assert.equal(new Set(GM_OF_EDGES.map((e) => e.camp)).size, 13);

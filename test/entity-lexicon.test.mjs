@@ -25,7 +25,7 @@ const SCRIPT = path.join(ROOT, 'scripts', 'apply-lexicon.mjs');
 
 const etypeOf = (raw) => normalizeEntity(raw).etype;
 
-test('名录结构：六类分区齐全，每项字段齐全且 etype 与分区一致', () => {
+test('名录结构：六类分区齐全，每项字段齐全且 etype 与分区一致', async () => {
   const doc = JSON.parse(fs.readFileSync(LEXICON, 'utf8'));
   const types = ['person', 'account', 'org', 'repo', 'service', 'project'];
   for (const t of types) {
@@ -43,7 +43,7 @@ test('名录结构：六类分区齐全，每项字段齐全且 etype 与分区�
   assert.equal(total, 3, '示例名录只留三条虚构条目');
 });
 
-test('名录优先：命中直接拿名录 etype，别名与大小写都能命中', () => {
+test('名录优先：命中直接拿名录 etype，别名与大小写都能命中', async () => {
   assert.equal(etypeOf('张三'), 'person');
   assert.equal(etypeOf('示例人物'), 'person'); // 别名
   assert.equal(etypeOf('示例站点'), 'org');
@@ -51,7 +51,7 @@ test('名录优先：命中直接拿名录 etype，别名与大小写都能命�
   assert.equal(etypeOf('example@example.com'), 'account'); // 别名
 });
 
-test('名录不抢兜底：没登记的仍走形态正则/unknown，型号名不进名录', () => {
+test('名录不抢兜底：没登记的仍走形态正则/unknown，型号名不进名录', async () => {
   assert.equal(classifyEntity('dsh-memory'), 'tool');
   assert.equal(classifyEntity('cordis.patch.yml'), 'config');
   assert.equal(classifyEntity('t-abcdefgh-1234'), 'ticket');
@@ -61,7 +61,7 @@ test('名录不抢兜底：没登记的仍走形态正则/unknown，型号名不
   assert.equal(classifyEntity('qwen3.8'), 'repo'); // REPOS 兜底，不靠名录
 });
 
-test('名录读不到时安静退化成空表，不抛错', () => {
+test('名录读不到时安静退化成空表，不抛错', async () => {
   const empty = loadLexicon(path.join(ROOT, 'data', 'no-such-lexicon.json'));
   assert.equal(empty.size, 0);
   const seeded = loadLexicon(LEXICON);
@@ -87,7 +87,7 @@ const runScript = (dbPath, extra = []) => JSON.parse(execFileSync(process.execPa
   cwd: ROOT, encoding: 'utf8',
 }));
 
-test('apply-lexicon：dry-run 不写库，真跑只改 unknown，跳过已定型，可重复跑', () => {
+test('apply-lexicon：dry-run 不写库，真跑只改 unknown，跳过已定型，可重复跑', async () => {
   const dbPath = tmpDb([
     { norm: '张三', display: '张三' },
     { norm: '示例站点', display: '示例站点' },

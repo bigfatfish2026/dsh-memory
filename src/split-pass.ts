@@ -482,7 +482,7 @@ export async function runSplitPass({
           try { queueDb = typeof store.db === 'function' ? store.db() : null; } catch { queueDb = null; }
           if (judged.redo.length) {
             const stillRejected = retryPassed.length ? retryLint.rejected : judged.redo;
-            recordLintRejects(
+            await recordLintRejects(
               queueDb,
               mergeReviewRejects(stillRejected, judged.redo).map((entry) => ({ ...entry, sourceId: source.id })),
               {
@@ -547,7 +547,7 @@ export async function runSplitPass({
           // 同一条源可能有多个超长子段：第一条用 source.id（消费端拆完会归档源条），
           // 后面几条带 #partN 后缀单独占键，避免 dedupe_key 相同互相覆盖丢正文。
           const queueSourceId = enqueued === 0 ? source.id : `${source.id}#part${enqueued + 1}`;
-          const queued = enqueueSplitItem(queueDb, {
+          const queued = await enqueueSplitItem(queueDb, {
             sourceId: queueSourceId,
             text: item.text,
             tags: source.tags,

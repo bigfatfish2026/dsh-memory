@@ -20,6 +20,9 @@ import { applyCurateSchema } from '../scripts/apply-curate-schema.mjs';
 import { runEntityQueueOnce } from '../lib/entity-worker.js';
 import { LINK_SYSTEM, normalizeLinks } from '../lib/agents/entity.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -55,7 +58,7 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 INSERT INTO meta(key, value) VALUES ('dim', '4');
 `;
 
-function makeStore() {
+async function makeStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-entitylink-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -93,7 +96,7 @@ function makeStore() {
     logger: { info() {}, warn() {} },
     pipeline: { writeGate: false },
   };
-  return { store: createStore(cfg), dbPath, cfg };
+  return { store: await readyStore(cfg), dbPath, cfg };
 }
 
 function rows(dbPath, sql, ...params) {
@@ -125,7 +128,7 @@ function fakeLlm({ onExtract, onLinks }) {
 }
 
 test('第一次进队列：实体落库后送到模型的是非空候选，取代边能落库', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const old = await store.save('2026-11-01 mikan 番剧订阅是 720p', ['anime'], 'agent', { type: 'world' });
   await store.flushEntityQueue();
   // 旧条第一次进队列：库里没有任何共享实体，只有一次抽实体调用。
@@ -163,7 +166,7 @@ test('第一次进队列：实体落库后送到模型的是非空候选，取�
 });
 
 test('候选为空：只调一次模型，提示词层面不要求 links', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const mem = await store.save('2026-11-10 mikan 番剧订阅改成 1080p', ['anime'], 'agent', { type: 'world' });
   await store.flushEntityQueue();
   const llm = fakeLlm({
@@ -180,7 +183,7 @@ test('候选为空：只调一次模型，提示词层面不要求 links', async
   assert.equal(count(dbPath, "SELECT count(*) AS n FROM memory_entity WHERE memory_id=? AND origin='agent'", mem.id), 1);
 });
 
-test('links 解析：target / dst 别名都认', () => {
+test('links 解析：target / dst 别名都认', async () => {
   const out = normalizeLinks(
     [
       { i: 1, rel: 'supersedes', target: 'm_old1' },
@@ -193,7 +196,7 @@ test('links 解析：target / dst 别名都认', () => {
   assert.deepEqual(out.map((l) => l.i), [1, 2, 3]);
 });
 
-test('links 解析：非法 rel / i 越界 / supersedes 缺 target 都 WARN 且不静默', () => {
+test('links 解析：非法 rel / i 越界 / supersedes 缺 target 都 WARN 且不静默', async () => {
   const lines = [];
   const out = normalizeLinks(
     [

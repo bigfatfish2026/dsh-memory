@@ -60,7 +60,7 @@ function makeEnv(list, { vecOf = new Map(), contextWindowTokens = 0, ...rest } =
   return createSleepEnv({ get: () => null }, makeStore(list, vecOf), cfg);
 }
 
-test('不再整库铺满：窗口未知时也只带实体字面命中的条目', () => {
+test('不再整库铺满：窗口未知时也只带实体字面命中的条目', async () => {
   const old = daysAgo(30);
   const list = [
     view('m1', { entities: ['树莓派'], ts: old }),
@@ -72,7 +72,7 @@ test('不再整库铺满：窗口未知时也只带实体字面命中的条目',
   assert.deepEqual(got.map((m) => m.id), ['m1', 'm2'], '500 条无关条目一条都不该带进来');
 });
 
-test('实体命中用折叠比较：全角/大小写不同的写法也算命中', () => {
+test('实体命中用折叠比较：全角/大小写不同的写法也算命中', async () => {
   const old = daysAgo(30);
   const list = [view('m1', { entities: ['ＤＳＨ-Ｍｅｍｏｒｙ'], ts: old })];
   const env = makeEnv(list);
@@ -80,7 +80,7 @@ test('实体命中用折叠比较：全角/大小写不同的写法也算命中'
   assert.deepEqual(got.map((m) => m.id), ['m1']);
 });
 
-test('候选为空时补最近 1 天的条目兜底，1 天以前的不靠兜底进来', () => {
+test('候选为空时补最近 1 天的条目兜底，1 天以前的不靠兜底进来', async () => {
   // 2026-11-24（backlog-bl-mwuf10gc-a948 推荐档）：兜底窗口 7 天 → 1 天。
   // 原 3 天保底（MEMORY_BACKSTOP_RECENT_DAYS）不动，所以 2 天前的条目仍会走保底二进来（锁位够）。
   const list = [
@@ -96,7 +96,7 @@ test('候选为空时补最近 1 天的条目兜底，1 天以前的不靠兜底
   assert.ok(!got.includes('edge') && !got.includes('old'), '5 天 / 30 天前的不该进来（7 天窗时 edge 会进）');
 });
 
-test('向量邻域：命中条目的近邻进候选，正交条目不进，命中的排前面', () => {
+test('向量邻域：命中条目的近邻进候选，正交条目不进，命中的排前面', async () => {
   const old = daysAgo(30);
   const list = [
     view('a', { entities: ['树莓派'], ts: old }),
@@ -115,7 +115,7 @@ test('向量邻域：命中条目的近邻进候选，正交条目不进，命�
   assert.ok(!ids.includes('c'), '正交条目（余弦 0）不算邻域');
 });
 
-test('条数上限读配置：默认 120，窗口未知时命中的 400 条也只带 120 条', () => {
+test('条数上限读配置：默认 120，窗口未知时命中的 400 条也只带 120 条', async () => {
   const old = daysAgo(30);
   const list = [];
   for (let i = 0; i < 400; i += 1) list.push(view(`m${i}`, { entities: ['树莓派'], ts: old }));
@@ -124,7 +124,7 @@ test('条数上限读配置：默认 120，窗口未知时命中的 400 条也�
   assert.equal(got.length, 120);
 });
 
-test('条数上限认配置值：sleepCandidateCap=200 就带 200，=300 就还是 300', () => {
+test('条数上限认配置值：sleepCandidateCap=200 就带 200，=300 就还是 300', async () => {
   const old = daysAgo(30);
   const list = [];
   for (let i = 0; i < 400; i += 1) list.push(view(`m${i}`, { entities: ['树莓派'], ts: old }));
@@ -132,7 +132,7 @@ test('条数上限认配置值：sleepCandidateCap=200 就带 200，=300 就还�
   assert.equal(makeEnv(list, { sleepCandidateCap: 300 }).memoryTexts('树莓派').length, 300);
 });
 
-test('配置读坏退 300：NaN / 0 / 空串 / 负数都不认，回 MEMORY_CANDIDATE_CAP', () => {
+test('配置读坏退 300：NaN / 0 / 空串 / 负数都不认，回 MEMORY_CANDIDATE_CAP', async () => {
   const old = daysAgo(30);
   const list = [];
   for (let i = 0; i < 400; i += 1) list.push(view(`m${i}`, { entities: ['树莓派'], ts: old }));
@@ -146,7 +146,7 @@ test('配置读坏退 300：NaN / 0 / 空串 / 负数都不认，回 MEMORY_CAND
   assert.equal(makeEnv(list).memoryTexts('树莓派').length, DEFAULT_MEMORY_CANDIDATE_CAP);
 });
 
-test('保底先占名额：分再低也不被分数挤掉，同实体最新一条收窄后仍在候选里', () => {
+test('保底先占名额：分再低也不被分数挤掉，同实体最新一条收窄后仍在候选里', async () => {
   // 450 条老条目命中「树莓派」，最新一条在很久以前：按纯分数容易被最近 3 天的无关条目挤掉，
   // 保底一（每实体最新一条）必须把它锁进来。上限 120，保底名额 36。
   const list = [];
@@ -160,7 +160,7 @@ test('保底先占名额：分再低也不被分数挤掉，同实体最新一�
   assert.ok(got.includes('hit-newest'), '命中实体的最新一条必须被保底锁进来');
 });
 
-test('保底三路合计不超过上限的 30%：上限 120 时保底锁位正好 36', () => {
+test('保底三路合计不超过上限的 30%：上限 120 时保底锁位正好 36', async () => {
   // 保底锁位只算「本批相关」的三路：每实体最新一条（有实体）、最近 3 天、池内 opinion/observation。
   // 池外的类型保底是补漏，只受上限约束、不占这 30%。
   // 这里：1 条实体最新 + 最近 3 天 400 条 → 锁位 36 用满；池内没有 opinion（那 300 条老 opinion/observation
@@ -181,7 +181,7 @@ test('保底三路合计不超过上限的 30%：上限 120 时保底锁位正�
   assert.ok(got.length < 120, `1 天兜底后候选不再被铺满上限，实际 ${got.length}`);
 });
 
-test('保底三路都不需要时名额全给打分：全部老条目 + 无 opinion/observation 也不浪费名额', () => {
+test('保底三路都不需要时名额全给打分：全部老条目 + 无 opinion/observation 也不浪费名额', async () => {
   const list = [];
   for (let i = 0; i < 200; i += 1) list.push(view(`h${i}`, { entities: ['树莓派'], ts: daysAgo(60 + i) }));
   const got = makeEnv(list, { sleepCandidateCap: 120 }).memoryTexts('树莓派');
@@ -190,7 +190,7 @@ test('保底三路都不需要时名额全给打分：全部老条目 + 无 opin
   assert.equal(got[0].id, 'h0', '实体最新一条排最前（保底先锁）');
 });
 
-test('opinion/observation 保底：池外很老的那条也要被锁进来', () => {
+test('opinion/observation 保底：池外很老的那条也要被锁进来', async () => {
   // 「本批点名」实体下 200 条老 world（hits=1 但比它更近的候选一大把）+ 40 条局限型 observation。
   // op-old 不命中实体、进不了分池，但类型保底要给它留位置（锁位 36 里有它）。
   const list = [];
@@ -204,7 +204,7 @@ test('opinion/observation 保底：池外很老的那条也要被锁进来', () 
 
 // ── 2026-11-25（t-mwufux05-kykx）：K 只有 sleepCandidateCap 一个来源 ──
 
-test('K 只认配置：给 7 就装 7（没有隐藏的 120/300 下限），保底名额随之按 30% 算', () => {
+test('K 只认配置：给 7 就装 7（没有隐藏的 120/300 下限），保底名额随之按 30% 算', async () => {
   // 450 条同实体命中 + 400 条最近一天：任何「先到先得塞 300」的残留都会让条数 ≥ 120。
   // cap=7 → 保底名额 max(1, floor(7*0.3)) = 2，剩下 5 个名额给打分，总数不超过 7。
   const list = [];
@@ -216,14 +216,14 @@ test('K 只认配置：给 7 就装 7（没有隐藏的 120/300 下限），保�
   assert.equal(makeEnv(list, { sleepCandidateCap: 1 }).memoryTexts('树莓派').length, 1);
 });
 
-test('候选不满 cap 时不补凑：1 天兜底 + 3 天保底的条目加起来少于 cap 就照实交少', () => {
+test('候选不满 cap 时不补凑：1 天兜底 + 3 天保底的条目加起来少于 cap 就照实交少', async () => {
   const list = [view('a', { entities: ['树莓派'], ts: daysAgo(300) }), view('b', { ts: daysAgo(0.5) })];
   const got = makeEnv(list, { sleepCandidateCap: 120 }).memoryTexts('树莓派');
   assert.ok(got.length < 120, `池子只有 2 条，不该补到 120，实际 ${got.length}`);
   assert.deepEqual(got.map((m) => m.id).sort(), ['a', 'b']);
 });
 
-test('token 上限仍走真实窗口：装不下就少带', () => {
+test('token 上限仍走真实窗口：装不下就少带', async () => {
   const transcript = '树莓派'.repeat(100);
   const old = daysAgo(30);
   const list = [];
@@ -239,7 +239,7 @@ test('token 上限仍走真实窗口：装不下就少带', () => {
   assert.ok(used <= budget, `装进去的 ${used} token 不该超预算 ${budget}`);
 });
 
-test('窗口已知但一条都装不下时交空表（不无视预算硬塞）', () => {
+test('窗口已知但一条都装不下时交空表（不无视预算硬塞）', async () => {
   const old = daysAgo(30);
   const list = [view('m1', { entities: ['树莓派'], ts: old })];
   const env = makeEnv(list, { contextWindowTokens: 1000 });
@@ -248,7 +248,7 @@ test('窗口已知但一条都装不下时交空表（不无视预算硬塞）',
 
 // ── 2026-11-24（backlog-bl-mwuf10gc-a948 推荐档）：向量 top N + 1 天兜底 ──
 
-test('向量 top N 真生效：非命中邻居只放余弦降序前 200 条进池（default 200）', () => {
+test('向量 top N 真生效：非命中邻居只放余弦降序前 200 条进池（default 200）', async () => {
   // 1 条实体命中 + 400 条非命中邻居，余弦从 0.99 一路降到 0.001：只有前 200 条该进池。
   // 上限设 10000 让 K 不截断，直接看候选池规模；none 组做对照（读坏口径 = 不限）。
   const old = daysAgo(30);
@@ -268,7 +268,7 @@ test('向量 top N 真生效：非命中邻居只放余弦降序前 200 条进�
   assert.equal(makeEnv(list, { vecOf, sleepCandidateCap: 10000, sleepVectorTopN: 'abc' }).memoryTexts('树莓派').length, 401);
 });
 
-test('sleepVectorTopN 读坏退回不限：NaN / 负数 / 非数字 / Infinity 都按 cos>0 全收', () => {
+test('sleepVectorTopN 读坏退回不限：NaN / 负数 / 非数字 / Infinity 都按 cos>0 全收', async () => {
   const old = daysAgo(30);
   const list = [view('a', { entities: ['树莓派'], ts: old })];
   const vecOf = new Map([['a', Float32Array.from([1, 0, 0])]]);
@@ -287,7 +287,7 @@ test('sleepVectorTopN 读坏退回不限：NaN / 负数 / 非数字 / Infinity �
   assert.equal(makeEnv(list, { vecOf, sleepCandidateCap: 10000, sleepVectorTopN: 50 }).memoryTexts('树莓派').length, 51);
 });
 
-test('实体直接命中者不受 top N 约束，余弦分照算（别把 411-419 的 continue 加回来）', () => {
+test('实体直接命中者不受 top N 约束，余弦分照算（别把 411-419 的 continue 加回来）', async () => {
   // 命中实体的 3 条余弦都很低（0.04/0.03/0.02），邻居 300 条余弦都更高：top 20 会把邻居全放进来，
   // 命中者仍必须在池里，且分数里吃得到余弦——用 selectCandidates 直接看 vecOf 与打分。
   const old = daysAgo(30);
@@ -311,7 +311,7 @@ test('实体直接命中者不受 top N 约束，余弦分照算（别把 411-41
   assert.deepEqual(order, ['h0', 'h1', 'h2'], '命中集内按余弦降序（余弦分没丢）');
 });
 
-test('兜底 1 天生效：半天的进来，2 天以前的不靠兜底进来', () => {
+test('兜底 1 天生效：半天的进来，2 天以前的不靠兜底进来', async () => {
   // 无实体、无向量：候选只剩兜底窗（1 天）与保底二（3 天，原值不动）。
   // 先钉兜底窗本身：0.5 天内的条目从兜底路进；再钉 4 天前的条目不进来（7 天窗时会进）。
   const list = [view('fresh', { ts: daysAgo(0.5) })];

@@ -9,7 +9,6 @@
  */
 import { clamp01, dateOnly, entityList, normalizeType } from './types.js';
 import type { MemoryRecord, MemoryRow, Row, StoreState } from './types.js';
-import { backendOf } from './sqlite-backend.js';
 import type { BackendAsync } from './backend-async.js';
 import type { StoreDb } from './sql/types.js';
 
@@ -149,21 +148,6 @@ function ingestMemoryRows(state: StoreState, rows: Row[]): MemoryRecord[] {
 /** 从 memories 表按 rowSeq 读出全部记录，内存结构跟原来的 jsonl 记录一致 */
 export async function loadMemories(state: StoreState): Promise<MemoryRecord[]> {
   return ingestMemoryRows(state, await state.backend.memories.loadAll(await memoryColumnsOf(state)));
-}
-
-/**
- * 启动期的同步装载：构造 MemoryStore 时先把内存视图填上（行为与异步化之前一致），
- * 建表/迁移与后续重载仍由异步初始化接管。同一条物理连接，读到的永远是最新已提交行。
- */
-export function loadMemoriesSync(state: StoreState): MemoryRecord[] {
-  try {
-    const backend = backendOf(state.connect());
-    if (!backend.tableExists('memories')) return [];
-    const cols = backend.memories.hasColumn('scope') ? MEMORY_COLUMNS : MEMORY_COLUMNS.filter((c) => c !== 'scope');
-    return ingestMemoryRows(state, backend.memories.loadAll(cols));
-  } catch {
-    return [];
-  }
 }
 
 export async function upsertRow(state: StoreState, rec: MemoryRecord, rowSeq: number): Promise<void> {

@@ -264,7 +264,7 @@ test('attitude 边：src=该 person、dst=鱼鱼、derived、evidence 带记忆 
   assert.ok(ev.some((x) => x.includes('原句: m1')), 'evidence 带原句');
   assert.ok(ev.includes(`recalc_affect:${AFFECT_ALGO_VERSION}`), '带算法版本标记');
   // 鱼鱼实体是解析出来的，不是硬编码
-  assert.deepEqual(resolveFishEntity(db), { entityId: 99, display: '鱼鱼', norm: '鱼鱼' });
+  assert.deepEqual(await resolveFishEntity(db), { entityId: 99, display: '鱼鱼', norm: '鱼鱼' });
   assert.equal(readAffect(db, 1, 99).dstEntityId, 99);
   db.close();
 });
@@ -299,7 +299,7 @@ test('自边跳过：与鱼鱼共用同一名字的实体（Jellyfish也是鱼�
   db.close();
 });
 
-test('scoreEvents：空证据返回 null，方向全一致时 valence 取 ±1', () => {
+test('scoreEvents：空证据返回 null，方向全一致时 valence 取 ±1', async () => {
   assert.equal(scoreEvents([], { now: NOW }), null);
   const ev = (event, at) => ({ memory_id: 'm', event, quote: '', at, weight: AFFECT_EVENT_WEIGHTS[event] });
   assert.equal(scoreEvents([ev('praise', iso(NOW)), ev('help', iso(NOW))], { now: NOW }).valence, 1);

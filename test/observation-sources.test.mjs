@@ -33,7 +33,7 @@ function rootsOf(records, id, links = []) {
   return sourceRootsOf(records, links).get(id);
 }
 
-test('同原条拆出的两片只算 1 个来源，不同原条算 2 个', () => {
+test('同原条拆出的两片只算 1 个来源，不同原条算 2 个', async () => {
   const records = [
     memory('p1'),
     memory('p2'),
@@ -57,7 +57,7 @@ test('同原条拆出的两片只算 1 个来源，不同原条算 2 个', () =>
   assert.deepEqual(differentParents.roots, ['p1', 'p2']);
 });
 
-test('多级拆分：孙段沿 source 追到最顶层原条，仍算 1 个来源', () => {
+test('多级拆分：孙段沿 source 追到最顶层原条，仍算 1 个来源', async () => {
   const records = [
     memory('root'),
     memory('mid', { source: 'sleep:split:root' }),
@@ -75,7 +75,7 @@ test('多级拆分：孙段沿 source 追到最顶层原条，仍算 1 个来源
   assert.deepEqual(counted.roots, ['root']);
 });
 
-test('queue 键拆分：同 key 归并成 1，不同 key 分开算', () => {
+test('queue 键拆分：同 key 归并成 1，不同 key 分开算', async () => {
   const records = [
     memory('q1a', { source: 'sleep:split:queue:split:aaaa1111' }),
     memory('q1b', { source: 'sleep:split:queue:split:aaaa1111' }),
@@ -94,7 +94,7 @@ test('queue 键拆分：同 key 归并成 1，不同 key 分开算', () => {
   assert.equal(differentKey.count, 2);
 });
 
-test('合并产物 + 其中一个成员片段同时作证据：仍是 2 不是 3', () => {
+test('合并产物 + 其中一个成员片段同时作证据：仍是 2 不是 3', async () => {
   const records = [
     memory('r1'),
     memory('r2'),
@@ -114,7 +114,7 @@ test('合并产物 + 其中一个成员片段同时作证据：仍是 2 不是 3
   assert.equal(withMember.count, 2, '产物 + 两个成员（一个还是片段）仍只有两个独立来源');
 });
 
-test('合并产物在真库的写法：source=sleep:merge，成员只在 supersedes 列，也能追到成员根', () => {
+test('合并产物在真库的写法：source=sleep:merge，成员只在 supersedes 列，也能追到成员根', async () => {
   const records = [
     memory('m1', { source: 'sleep:split:p1' }),
     memory('p1'),
@@ -128,7 +128,7 @@ test('合并产物在真库的写法：source=sleep:merge，成员只在 superse
   assert.equal(counted.count, 2);
 });
 
-test('来历不明（source 空、无父边）→ uncertain，独立计数时单列', () => {
+test('来历不明（source 空、无父边）→ uncertain，独立计数时单列', async () => {
   const records = [
     memory('known'),
     { id: 'ghost', text: '没有 source 的老条目' },
@@ -153,7 +153,7 @@ test('来历不明（source 空、无父边）→ uncertain，独立计数时单
   assert.deepEqual(missing.uncertainIds, ['not-in-map']);
 });
 
-test('空证据返回 0，重复 id 去重', () => {
+test('空证据返回 0，重复 id 去重', async () => {
   const records = [
     memory('p'),
     memory('a', { source: 'sleep:split:p' }),
@@ -166,7 +166,7 @@ test('空证据返回 0，重复 id 去重', () => {
   assert.equal(independentSourceCount(['a', '', '  ', null], map).count, 1, '空 id 忽略');
 });
 
-test('历史 live 边：supersedes/split_of 边指向父条时父条根并进来，环不递归死', () => {
+test('历史 live 边：supersedes/split_of 边指向父条时父条根并进来，环不递归死', async () => {
   const records = [
     memory('parent'),
     // 子段 source 没写成 sleep:split（历史行），只有 live 边指向父条
@@ -189,7 +189,7 @@ test('历史 live 边：supersedes/split_of 边指向父条时父条根并进来
   assert.ok(loop.get('loopA').roots.length >= 1);
 });
 
-test('selectEntityEvidence：实体键只认整词，裸子串不再命中（t-mwr37s99-7y32）', () => {
+test('selectEntityEvidence：实体键只认整词，裸子串不再命中（t-mwr37s99-7y32）', async () => {
   const records = [
     // 'readonly' 里含 'read'，但 'read' 后面还粘着 'o'：不是完整词
     memory('r1', { entities: ['readonly'], text: 'readonly 打开数据库，没有写权限' }),
@@ -215,7 +215,7 @@ test('selectEntityEvidence：实体键只认整词，裸子串不再命中（t-m
   assert.deepEqual(idsOf('anri 的'), ['a2'], "'Anri 的' 归一化后相等照旧命中");
 });
 
-test('selectEntityEvidence：只取 active 的 world/experience，按时间倒序，limit 生效，不同实体不混', () => {
+test('selectEntityEvidence：只取 active 的 world/experience，按时间倒序，limit 生效，不同实体不混', async () => {
   const records = [
     memory('w1', { entities: ['树莓派'], type: 'world', validFrom: '2026-11-01', text: '第一条' }),
     memory('w2', { entities: ['树莓派'], type: 'world', ts: '2026-11-05T10:00:00.000Z', text: '第二条' }),
@@ -252,7 +252,7 @@ test('selectEntityEvidence：只取 active 的 world/experience，按时间倒�
   assert.equal(byNorm.entityNorm, '树莓派');
 });
 
-test('evidenceBindingOf：命中依据带规则/命中词/片段/现有实体键，歧义单独标（t-mwsuyr33-2qmv）', () => {
+test('evidenceBindingOf：命中依据带规则/命中词/片段/现有实体键，歧义单独标（t-mwsuyr33-2qmv）', async () => {
   const exact = evidenceBindingOf(
     { id: 'e1', text: 'Anri 今天在', entities: ['Anri'] },
     'anri',
@@ -304,7 +304,7 @@ test('evidenceBindingOf：命中依据带规则/命中词/片段/现有实体键
   assert.match(hit.basis.snippet, /vec_items/);
 });
 
-test('句子级顺带提及：否定/排除/对比/只修 X 降级为待复核，正向命中不受影响（t-mwszo23a-iwxs）', () => {
+test('句子级顺带提及：否定/排除/对比/只修 X 降级为待复核，正向命中不受影响（t-mwszo23a-iwxs）', async () => {
   // t6 给的例子：Redis 只是被拿来对照，不是这句在讲的主题。
   const negated = evidenceBindingOf(
     { id: 'n1', text: '本轮只修水泵，未检查 Redis。', entities: [] },
@@ -363,7 +363,7 @@ test('句子级顺带提及：否定/排除/对比/只修 X 降级为待复核�
   assert.match(hit.basis.ambiguousReason, /multiple_entities_in_sentence/);
 });
 
-test('句子判据精度：否定不跨分句、「除…外还有」不算排除（t6 六条历史证据）', () => {
+test('句子判据精度：否定不跨分句、「除…外还有」不算排除（t6 六条历史证据）', async () => {
   // m_mw68mbxl_7qy0 同形：vec_items 在讲统计，「没有向量」是另一个分句在讲 orphan 条。
   const stats = evidenceBindingOf(
     { id: 'h1', text: '实测定簇：memory/memory.db 的 vec_items 共 5308 条 1024 维向量，另有 3 条 orphan 没有向量。', entities: [] },

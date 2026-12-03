@@ -20,7 +20,8 @@
  * 本来就只看 active），同时保留审计线索。
  */
 import type { MemoryRecord, StoreState } from './types.js';
-import { backendOf } from './sqlite-backend.js';
+import { backendTarget } from './backend-target.js';
+import type { BackendTarget } from './backend-target.js';
 
 /** 子段已落库、但整组还没判完的中间态；默认召回与 memory_entity 都不许看见。 */
 export const PENDING_SPLIT_STATUS = 'pending_split';
@@ -74,7 +75,7 @@ export interface SplitGroupGap {
  */
 export interface SplitGroupStore {
   metas?: () => MemoryRecord[];
-  splitGroupOf?: (source: string) => SplitGroupView;
+  splitGroupOf?: (source: string) => SplitGroupView | Promise<SplitGroupView>;
   activateSplitGroup?: (ids: string[]) => number | Promise<number>;
   archiveSplitGroup?: (ids: string[], reason?: string) => number | Promise<number>;
 }
@@ -130,11 +131,10 @@ export function splitGroupFromRecords(records: MemoryRecord[], sourceTag: string
 }
 
 /** 组视图（以库为准）：直接按 memories.source 查，不信调用方这次拿到的内存结果。 */
-export function splitGroupOf(state: StoreState, sourceTag: string): SplitGroupView {
+export async function splitGroupOf(state: StoreState | BackendTarget, sourceTag: string): Promise<SplitGroupView> {
   const source = String(sourceTag || '').trim();
   if (!source) return splitGroupFromRecords([], '');
-  // 只读视图：用同步连接读（同一条物理连接，不与异步写过界）；整组判定都是同步调用点。
-  const rows = backendOf(state.connect()).memories.rowsBySource(source, ['id', 'text', 'status', 'source', 'extra', 'rowSeq']) as Array<Record<string, unknown>>;
+  const rows = await backendTarget(state).memories.rowsBySource(source, ['id', 'text', 'status', 'source', 'extra', 'rowSeq']) as Array<Record<string, unknown>>;
   const records: MemoryRecord[] = [];
   for (const row of rows) {
     const rec: MemoryRecord = { id: String(row.id), text: String(row.text ?? ''), status: String(row.status ?? 'active'), source: String(row.source ?? '') };

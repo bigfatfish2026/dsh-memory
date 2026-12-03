@@ -21,6 +21,9 @@ import { setupSleep } from '../lib/sleep.js';
 import { runSplitPass } from '../lib/split-pass.js';
 import { enqueue } from '../lib/ingest-index.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -63,7 +66,7 @@ function fakeLlm(handlers) {
   };
 }
 
-function makeStore({ llm, seedRows }) {
+async function makeStore({ llm, seedRows }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sleep-split-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -132,7 +135,7 @@ function makeStore({ llm, seedRows }) {
       agentPipeline: true,
     },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   store.attachLlm(llm);
   return { store, dir, dbPath, cfg };
 }
@@ -164,7 +167,7 @@ test('睡一整轮：拆分三样进 summary，拒绝=discards 行数，新增�
     () => toolChunks(JSON.stringify({ cuts, unavoidable: false, reason: '' })),
     () => verdictChunks(JSON.stringify({ verdict: 'DISTINCT', matchedId: '', reason: '不同事实' })),
   ]);
-  const { store, dir, dbPath, cfg } = makeStore({
+  const { store, dir, dbPath, cfg } = await makeStore({
     llm,
     seedRows: [
       { id: 'm_src', text: SOURCE, vec: [1, 0, 0, 0] },
@@ -177,7 +180,7 @@ test('睡一整轮：拆分三样进 summary，拒绝=discards 行数，新增�
     { time: T0 - 4000, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '在查，拆分那三样还没进汇总。' }] } } },
   ]);
   const db = new DatabaseSync(dbPath);
-  enqueue(db, 'split_item', 'm_src', { source_id: 'm_src', text: SOURCE, type: 'world' });
+  await enqueue(db, 'split_item', 'm_src', { source_id: 'm_src', text: SOURCE, type: 'world' });
   db.close();
 
   const sleep = setupSleep(
@@ -230,7 +233,7 @@ test('阶段三 split-pass 也报三样：入库/判重/归档 = 实际行数', 
   ]);
   // 阶段三只捞正文 >200 字的 active 条目，所以源条要够长
   const longSource = `${SOURCE}${SOURCE}`;
-  const { store, dbPath, cfg } = makeStore({
+  const { store, dbPath, cfg } = await makeStore({
     llm,
     seedRows: [
       { id: 'm_src', text: longSource, vec: [1, 0, 0, 0] },

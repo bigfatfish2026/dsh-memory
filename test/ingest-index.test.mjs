@@ -82,7 +82,7 @@ function seedFour(base, mtimes) {
   return { oldJsonl, oldZstd, newJsonl, newZstd };
 }
 
-test('scanSessions 递归找 jsonl 与 .zstd，忽略非会话文件', () => {
+test('scanSessions 递归找 jsonl 与 .zstd，忽略非会话文件', async () => {
   const { base } = tmpSessionRoot();
   const files = seedFour(base, [T0 + 5000, T0 + 6000, T0 + 7000, T0 + 8000]);
   const scanned = scanSessions(base);
@@ -99,14 +99,14 @@ test('scanSessions 递归找 jsonl 与 .zstd，忽略非会话文件', () => {
   assert.equal(lastEventTsOf(events), LAST_SLEEP + 121000);
 });
 
-test('bootstrap 只把最后事件时间 <= lastSleepAt 的文件标 legacy_acked，且幂等', () => {
+test('bootstrap 只把最后事件时间 <= lastSleepAt 的文件标 legacy_acked，且幂等', async () => {
   const { base } = tmpSessionRoot();
   const files = seedFour(base, [T0 + 5000, T0 + 6000, T0 + 7000, T0 + 8000]);
   const { open } = tmpDb();
   const db = open();
   const files4 = scanSessions(base);
 
-  const boot = bootstrapLegacy(db, files4, LAST_SLEEP, { now: T0 + 9999 });
+  const boot = await bootstrapLegacy(db, files4, LAST_SLEEP, { now: T0 + 9999 });
   assert.equal(boot.scanned, 4);
   assert.equal(boot.legacy, 2);
   assert.equal(boot.pending, 2);
@@ -122,28 +122,28 @@ test('bootstrap 只把最后事件时间 <= lastSleepAt 的文件标 legacy_acke
   assert.equal(row(files.newZstd).status, 'pending');
 
   // 二次 bootstrap 不重复写、不改已有行
-  const again = bootstrapLegacy(db, files4, LAST_SLEEP, { now: T0 + 20000 });
+  const again = await bootstrapLegacy(db, files4, LAST_SLEEP, { now: T0 + 20000 });
   assert.equal(again.legacy, 0);
   assert.equal(again.pending, 0);
   assert.equal(again.skipped, 4);
   assert.equal(Number(db.prepare('SELECT count(*) AS n FROM ingest_files').get().n), 4);
   db.close();
 
-  const plan = planFiles(open(), scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
+  const plan = await planFiles(open(), scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
   assert.equal(plan.todo.length, 2);
   assert.equal(plan.legacy.length, 0);
   assert.equal(plan.done.length, 2);
 });
 
-test('budget 只截本轮处理量：超额留在 pending，不丢、下轮还能捞回来', () => {
+test('budget 只截本轮处理量：超额留在 pending，不丢、下轮还能捞回来', async () => {
   const { base } = tmpSessionRoot();
   const files = seedFour(base, [T0 + 5000, T0 + 6000, T0 + 7000, T0 + 8000]);
   const { open } = tmpDb();
   const db = open();
-  bootstrapLegacy(db, scanSessions(base), LAST_SLEEP);
+  await bootstrapLegacy(db, scanSessions(base), LAST_SLEEP);
   const all = scanSessions(base);
 
-  const p1 = planFiles(db, all, { lastSleepAt: LAST_SLEEP, budget: 1 });
+  const p1 = await planFiles(db, all, { lastSleepAt: LAST_SLEEP, budget: 1 });
   assert.equal(p1.todo.length, 1);
   assert.equal(p1.overBudget.length, 1);
   assert.equal(p1.done.length, 2);
@@ -154,30 +154,30 @@ test('budget 只截本轮处理量：超额留在 pending，不丢、下轮还�
   // 表里两条都还是 pending，没被 budget 弄丢
   assert.equal(Number(db.prepare("SELECT count(*) AS n FROM ingest_files WHERE status='pending'").get().n), 2);
 
-  const p2 = planFiles(db, all, { lastSleepAt: LAST_SLEEP, budget: 20 });
+  const p2 = await planFiles(db, all, { lastSleepAt: LAST_SLEEP, budget: 20 });
   assert.equal(p2.todo.length, 2);
   assert.equal(p2.overBudget.length, 0);
 
   // 2026-11-14：不传 budget = 不截断（ingestBudget 删了），全部返回
-  const pAll = planFiles(db, all, { lastSleepAt: LAST_SLEEP });
+  const pAll = await planFiles(db, all, { lastSleepAt: LAST_SLEEP });
   assert.equal(pAll.todo.length, 2);
   assert.equal(pAll.overBudget.length, 0);
   db.close();
 });
 
-test('文件被追加后重新 pending，ack 之后又回到 done', () => {
+test('文件被追加后重新 pending，ack 之后又回到 done', async () => {
   const { base } = tmpSessionRoot();
   const files = seedFour(base, [T0 + 5000, T0 + 6000, T0 + 7000, T0 + 8000]);
   const { open } = tmpDb();
   const db = open();
-  bootstrapLegacy(db, scanSessions(base), LAST_SLEEP);
+  await bootstrapLegacy(db, scanSessions(base), LAST_SLEEP);
 
   const first = scanSessions(base);
   const item = first.find((f) => f.path === files.newJsonl);
   const events = readSessionEvents(item.path);
-  ackFile(db, item.path, lastEventTsOf(events), { now: T0 + 30000 });
+  await ackFile(db, item.path, lastEventTsOf(events), { now: T0 + 30000 });
 
-  let plan = planFiles(db, scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
+  let plan = await planFiles(db, scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
   assert.equal(plan.todo.length, 1); // 只剩 newZstd
   assert.ok(!plan.todo.some((t) => t.path === files.newJsonl));
 
@@ -186,7 +186,7 @@ test('文件被追加后重新 pending，ack 之后又回到 done', () => {
   fs.appendFileSync(files.newJsonl, `${line}\n`);
   fs.utimesSync(files.newJsonl, (T0 + 40000) / 1000, (T0 + 40000) / 1000);
 
-  plan = planFiles(db, scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
+  plan = await planFiles(db, scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
   const back = plan.todo.find((t) => t.path === files.newJsonl);
   assert.ok(back);
   assert.equal(back.reason, 'changed');
@@ -194,8 +194,8 @@ test('文件被追加后重新 pending，ack 之后又回到 done', () => {
   assert.equal(back.lastEventTs, LAST_SLEEP + 900000);
 
   // 同一文件再 ack 就回到 done
-  ackFile(db, files.newJsonl, back.lastEventTs, { now: T0 + 50000 });
-  plan = planFiles(db, scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
+  await ackFile(db, files.newJsonl, back.lastEventTs, { now: T0 + 50000 });
+  plan = await planFiles(db, scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
   assert.ok(plan.done.includes(files.newJsonl));
 
   // legacy_acked 的文件被追加时也要重新进 pending（§3.2 第 2 条）
@@ -203,7 +203,7 @@ test('文件被追加后重新 pending，ack 之后又回到 done', () => {
   assert.ok(lastEventTsOf(oldEvents) < LAST_SLEEP);
   fs.appendFileSync(files.oldJsonl, `${JSON.stringify(evUser(LAST_SLEEP + 1800000, '历史文件被写了新东西'))}\n`);
   fs.utimesSync(files.oldJsonl, (T0 + 60000) / 1000, (T0 + 60000) / 1000);
-  plan = planFiles(db, scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
+  plan = await planFiles(db, scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
   const legacyBack = plan.todo.find((t) => t.path === files.oldJsonl);
   assert.ok(legacyBack);
   assert.equal(legacyBack.lastAckedTs, T0 + 1500);
@@ -211,18 +211,18 @@ test('文件被追加后重新 pending，ack 之后又回到 done', () => {
   db.close();
 });
 
-test('失败 attempts 递增、不排退避（next_try_at=now），attempts 到 5 转 dead 且不再自动进队', () => {
+test('失败 attempts 递增、不排退避（next_try_at=now），attempts 到 5 转 dead 且不再自动进队', async () => {
   const { base } = tmpSessionRoot();
   const files = seedFour(base, [T0 + 5000, T0 + 6000, T0 + 7000, T0 + 8000]);
   const { open } = tmpDb();
   const db = open();
-  bootstrapLegacy(db, scanSessions(base), LAST_SLEEP);
+  await bootstrapLegacy(db, scanSessions(base), LAST_SLEEP);
   const target = files.newJsonl;
   const now = T0 + 100000;
 
   for (let i = 1; i <= MAX_ATTEMPTS; i += 1) {
     const at = now + i;
-    const f = failFile(db, target, new Error(`boom-${i}`), { now: at });
+    const f = await failFile(db, target, new Error(`boom-${i}`), { now: at });
     assert.equal(f.attempts, i);
     // 2026-11-14：删掉 1/5/15 分钟退避——失败当场可再领，判死只认 attempts=5
     assert.equal(f.nextTryAt, at);
@@ -238,72 +238,72 @@ test('失败 attempts 递增、不排退避（next_try_at=now），attempts 到 
     assert.equal(op.next_try_at, at);
   }
   // attempts 到 5 之后 planFiles 不再自动捞它
-  const plan = planFiles(db, scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
+  const plan = await planFiles(db, scanSessions(base), { lastSleepAt: LAST_SLEEP, budget: 20 });
   assert.ok(!plan.todo.some((t) => t.path === target));
   assert.ok(!plan.overBudget.some((t) => t.path === target));
   // dueOps 也不会领 dead
-  const due = dueOps(db, 50, { kind: 'ingest_file', now: now + 10 * 60000 });
+  const due = await dueOps(db, 50, { kind: 'ingest_file', now: now + 10 * 60000 });
   assert.ok(!due.some((o) => o.dedupeKey === target));
   db.close();
 });
 
-test('pending_ops 幂等入队、按到期领取、失败 attempts 到 5 转 dead', () => {
+test('pending_ops 幂等入队、按到期领取、失败 attempts 到 5 转 dead', async () => {
   const { open } = tmpDb();
   const db = open();
   const now = T0 + 500000;
 
-  const first = enqueue(db, 'ingest_file', '/tmp/session-a.jsonl', { path: '/tmp/session-a.jsonl' }, { now });
-  const again = enqueue(db, 'ingest_file', '/tmp/session-a.jsonl', { path: '/tmp/session-a.jsonl' }, { now: now + 1000 });
+  const first = await enqueue(db, 'ingest_file', '/tmp/session-a.jsonl', { path: '/tmp/session-a.jsonl' }, { now });
+  const again = await enqueue(db, 'ingest_file', '/tmp/session-a.jsonl', { path: '/tmp/session-a.jsonl' }, { now: now + 1000 });
   assert.equal(first.id, again.id);
   assert.equal(Number(db.prepare('SELECT count(*) AS n FROM pending_ops').get().n), 1);
 
   // 还没到期不领
-  assert.equal(dueOps(db, 10, { kind: 'ingest_file', now: now - 1 }).length, 0);
-  const due = dueOps(db, 10, { kind: 'ingest_file', now });
+  assert.equal((await dueOps(db, 10, { kind: 'ingest_file', now: now - 1 })).length, 0);
+  const due = await dueOps(db, 10, { kind: 'ingest_file', now });
   assert.equal(due.length, 1);
   assert.equal(due[0].payload.path, '/tmp/session-a.jsonl');
   // 领走后是 running，不会被同一轮重复领
-  assert.equal(dueOps(db, 10, { kind: 'ingest_file', now }).length, 0);
+  assert.equal((await dueOps(db, 10, { kind: 'ingest_file', now })).length, 0);
   assert.equal(db.prepare('SELECT status FROM pending_ops WHERE id = ?').get(first.id).status, 'running');
 
   // 失败回队：attempts 递增、next_try_at=now（不排退避），attempts 到 5 判死
-  let op = markOp(db, first.id, 'pending', 'read_fail', { now: now + 2000 });
+  let op = await markOp(db, first.id, 'pending', 'read_fail', { now: now + 2000 });
   assert.equal(op.status, 'pending');
   assert.equal(op.attempts, 1);
   assert.equal(op.next_try_at, now + 2000);
   // 没到 5 次：当场就又能领
-  assert.equal(dueOps(db, 10, { kind: 'ingest_file', now: now + 2000 }).length, 1);
-  op = markOp(db, first.id, 'pending', 'parse_fail', { now: now + 80000 });
+  assert.equal((await dueOps(db, 10, { kind: 'ingest_file', now: now + 2000 })).length, 1);
+  op = await markOp(db, first.id, 'pending', 'parse_fail', { now: now + 80000 });
   assert.equal(op.attempts, 2);
-  op = markOp(db, first.id, 'pending', 'read_fail', { now: now + 90000 });
+  op = await markOp(db, first.id, 'pending', 'read_fail', { now: now + 90000 });
   assert.equal(op.attempts, 3);
-  op = markOp(db, first.id, 'pending', 'read_fail', { now: now + 95000 });
+  op = await markOp(db, first.id, 'pending', 'read_fail', { now: now + 95000 });
   assert.equal(op.attempts, 4);
   assert.equal(op.status, 'pending', '第 4 次还活着');
-  op = markOp(db, first.id, 'pending', 'read_fail', { now: now + 100000 });
+  op = await markOp(db, first.id, 'pending', 'read_fail', { now: now + 100000 });
   assert.equal(op.status, 'dead');
   assert.equal(op.attempts, 5);
-  assert.equal(dueOps(db, 10, { kind: 'ingest_file', now: now + 999999 }).length, 0);
+  assert.equal((await dueOps(db, 10, { kind: 'ingest_file', now: now + 999999 })).length, 0);
 
   // 成功标 done，入队不会把 done 重置回 pending
-  enqueue(db, 'ingest_file', '/tmp/session-a.jsonl', { path: '/tmp/session-a.jsonl' }, { now: now + 200000 });
+  await enqueue(db, 'ingest_file', '/tmp/session-a.jsonl', { path: '/tmp/session-a.jsonl' }, { now: now + 200000 });
   assert.equal(db.prepare('SELECT status FROM pending_ops WHERE id = ?').get(first.id).status, 'dead');
 
   // 别的 kind 不会被 ingest_file 的领取误领
-  enqueue(db, 'merge_batch', 'fp_1', { batch: 'fp_1' }, { now });
-  assert.ok(dueOps(db, 10, { kind: 'ingest_file', now }).every((o) => o.kind === 'ingest_file'));
+  await enqueue(db, 'merge_batch', 'fp_1', { batch: 'fp_1' }, { now });
+  assert.ok((await dueOps(db, 10, { kind: 'ingest_file', now })).every((o) => o.kind === 'ingest_file'));
   db.close();
 });
 
-test('--backfill：path 重置到 0；since 取 min(当前 ack, 该日)，不强制覆盖', () => {
+test('--backfill：path 重置到 0；since 取 min(当前 ack, 该日)，不强制覆盖', async () => {
   const { base } = tmpSessionRoot();
   const files = seedFour(base, [T0 + 5000, T0 + 6000, T0 + 7000, T0 + 8000]);
   const { open } = tmpDb();
   const db = open();
-  bootstrapLegacy(db, scanSessions(base), LAST_SLEEP);
-  ackFile(db, files.newJsonl, LAST_SLEEP + 61000, { now: T0 + 30000 });
+  await bootstrapLegacy(db, scanSessions(base), LAST_SLEEP);
+  await ackFile(db, files.newJsonl, LAST_SLEEP + 61000, { now: T0 + 30000 });
 
-  const byPath = backfill(db, files.newJsonl, { files: scanSessions(base) });
+  const byPath = await backfill(db, files.newJsonl, { files: scanSessions(base) });
   assert.equal(byPath.mode, 'path');
   const row = db.prepare('SELECT * FROM ingest_files WHERE path = ?').get(files.newJsonl);
   assert.equal(row.status, 'pending');
@@ -312,7 +312,7 @@ test('--backfill：path 重置到 0；since 取 min(当前 ack, 该日)，不强
 
   // since 早于当前 ack：ack 退回该日 00:00
   const sinceMs = Date.parse('2026-11-01T00:00:00');
-  const bySince = backfill(db, '2026-11-01', { files: scanSessions(base) });
+  const bySince = await backfill(db, '2026-11-01', { files: scanSessions(base) });
   assert.equal(bySince.mode, 'since');
   assert.equal(bySince.since, sinceMs);
   const legacyRow = db.prepare('SELECT * FROM ingest_files WHERE path = ?').get(files.oldZstd);
@@ -326,14 +326,14 @@ test('--backfill：path 重置到 0；since 取 min(当前 ack, 该日)，不强
   }
 
   // since 晚于当前 ack：不强制覆盖，取 min
-  ackFile(db, files.newJsonl, LAST_SLEEP + 61000, { now: T0 + 40000 });
-  backfill(db, '2026-11-02', { files: scanSessions(base) });
+  await ackFile(db, files.newJsonl, LAST_SLEEP + 61000, { now: T0 + 40000 });
+  await backfill(db, '2026-11-02', { files: scanSessions(base) });
   const kept = db.prepare('SELECT * FROM ingest_files WHERE path = ?').get(files.newJsonl);
   assert.equal(kept.last_acked_ts, LAST_SLEEP + 61000);
   db.close();
 });
 
-test('eventsToTranscript 只留人机对话，候选文本与老抽取口径一致', () => {
+test('eventsToTranscript 只留人机对话，候选文本与老抽取口径一致', async () => {
   const cfg = { maxMessageChars: 1500 };
   const events = [
     evUser(T0, '你好'),
@@ -351,21 +351,21 @@ test('eventsToTranscript 只留人机对话，候选文本与老抽取口径一�
   assert.equal(all.messages, 3); // 你好 / 在的 / 旧问题
 });
 
-test('dueOps 回收过期 running：attempts+1，到 5 判 dead 并留 lease_expired（毒账不会长生）', () => {
+test('dueOps 回收过期 running：attempts+1，到 5 判 dead 并留 lease_expired（毒账不会长生）', async () => {
   const { open } = tmpDb();
   const db = open();
   const now = T0 + 900000;
-  const op = enqueue(db, 'ingest_file', '/tmp/poison.jsonl', { path: '/tmp/poison.jsonl' }, { now });
-  assert.equal(dueOps(db, 10, { kind: 'ingest_file', now }).length, 1, '先领成 running');
+  const op = await enqueue(db, 'ingest_file', '/tmp/poison.jsonl', { path: '/tmp/poison.jsonl' }, { now });
+  assert.equal((await dueOps(db, 10, { kind: 'ingest_file', now })).length, 1, '先领成 running');
   const lease = LEASE_MS;
   for (let i = 1; i < MAX_ATTEMPTS; i += 1) {
     const at = now + i * (lease + 1);
-    const got = dueOps(db, 10, { kind: 'ingest_file', now: at, leaseMs: lease });
+    const got = await dueOps(db, 10, { kind: 'ingest_file', now: at, leaseMs: lease });
     assert.equal(got.length, 1, `第 ${i} 次过期后还能被领到`);
     assert.equal(got[0].attempts, i, '回收也算一次 attempts');
   }
   const deadAt = now + MAX_ATTEMPTS * (lease + 1);
-  assert.equal(dueOps(db, 10, { kind: 'ingest_file', now: deadAt, leaseMs: lease }).length, 0, '判死后不再领');
+  assert.equal((await dueOps(db, 10, { kind: 'ingest_file', now: deadAt, leaseMs: lease })).length, 0, '判死后不再领');
   const row = db.prepare('SELECT status, attempts, last_error FROM pending_ops WHERE id = ?').get(op.id);
   assert.equal(row.status, 'dead');
   assert.equal(Number(row.attempts), MAX_ATTEMPTS);
@@ -373,11 +373,11 @@ test('dueOps 回收过期 running：attempts+1，到 5 判 dead 并留 lease_exp
   db.close();
 });
 
-test('dueOps 先占后取：SELECT 之后被抢走的行不派出去（CAS 带 status=pending）', () => {
+test('dueOps 先占后取：SELECT 之后被抢走的行不派出去（CAS 带 status=pending）', async () => {
   const { open } = tmpDb();
   const db = open();
   const now = T0 + 100;
-  enqueue(db, 'ingest_file', '/tmp/race.jsonl', { path: '/tmp/race.jsonl' }, { now });
+  await enqueue(db, 'ingest_file', '/tmp/race.jsonl', { path: '/tmp/race.jsonl' }, { now });
   // 模拟另一个池在 SELECT 与 CAS 之间抢走它：只拦 SELECT，把行原地改成 running 再返回
   const racing = {
     prepare(sql) {
@@ -397,16 +397,16 @@ test('dueOps 先占后取：SELECT 之后被抢走的行不派出去（CAS 带 s
     },
     exec(sql) { return db.exec(sql); },
   };
-  assert.deepEqual(dueOps(racing, 10, { kind: 'ingest_file', now }), [], '被抢走的行 changes=0，跳过');
+  assert.deepEqual(await dueOps(racing, 10, { kind: 'ingest_file', now }), [], '被抢走的行 changes=0，跳过');
   db.close();
 });
 
-test('failFile 三步同事务：pending_ops 写失败时 ingest_files 一起回滚，账不分叉', () => {
+test('failFile 三步同事务：pending_ops 写失败时 ingest_files 一起回滚，账不分叉', async () => {
   const { base } = tmpSessionRoot();
   const files = seedFour(base, [T0 + 5000, T0 + 6000, T0 + 7000, T0 + 8000]);
   const { open } = tmpDb();
   const db = open();
-  bootstrapLegacy(db, scanSessions(base), LAST_SLEEP, { now: T0 + 9999 });
+  await bootstrapLegacy(db, scanSessions(base), LAST_SLEEP, { now: T0 + 9999 });
   const before = db.prepare('SELECT * FROM ingest_files WHERE path = ?').get(files.newJsonl);
   const faulty = {
     prepare(sql) {
@@ -415,7 +415,7 @@ test('failFile 三步同事务：pending_ops 写失败时 ingest_files 一起回
     },
     exec(sql) { return db.exec(sql); },
   };
-  assert.throws(() => failFile(faulty, files.newJsonl, new Error('boom'), { now: T0 + 20000 }), /inject/);
+  await assert.rejects(async () => { await failFile(faulty, files.newJsonl, new Error('boom'), { now: T0 + 20000 }); }, /inject/);
   const after = db.prepare('SELECT * FROM ingest_files WHERE path = ?').get(files.newJsonl);
   assert.equal(Number(after.attempts), Number(before.attempts), 'ingest_files 的 attempts 一起回滚');
   assert.equal(after.status, before.status, 'status 一起回滚');
@@ -423,7 +423,7 @@ test('failFile 三步同事务：pending_ops 写失败时 ingest_files 一起回
   assert.equal(Number(db.prepare("SELECT count(*) AS n FROM pending_ops WHERE kind='ingest_file'").get().n), 0, '入队也一起回滚');
 
   // 正常路径：两表 attempts/状态同口径
-  const ok = failFile(db, files.newJsonl, new Error('boom'), { now: T0 + 21000 });
+  const ok = await failFile(db, files.newJsonl, new Error('boom'), { now: T0 + 21000 });
   assert.equal(ok.attempts, 1);
   const fileRow = db.prepare('SELECT attempts, status FROM ingest_files WHERE path = ?').get(files.newJsonl);
   const opRow = db.prepare("SELECT attempts, status FROM pending_ops WHERE kind='ingest_file' AND dedupe_key = ?").get(files.newJsonl);

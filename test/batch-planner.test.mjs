@@ -29,7 +29,7 @@ function planner(mode, { clusters = [], minScore = 0.78, cheapMin = 0.3, vectorC
   });
 }
 
-test('mode 解析：off/l0/l1/l2/on 各就各位，写错按 off', () => {
+test('mode 解析：off/l0/l1/l2/on 各就各位，写错按 off', async () => {
   assert.equal(funnelLevelOf('off'), 0);
   assert.equal(funnelLevelOf('l0'), 1);
   assert.equal(funnelLevelOf('l1'), 2);
@@ -38,7 +38,7 @@ test('mode 解析：off/l0/l1/l2/on 各就各位，写错按 off', () => {
   assert.equal(funnelLevelOf('随便写的'), 0);
 });
 
-test('L0：同实体同一天、正文互为前缀 → 摘掉多余成员，只留一条进批', () => {
+test('L0：同实体同一天、正文互为前缀 → 摘掉多余成员，只留一条进批', async () => {
   const a = m('a1', '树莓派温度 45 度', { entities: ['树莓派'] });
   const a2 = m('a2', '树莓派温度 45 度了', { entities: ['树莓派'] });
   const b = m('b1', '树莓派风扇 3000 转', { entities: ['树莓派'] });
@@ -48,7 +48,7 @@ test('L0：同实体同一天、正文互为前缀 → 摘掉多余成员，只�
   assert.equal(plan.funnel.l0DroppedMembers, 1);
 });
 
-test('L0：摘完只剩一条 → 整批丢掉，不送模型', () => {
+test('L0：摘完只剩一条 → 整批丢掉，不送模型', async () => {
   const a = m('a1', '树莓派温度 45 度', { entities: ['树莓派'] });
   const a2 = m('a2', '树莓派温度 45 度了', { entities: ['树莓派'] });
   const plan = planner('l0', { clusters: [[a, a2]] }).plan();
@@ -56,7 +56,7 @@ test('L0：摘完只剩一条 → 整批丢掉，不送模型', () => {
   assert.equal(plan.funnel.l0DroppedBatches, 1);
 });
 
-test('L0 不误砍：同实体但不同天/正文不互为前缀，照旧保留', () => {
+test('L0 不误砍：同实体但不同天/正文不互为前缀，照旧保留', async () => {
   const a = m('a1', '树莓派温度 45 度', { entities: ['树莓派'], ts: '2026-11-01' });
   const b = m('b1', '树莓派温度 45 度了', { entities: ['树莓派'], ts: '2026-11-03' });
   const c = m('c1', '树莓派换了个风扇', { entities: ['树莓派'], ts: '2026-11-01' });
@@ -65,7 +65,7 @@ test('L0 不误砍：同实体但不同天/正文不互为前缀，照旧保留'
   assert.equal(plan.funnel.l0DroppedMembers, 0);
 });
 
-test('L1：字面完全不像且向量分刚过线 → 砍批', () => {
+test('L1：字面完全不像且向量分刚过线 → 砍批', async () => {
   const a = m('a1', '硬盘只剩十五个G', { entities: ['树莓派'] });
   const b = m('b1', '风扇转速三千转', { entities: ['树莓派'] });
   const plan = planner('l1', { clusters: [[a, b]] }).plan();
@@ -73,7 +73,7 @@ test('L1：字面完全不像且向量分刚过线 → 砍批', () => {
   assert.equal(plan.funnel.l1DroppedBatches, 1);
 });
 
-test('L1 不误砍：字面像（Jaccard 高）就留；向量分高也不砍', () => {
+test('L1 不误砍：字面像（Jaccard 高）就留；向量分高也不砍', async () => {
   const a = m('a1', '树莓派温度四十五度风扇正常', { entities: ['树莓派'] });
   const b = m('b1', '树莓派温度四十五度风扇正常今晚重启过', { entities: ['树莓派'] });
   assert.ok(cheapSimilarity(a, b) >= 0.3, `字面相似度 ${cheapSimilarity(a, b)} 应过线`);
@@ -86,7 +86,7 @@ test('L1 不误砍：字面像（Jaccard 高）就留；向量分高也不砍', 
   assert.equal(planner('l1', { clusters: high, vectorCeil: 0.88 }).plan().batches.length, 1, '向量分 ≥ 上限的批留给模型');
 });
 
-test('L2：没有共享实体、没有同 type、时间跨度超窗 → 砍批', () => {
+test('L2：没有共享实体、没有同 type、时间跨度超窗 → 砍批', async () => {
   const a = m('a1', '硬盘只剩十五个G', { type: 'world', ts: '2025-01-01' });
   const b = m('b1', '风扇转速三千转', { type: 'experience', ts: '2026-11-01' });
   const clusters = [[a, b]];
@@ -96,7 +96,7 @@ test('L2：没有共享实体、没有同 type、时间跨度超窗 → 砍批',
   assert.equal(plan.funnel.l2DroppedBatches, 1);
 });
 
-test('L2 不误砍：同实体或同 type 且时间邻近就留', () => {
+test('L2 不误砍：同实体或同 type 且时间邻近就留', async () => {
   const a = m('a1', '树莓派温度 45 度', { entities: ['树莓派'], ts: '2026-11-01' });
   const b = m('b1', '树莓派风扇 3000 转', { entities: ['树莓派'], ts: '2026-11-03' });
   const c1 = [[a, b]]; c1[0]._score = 0.95;
@@ -113,7 +113,7 @@ test('L2 不误砍：同实体或同 type 且时间邻近就留', () => {
   assert.equal(planner('l2', { clusters: c3 }).plan().batches.length, 1, 'ts 缺失时保守放行');
 });
 
-test('L3 边界：score 恰好等于 minScore 保留（>= 不是 >）', () => {
+test('L3 边界：score 恰好等于 minScore 保留（>= 不是 >）', async () => {
   const a = m('a1', '树莓派温度 45 度', { entities: ['树莓派'] });
   const b = m('b1', '树莓派温度 46 度', { entities: ['树莓派'] });
   const clusters = [[a, b]];
@@ -123,14 +123,14 @@ test('L3 边界：score 恰好等于 minScore 保留（>= 不是 >）', () => {
   assert.equal(plan.batches.length, 1);
 });
 
-test('L3 边界：maxBatches=k 时只送前 k 批，0=不限', () => {
+test('L3 边界：maxBatches=k 时只送前 k 批，0=不限', async () => {
   const clusters = [1, 2, 3, 4, 5].map((n) => [m(`a${n}`, `树莓派温度 ${n} 度`, { entities: ['树莓派'] }), m(`b${n}`, `树莓派风扇 ${n} 转`, { entities: ['树莓派'] })]);
   for (const c of clusters) c._score = 0.9;
   assert.equal(planner('off', { clusters, maxBatches: 2 }).plan().batches.length, 2);
   assert.equal(planner('off', { clusters, maxBatches: 0 }).plan().batches.length, 5);
 });
 
-test('回归锁：mode=off 的 batches/picked 与手算旧路径逐条一致', () => {
+test('回归锁：mode=off 的 batches/picked 与手算旧路径逐条一致', async () => {
   const a = m('a1', '树莓派温度 45 度', { entities: ['树莓派'] });
   const b = m('b1', '树莓派风扇 3000 转', { entities: ['树莓派'] });
   const c = m('c1', '完全不相干的一条', { ts: '2025-01-01' });
@@ -148,7 +148,7 @@ test('回归锁：mode=off 的 batches/picked 与手算旧路径逐条一致', (
   assert.equal(plan.funnel.l0DroppedMembers, 0, 'off 时一级都不许动');
 });
 
-test('回归锁：缓存命中的批不进 picked，但仍在 batches 里（池规划要能看到总批数）', () => {
+test('回归锁：缓存命中的批不进 picked，但仍在 batches 里（池规划要能看到总批数）', async () => {
   const a = m('a1', '树莓派温度 45 度', { entities: ['树莓派'] });
   const b = m('b1', '树莓派风扇 3000 转', { entities: ['树莓派'] });
   const clusters = [[a, b]];
@@ -159,7 +159,7 @@ test('回归锁：缓存命中的批不进 picked，但仍在 batches 里（池�
   assert.equal(plan.cached, 1);
 });
 
-test('exactSameFact：短串（<6 字）不做前缀判定，防误合并', () => {
+test('exactSameFact：短串（<6 字）不做前缀判定，防误合并', async () => {
   const a = m('a1', '风扇', { entities: ['树莓派'] });
   const b = m('b1', '风扇转', { entities: ['树莓派'] });
   assert.equal(exactSameFact(a, b), false);
@@ -169,7 +169,7 @@ test('exactSameFact：短串（<6 字）不做前缀判定，防误合并', () =
 
 const vec = (arr) => new Float32Array(arr);
 
-test('minCos：批里有一条跟谁都不像的离群成员 → 砍（maxCos 看不出来，minCos 能）', () => {
+test('minCos：批里有一条跟谁都不像的离群成员 → 砍（maxCos 看不出来，minCos 能）', async () => {
   const a = m('a1', 'alpha 温度四十五度', { vector: vec([1, 0, 0]) });
   const b = m('b1', 'beta 风扇三千转', { vector: vec([0.98, 0.1, 0]) });
   const c = m('c1', 'gamma 晚饭吃面', { vector: vec([0, 0, 1]) });
@@ -178,7 +178,7 @@ test('minCos：批里有一条跟谁都不像的离群成员 → 砍（maxCos �
   assert.equal(plan.funnel.l1VectorDropped, 1, '归因到向量闸');
 });
 
-test('minCos：2 条批余弦低砍、余弦高留（同一形状两个结果）', () => {
+test('minCos：2 条批余弦低砍、余弦高留（同一形状两个结果）', async () => {
   const lo1 = m('lo1', 'alpha 温度四十五度', { vector: vec([1, 0, 0]) });
   const lo2 = m('lo2', 'beta 风扇三千转', { vector: vec([0, 1, 0]) });
   const lo = [[lo1, lo2]];
@@ -194,7 +194,7 @@ test('minCos：2 条批余弦低砍、余弦高留（同一形状两个结果）
   assert.equal(planner('l1', { clusters: hi }).plan().batches.length, 1, 'cos≈0.995 留');
 });
 
-test('avgCos：min 恰好过线、平均质量不到下限 → 砍（avg 分支单独生效）', () => {
+test('avgCos：min 恰好过线、平均质量不到下限 → 砍（avg 分支单独生效）', async () => {
   const s2 = Math.sqrt(1 - 0.78 ** 2);
   const c = (0.78 - 0.78 * 0.78) / s2;
   const d = Math.sqrt(1 - 0.78 ** 2 - c * c);
@@ -206,7 +206,7 @@ test('avgCos：min 恰好过线、平均质量不到下限 → 砍（avg 分支�
   assert.equal(plan.funnel.l1VectorDropped, 1);
 });
 
-test('向量统计：空批、单成员、全员缺向量都返回 null（不知道就不砍）', () => {
+test('向量统计：空批、单成员、全员缺向量都返回 null（不知道就不砍）', async () => {
   assert.equal(pairCosStats([], null), null);
   assert.equal(pairCosStats([m('s1', '树莓派温度 45 度')], null), null);
   assert.equal(pairCosStats([m('n1', 'x'), m('n2', 'y')], null), null);
@@ -225,7 +225,7 @@ const pairOf = (id, tsA, tsB) => [
   m(`${id}b`, `${id} 风扇三千转`, { ts: tsB }),
 ];
 
-test('packBatches：6 个跨天 2 条批按 packSize=3 拼成 2 包，组边界正确', () => {
+test('packBatches：6 个跨天 2 条批按 packSize=3 拼成 2 包，组边界正确', async () => {
   const bs = [1, 2, 3, 4, 5, 6].map((n) => ({ cluster: pairOf(`p${n}`, day(1), day(10)), score: 0.8 }));
   const out = packBatches(bs, { packSize: 3 });
   assert.equal(out.length, 2, '6 对拼 3 组/包 = 2 包');
@@ -235,7 +235,7 @@ test('packBatches：6 个跨天 2 条批按 packSize=3 拼成 2 包，组边界�
   assert.equal(out[0].packed, true);
 });
 
-test('packBatches：同天批不拼、3 条批打断当前包', () => {
+test('packBatches：同天批不拼、3 条批打断当前包', async () => {
   const sameDay = { cluster: pairOf('sd', day(1), day(1)), score: 0.8 };
   const wide = { cluster: pairOf('w', day(1), day(10)), score: 0.8 };
   const three = { cluster: [m('x1', 'x'), m('x2', 'y'), m('x3', 'z')], score: 0.8 };
@@ -247,13 +247,13 @@ test('packBatches：同天批不拼、3 条批打断当前包', () => {
   );
 });
 
-test('packBatches：packSize=0/1 原样返回（回归锁）', () => {
+test('packBatches：packSize=0/1 原样返回（回归锁）', async () => {
   const bs = [1, 2].map((n) => ({ cluster: pairOf(`p${n}`, day(1), day(10)), score: 0.8 }));
   assert.equal(packBatches(bs, { packSize: 0 }), bs);
   assert.equal(packBatches(bs, { packSize: 1 }), bs);
 });
 
-test('plan+pckSize：funnel 报合批包数与组数，picked 里的包带 fp', () => {
+test('plan+pckSize：funnel 报合批包数与组数，picked 里的包带 fp', async () => {
   const clusters = [1, 2, 3, 4].map((n) => {
     const c = pairOf(`q${n}`, day(1), day(10));
     c._score = 0.9;

@@ -157,20 +157,24 @@ export interface CoarseHit {
   at?: number;
 }
 
-/** 向量索引的最小面：store 只用到这几件事，句柄由 memvec 给。 */
+/** 向量命中的最小形状。 */
 export interface VectorHit {
   id: string;
   similarity: number;
 }
 
+/** 向量索引的最小面（异步）：业务层只 await 这些方法，vec0 同步 API 收在后端实现里。 */
 export interface MemVectorsLike {
-  dim?: number;
-  insert(id: string, vec: Float32Array): unknown;
-  replace(id: string, vec: Float32Array): unknown;
-  knn(query: Float32Array | number[], k: number, opts?: { allow?: string[] }): VectorHit[];
-  viewAll(): Map<string, Float32Array>;
-  checkpoint(): void;
+  readonly dim: number;
+  readonly rows: number;
+  insert(id: string, vec: Float32Array): Promise<number>;
+  replace(id: string, vec: Float32Array): Promise<number>;
+  remove(ids: string[] | null | undefined): Promise<number>;
+  knn(query: Float32Array | number[], k: number, opts?: { allow?: Iterable<string> | Set<string> | null }): Promise<VectorHit[]>;
+  viewAll(): Promise<Map<string, Float32Array>>;
+  checkpoint(): Promise<void>;
   backupTo(dstPath: string): Promise<unknown>;
+  close(): Promise<void>;
 }
 
 /** 粗实体匹配器的最小面（entity-coarse 的 createCoarseMatcher 产物）。 */
@@ -302,10 +306,11 @@ export interface StoreState {
   /** 唯一的数据库后端（异步契约）：SQL / PRAGMA / 事务都从这里走。 */
   backend: BackendAsync<StoreDb>;
   /**
-   * 同步连接：给还没异步化的模块（向量层 / entity-graph / person-resolve / 写闸）用。
-   * 与 backend 是同一条物理连接，事务里混用不会分家；异步票收尾时再退役。
+   * 物理连接：只给 state 内部与 pg 镜像/备份等还没迁完的兼容面用。
+   * 业务模块不要直接读它，统一走 backend。
+   * @internal
    */
-  db: DatabaseSync | null;
+  db?: DatabaseSync | null;
   metas: MemoryRecord[];
   snapshotVersion: number;
   gateCalls: number;
@@ -317,7 +322,7 @@ export interface StoreState {
   /** meta.rows 的基准口径（'memories' = 正文行数；老库可能是 'vectors' 或空）。 */
   metaRowsBasis?: string;
   dim: number;
-  vecDb: MemVectorsLike | null;
+  vecIndex: Map<string, Float32Array>;
   coarseMatcher: CoarseMatcherLike | null;
   pendingEnqueues: Promise<void>[];
   tokenCache: WeakMap<MemoryRecord, string[]>;

@@ -63,12 +63,15 @@ function asyncLedgerOps(ops: LedgerOps): AsyncLedgerOps {
 function syncVectorsOf(repo: DatabaseBackend['vectors']): MemVectorsLike {
   return {
     get dim() { return repo.dim; },
-    insert: (id, vec) => repo.insert(id, vec) as number,
-    replace: (id, vec) => repo.replace(id, vec) as number,
-    knn: (query, k, opts) => repo.search(query, k, opts) as VectorHit[],
-    viewAll: () => repo.viewAll() as Map<string, Float32Array>,
-    checkpoint: () => { void repo.checkpoint(); },
+    get rows() { return repo.rows; },
+    insert: async (id, vec) => repo.insert(id, vec) as number,
+    replace: async (id, vec) => repo.replace(id, vec) as number,
+    remove: async (ids) => repo.remove(ids) as number,
+    knn: async (query, k, opts) => repo.search(query, k, opts) as VectorHit[],
+    viewAll: async () => repo.viewAll() as Map<string, Float32Array>,
+    checkpoint: async () => { repo.checkpoint(); },
     backupTo: (dstPath) => repo.backupTo(dstPath),
+    close: async () => { /* 连接归后端所有 */ },
   };
 }
 
@@ -91,6 +94,7 @@ export function adaptSyncBackend(sync: DatabaseBackend): BackendAsync<StoreDb> &
     kind: sync.kind,
     location: sync.location,
     dbPath: sync.dbPath,
+    syncDb: () => sync.connect(),
     async connect() {
       return sync.connect() as unknown as Kysely<StoreDb>;
     },

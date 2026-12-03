@@ -24,6 +24,9 @@ import { enqueue } from '../lib/ingest-index.js';
 import { isPendingSplit } from '../lib/store/split-group.js';
 import { scanPartialSplits } from '../scripts/clean-partial-splits.mjs';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const A = '小林去机房巡检时看了风扇的转速，顺手记下当天的温湿度读数。';
@@ -60,7 +63,7 @@ function fakeLlm() {
   };
 }
 
-function makeStore({ seedRows = [] } = {}) {
+async function makeStore({ seedRows = [] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-partial-iso-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -102,7 +105,7 @@ function makeStore({ seedRows = [] } = {}) {
     embed: async (texts) => texts.map(() => [1, 0, 0, 0]),
     logger: { info() {}, warn() {} },
   };
-  return { dir, dbPath, store: createStore(cfg), cfg };
+  return { dir, dbPath, store: await readyStore(cfg), cfg };
 }
 
 /** 真 store 外面套一层注入器：save 按正文失败一次 / archive 假装成功但不改库。 */
@@ -135,8 +138,8 @@ function wrapStore(store, { failTexts = [], failAlways = [], ghostTexts = [], sw
   });
 }
 
-function seed(db) {
-  enqueue(db, 'split_item', SRC_ID, { source_id: SRC_ID, text: SOURCE, type: 'world' }, { now: 1 });
+async function seed(db) {
+  await enqueue(db, 'split_item', SRC_ID, { source_id: SRC_ID, text: SOURCE, type: 'world' }, { now: 1 });
 }
 
 function rowOf(db, text) {
@@ -144,9 +147,9 @@ function rowOf(db, text) {
 }
 
 test('第 2 段 fetch failed：已落段 pending_split 不可召回，原条 active，op 回 pending', async () => {
-  const { dbPath, store } = makeStore({ seedRows: [{ id: SRC_ID, text: SOURCE, vec: [1, 0, 0, 0] }] });
+  const { dbPath, store } = await makeStore({ seedRows: [{ id: SRC_ID, text: SOURCE, vec: [1, 0, 0, 0] }] });
   const db = new DatabaseSync(dbPath);
-  seed(db);
+  await seed(db);
   const logs = [];
   const wrapped = wrapStore(store, { failTexts: [B] });
 
@@ -175,9 +178,9 @@ test('第 2 段 fetch failed：已落段 pending_split 不可召回，原条 act
 });
 
 test('重试补齐：整组转 active，两段都能召回，父条归档、op done', async () => {
-  const { dbPath, store } = makeStore({ seedRows: [{ id: SRC_ID, text: SOURCE, vec: [1, 0, 0, 0] }] });
+  const { dbPath, store } = await makeStore({ seedRows: [{ id: SRC_ID, text: SOURCE, vec: [1, 0, 0, 0] }] });
   const db = new DatabaseSync(dbPath);
-  seed(db);
+  await seed(db);
   const logs = [];
   const wrapped = wrapStore(store, { failTexts: [B] });
 
@@ -204,9 +207,9 @@ test('重试补齐：整组转 active，两段都能召回，父条归档、op d
 });
 
 test('重试耗尽：半成品归档 partial-split，entityView 看不到，op 判 dead', async () => {
-  const { dbPath, store } = makeStore({ seedRows: [{ id: SRC_ID, text: SOURCE, vec: [1, 0, 0, 0] }] });
+  const { dbPath, store } = await makeStore({ seedRows: [{ id: SRC_ID, text: SOURCE, vec: [1, 0, 0, 0] }] });
   const db = new DatabaseSync(dbPath);
-  seed(db);
+  await seed(db);
   // attempts 已经 3：再失败两次就撞 MAX_ATTEMPTS=5
   db.prepare("UPDATE pending_ops SET attempts = 3 WHERE kind = 'split_item'").run();
   const logs = [];
@@ -232,7 +235,7 @@ test('重试耗尽：半成品归档 partial-split，entityView 看不到，op �
   assert.equal(db.prepare('SELECT status FROM memories WHERE id = ?').get(SRC_ID).status, 'active', '原条没被半成品带着归档');
   assert.match(logs.join('\n'), /attempts 耗尽|半成品 1 段已归档/);
 
-  const view = store.entityView('小林', 10);
+  const view = await store.entityView('小林', 10);
   assert.ok(!view.items.some((item) => item.text === A), 'memory_entity 看不到半成品');
 
   // 清理脚本再扫：已归档的 partial-split 不再算残片
@@ -242,9 +245,9 @@ test('重试耗尽：半成品归档 partial-split，entityView 看不到，op �
 });
 
 test('done 前复核：段齐了但父条没归档，不标 done 回 pending', async () => {
-  const { dbPath, store } = makeStore({ seedRows: [{ id: SRC_ID, text: SOURCE, vec: [1, 0, 0, 0] }] });
+  const { dbPath, store } = await makeStore({ seedRows: [{ id: SRC_ID, text: SOURCE, vec: [1, 0, 0, 0] }] });
   const db = new DatabaseSync(dbPath);
-  seed(db);
+  await seed(db);
   const logs = [];
   // archive 假装成功但不改库：段全落、组完整，唯独父条还 active
   const wrapped = wrapStore(store, { swallowArchive: true });
@@ -262,7 +265,7 @@ test('done 前复核：段齐了但父条没归档，不标 done 回 pending', a
 });
 
 test('清理脚本 dry-run：只列残片、不改库；--apply 才归档', async () => {
-  const { dbPath } = makeStore({ seedRows: [{ id: 'm_p1', text: '旧残片一', vec: [1, 0, 0, 0] }] });
+  const { dbPath } = await makeStore({ seedRows: [{ id: 'm_p1', text: '旧残片一', vec: [1, 0, 0, 0] }] });
   const db = new DatabaseSync(dbPath);
   // 组 A：一条中间态 + 一条老 active，expected=3 只落了 2 位，op 还 pending → 残片
   db.prepare(
@@ -282,7 +285,7 @@ test('清理脚本 dry-run：只列残片、不改库；--apply 才归档', asyn
     "INSERT INTO memories (id, text, source, status, ts, extra, rowSeq) VALUES (?, ?, ?, ?, ?, ?, ?)",
   ).run('ok_b', '完整乙', 'sleep:split:m_ok', 'active', '2026-11-20T00:00:00Z',
     JSON.stringify({ splitGroup: { source: 'sleep:split:m_ok', expected: 2, index: 1 } }), 93);
-  enqueue(db, 'split_item', 'm_p1', { source_id: 'm_p1', text: '残片甲残片乙', type: 'world' }, { now: 1 });
+  await enqueue(db, 'split_item', 'm_p1', { source_id: 'm_p1', text: '残片甲残片乙', type: 'world' }, { now: 1 });
   db.prepare("UPDATE pending_ops SET last_error = 'partial_write:2/3' WHERE kind = 'split_item'").run();
 
   const before = db.prepare('SELECT status, reason FROM memories ORDER BY rowSeq').all().map((r) => `${r.status}/${r.reason ?? ''}`);

@@ -7,14 +7,14 @@ import { recordAttempt } from '../ledger.js';
 import { enqueueSplitItem } from '../split-queue.js';
 import { relatedEntries } from '../related.js';
 import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from '../store/sqlite-backend.js';
+import { backendTarget } from '../store/backend-target.js';
 import type { MemoryClusterItem } from '../batch-planner.js';
 import type { MemoryRecord, MemoryView } from '../store/types.js';
 import type { KeyLogConfig } from '../file-log.js';
 
 /** env 里本文件用到的面：一个取库句柄、一份配置、一个日志出口。 */
 interface LedgerEnv {
-  store: { db: () => DatabaseSync };
+  store: { backend?: import('../store/backend-async.js').BackendAsync<import('../store/sql/types.js').StoreDb>; db: () => DatabaseSync };
   cfg: KeyLogConfig;
   log: (line: string) => void;
 }
@@ -64,7 +64,7 @@ function pendingDb(): DatabaseSync | null {
  * lastError 带模型原文摘要（finishReason / completionTokens / reasoningTokens / reasoningChars /
  * 两通道前 160 字），05:00 那种「成片解析失败或空响应」事后能直接从账本里看出谁吃光了预算。
  */
-function bumpMergeBatch(fp: string, cluster: MemoryClusterItem[], lastError: unknown, { dryRun = false }: { dryRun?: boolean } = {}): BumpResult {
+async function bumpMergeBatch(fp: string, cluster: MemoryClusterItem[], lastError: unknown, { dryRun = false }: { dryRun?: boolean } = {}): Promise<BumpResult> {
   const db = pendingDb();
   const ids = cluster.map((m) => String(m.id));
   const message = String(lastError).slice(0, 500);
@@ -88,7 +88,7 @@ function bumpMergeBatch(fp: string, cluster: MemoryClusterItem[], lastError: unk
     // 2026-11-14：reviveKeys 把 reason（失败摘要，raw/finish/usage 每轮都变）
     // 排除在比较之外——否则判死的账下一轮同样的批再失败一次就被当成「新证据」复活，
     // attempts 归零重来，5 次判死等于不存在，那 75 条就是这么一直转的。
-    const row = enqueue(db, 'merge_batch', fp, payload, {
+    const row = await enqueue(store.backend ?? db, 'merge_batch', fp, payload, {
       dryRun,
       reviveDead: true,
       reviveKeys: ['batch', 'ids', 'items'],
@@ -101,7 +101,7 @@ function bumpMergeBatch(fp: string, cluster: MemoryClusterItem[], lastError: unk
     const rec = recordAttempt({ attempts: row?.attempts as number | undefined, maxAttempts: MAX_ATTEMPTS, error: message, now });
     const attempts = rec.attempts;
     const dead = rec.dead;
-    backendOf(db).queues.updatePendingOp(row.id as string | number, {
+    await backendTarget(store.backend ?? db).queues.updatePendingOp(row.id as string | number, {
       attempts, status: rec.status, lastError: rec.message, nextTryAt: now, updatedTs: now,
     });
     if (dead) {
@@ -120,9 +120,9 @@ function bumpMergeBatch(fp: string, cluster: MemoryClusterItem[], lastError: unk
  * 超长正文交给拆分员：条目 id + 原文进 pending_ops(kind='split_item')，不写库、不截断。
  * 2026-11-05 t-fix-first-run：入队逻辑统一到 src/split-queue.ts，这里只是带上本批指纹的一层包装。
  */
-function queueMergeAgentSplit(op: MergeOp, fp: string, { dryRun = false }: { dryRun?: boolean } = {}): string | null {
+async function queueMergeAgentSplit(op: MergeOp, fp: string, { dryRun = false }: { dryRun?: boolean } = {}): Promise<string | null> {
   const sourceId = op.ids[0] || `merge:${fp}:${op.index}`;
-  const queued = enqueueSplitItem(pendingDb(), {
+  const queued = await enqueueSplitItem(pendingDb(), {
     sourceId,
     text: op.text,
     ids: op.ids,

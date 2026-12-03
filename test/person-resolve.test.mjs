@@ -80,9 +80,9 @@ function makeDb({ personTables = true } = {}) {
   return db;
 }
 
-test('硬键：群 openid 命中，哪怕名字指向别人', () => {
+test('硬键：群 openid 命中，哪怕名字指向别人', async () => {
   const db = makeDb();
-  const r = resolvePerson(db, '随便什么写法', 'global', {
+  const r = await resolvePerson(db, '随便什么写法', 'global', {
     openid: '787F4EB67CFE2708BD1962BB6AB75BB1',
     groupOpenid: 'BD816D36C5D621AB29FFB148BC33A175',
   });
@@ -91,25 +91,25 @@ test('硬键：群 openid 命中，哪怕名字指向别人', () => {
   assert.match(r.reason, /qq:group/);
 });
 
-test('scope 隔离：同叫「鱼鱼」，global 是女仆，c:sky-post 是 Jellyfish', () => {
+test('scope 隔离：同叫「鱼鱼」，global 是女仆，c:sky-post 是 Jellyfish', async () => {
   const db = makeDb();
-  const global = resolvePerson(db, '鱼鱼', 'global');
+  const global = await resolvePerson(db, '鱼鱼', 'global');
   assert.equal(global.entityId, 99, 'global 的「鱼鱼」归女仆');
   assert.equal(global.path, 'hit_name');
 
-  const camp = resolvePerson(db, '鱼鱼', 'c:sky-post');
+  const camp = await resolvePerson(db, '鱼鱼', 'c:sky-post');
   assert.equal(camp.entityId, 141, '跑团场合的「鱼鱼」归 Jellyfish');
   assert.equal(camp.path, 'hit_name');
   assert.match(camp.reason, /in scope/);
 
   // 没有该场合的名字行：退回 global 唯一命中，但把别的场合候选一起列出来
-  const other = resolvePerson(db, '鱼鱼', 'c:no-such-camp');
+  const other = await resolvePerson(db, '鱼鱼', 'c:no-such-camp');
   assert.equal(other.entityId, 99);
   assert.equal(other.candidates.length, 2, '别的场合也叫这个名字的人要列出来');
   assert.ok(other.candidates.some((c) => c.entityId === 141));
 });
 
-test('歧义：同名两实体、场合都对不上 → ambiguous，不静默选一个', () => {
+test('歧义：同名两实体、场合都对不上 → ambiguous，不静默选一个', async () => {
   const db = makeDb();
   // 把「阿明」放进两个不同团的 scope，再用第三个团去查
   const ins = db.prepare(
@@ -118,14 +118,14 @@ test('歧义：同名两实体、场合都对不上 → ambiguous，不静默选
   );
   ins.run(99, 'c:camp-a', norm('阿明'), '阿明');
   ins.run(141, 'c:camp-b', norm('阿明'), '阿明');
-  const r = resolvePerson(db, '阿明', 'c:camp-c');
+  const r = await resolvePerson(db, '阿明', 'c:camp-c');
   assert.equal(r.path, 'ambiguous');
   assert.equal(r.entityId, null);
   assert.equal(r.candidates.length, 2);
   assert.deepEqual(r.candidates.map((c) => c.scope).sort(), ['c:camp-a', 'c:camp-b']);
 });
 
-test('歧义按场合定：同一写法在两个团各指一人，用 c:camp-b 查落到第二个人', () => {
+test('歧义按场合定：同一写法在两个团各指一人，用 c:camp-b 查落到第二个人', async () => {
   const db = makeDb();
   const ins = db.prepare(
     `INSERT INTO person_names(entity_id, scope, norm, display, kind, evidence, confidence)
@@ -133,36 +133,36 @@ test('歧义按场合定：同一写法在两个团各指一人，用 c:camp-b �
   );
   ins.run(99, 'c:camp-a', norm('阿明'), '阿明');
   ins.run(141, 'c:camp-b', norm('阿明'), '阿明');
-  assert.equal(resolvePerson(db, '阿明', 'c:camp-a').entityId, 99);
-  assert.equal(resolvePerson(db, '阿明', 'c:camp-b').entityId, 141);
+  assert.equal((await resolvePerson(db, '阿明', 'c:camp-a')).entityId, 99);
+  assert.equal((await resolvePerson(db, '阿明', 'c:camp-b')).entityId, 141);
 });
 
-test('缓存失效：写一行名字后，下一次 resolve 立刻看得见', () => {
+test('缓存失效：写一行名字后，下一次 resolve 立刻看得见', async () => {
   const db = makeDb();
   const resolver = new PersonResolver(db);
-  assert.equal(resolver.resolve('新绰号', 'global').path, 'none', '先确认库里没有');
+  assert.equal((await resolver.resolve('新绰号', 'global')).path, 'none', '先确认库里没有');
 
   db.prepare(
     `INSERT INTO person_names(entity_id, scope, norm, display, kind, evidence, confidence)
      VALUES (141, 'global', ?, '新绰号', 'epithet', '', 0.6)`,
   ).run(norm('新绰号'));
-  const after = resolver.resolve('新绰号', 'global');
+  const after = await resolver.resolve('新绰号', 'global');
   assert.equal(after.entityId, 141, '版本探测要发现行数变化并重读');
   assert.equal(after.path, 'hit_name');
 });
 
-test('recordName 幂等：同 (entity, scope, norm) 只留一行', () => {
+test('recordName 幂等：同 (entity, scope, norm) 只留一行', async () => {
   const db = makeDb();
   const resolver = new PersonResolver(db);
-  assert.equal(resolver.recordName({ entityId: 141, scope: 'c:sky-post', display: '小鱼干', kind: 'epithet', confidence: 0.4 }), 'inserted');
-  assert.equal(resolver.recordName({ entityId: 141, scope: 'c:sky-post', display: '小鱼干', kind: 'epithet', confidence: 0.4 }), 'exists');
+  assert.equal(await resolver.recordName({ entityId: 141, scope: 'c:sky-post', display: '小鱼干', kind: 'epithet', confidence: 0.4 }), 'inserted');
+  assert.equal(await resolver.recordName({ entityId: 141, scope: 'c:sky-post', display: '小鱼干', kind: 'epithet', confidence: 0.4 }), 'exists');
   const n = Number(db.prepare("SELECT count(*) AS n FROM person_names WHERE norm=?").get(norm('小鱼干')).n);
   assert.equal(n, 1);
 });
 
-test('角色反查演员：凯瑟琳-库珀 → Jellyfish，且不写进 person_names', () => {
+test('角色反查演员：凯瑟琳-库珀 → Jellyfish，且不写进 person_names', async () => {
   const db = makeDb();
-  const r = resolvePerson(db, '凯瑟琳-库珀', 'global');
+  const r = await resolvePerson(db, '凯瑟琳-库珀', 'global');
   assert.equal(r.path, 'hit_role');
   assert.equal(r.entityId, 141);
   assert.match(r.reason, /hit role/);
@@ -171,21 +171,21 @@ test('角色反查演员：凯瑟琳-库珀 → Jellyfish，且不写进 person_
   assert.equal(n, 0);
 });
 
-test('entityIdsForQuery + memoryIdsOf：别名/角色/末 8 位 openid 都能反查到挂载记忆', () => {
+test('entityIdsForQuery + memoryIdsOf：别名/角色/末 8 位 openid 都能反查到挂载记忆', async () => {
   const db = makeDb();
   const resolver = new PersonResolver(db);
-  assert.deepEqual(resolver.entityIdsForQuery('肥黄'), [141]);
-  assert.deepEqual(resolver.entityIdsForQuery('凯瑟琳-库珀'), [141]);
-  assert.deepEqual(resolver.entityIdsForQuery('787F4EB67CFE2708BD1962BB6AB75BB1'), [141]);
-  assert.deepEqual(resolver.entityIdsForQuery('75BB1'.toUpperCase()), [], '不足 8 位不猜');
-  assert.deepEqual(resolver.memoryIdsOf([141]).sort(), ['m2', 'm3']);
+  assert.deepEqual(await resolver.entityIdsForQuery('肥黄'), [141]);
+  assert.deepEqual(await resolver.entityIdsForQuery('凯瑟琳-库珀'), [141]);
+  assert.deepEqual(await resolver.entityIdsForQuery('787F4EB67CFE2708BD1962BB6AB75BB1'), [141]);
+  assert.deepEqual(await resolver.entityIdsForQuery('75BB1'.toUpperCase()), [], '不足 8 位不猜');
+  assert.deepEqual((await resolver.memoryIdsOf([141])).sort(), ['m2', 'm3']);
   // 「鱼鱼」两个实体都带出来：召回宁可多带，工具层再按场合挑
-  assert.deepEqual(resolver.entityIdsForQuery('鱼鱼').sort((a, b) => a - b), [99, 141]);
+  assert.deepEqual((await resolver.entityIdsForQuery('鱼鱼')).sort((a, b) => a - b), [99, 141]);
 });
 
-test('profile：本名、别名、openid、饰演、挂载数齐', () => {
+test('profile：本名、别名、openid、饰演、挂载数齐', async () => {
   const db = makeDb();
-  const p = personResolverOf(db).profile(141);
+  const p = await personResolverOf(db).profile(141);
   assert.ok(p);
   assert.equal(p.display, 'Jellyfish也是鱼');
   const names = [...new Set(p.names.map((n) => n.display))].sort();
@@ -198,7 +198,7 @@ test('profile：本名、别名、openid、饰演、挂载数齐', () => {
   assert.equal(p.memCount, 2);
 });
 
-test('P0-6 跨域唯一命中只算可查询候选：needsConfirm，不落本场合 alias', () => {
+test('P0-6 跨域唯一命中只算可查询候选：needsConfirm，不落本场合 alias', async () => {
   const db = makeDb();
   // 只在 c:camp-x 有名字行、global 没有：c:camp-y 查它走「跨域唯一命中」分支
   db.prepare(
@@ -206,7 +206,7 @@ test('P0-6 跨域唯一命中只算可查询候选：needsConfirm，不落本场
      VALUES (141, 'c:camp-x', ?, '只在此团', 'speaker', '', 0.8)`,
   ).run(norm('只在此团'));
   const resolver = personResolverOf(db);
-  const r = resolver.resolveAndRecord('只在此团', 'c:camp-y');
+  const r = await resolver.resolveAndRecord('只在此团', 'c:camp-y');
   assert.equal(r.entityId, 141);
   assert.equal(r.path, 'hit_name');
   assert.equal(r.confidence, 0.5, '跨域猜测置信压 0.5');
@@ -217,43 +217,43 @@ test('P0-6 跨域唯一命中只算可查询候选：needsConfirm，不落本场
   assert.equal(rows[0].entity_id, null, 'needs_confirm 的名字保持待审');
   assert.equal(rows[0].confidence, 0.5);
   // 第二次查：待审行不能把它变成「本场合精确命中」
-  const again = resolver.resolve('只在此团', 'c:camp-y');
+  const again = await resolver.resolve('只在此团', 'c:camp-y');
   assert.equal(again.confidence, 0.5, '再查仍是低置信待确认');
   assert.equal(again.needsConfirm, true);
 });
 
-test('三表不在：resolve 返回 none，不抛（老库没跑 S1 时行为不变）', () => {
+test('三表不在：resolve 返回 none，不抛（老库没跑 S1 时行为不变）', async () => {
   const db = makeDb({ personTables: false });
-  const r = resolvePerson(db, '鱼鱼', 'global');
+  const r = await resolvePerson(db, '鱼鱼', 'global');
   assert.equal(r.path, 'none');
   assert.equal(r.entityId, null);
   assert.equal(r.reason, 'no_person_tables');
-  assert.deepEqual(personResolverOf(db).entityIdsForQuery('鱼鱼'), []);
+  assert.deepEqual(await personResolverOf(db).entityIdsForQuery('鱼鱼'), []);
 });
 
-test('合并墓碑不参与解析：status=merged 的名字行跳过', () => {
+test('合并墓碑不参与解析：status=merged 的名字行跳过', async () => {
   const db = makeDb();
   db.exec("INSERT INTO entities(id, norm, display, etype, status) VALUES (6630, '小鸟游鱼见', '小鸟游鱼见', 'person', 'merged')");
   db.prepare(
     `INSERT INTO person_names(entity_id, scope, norm, display, kind, evidence, confidence)
      VALUES (6630, 'global', ?, '小鸟游鱼见', 'penname', '', 0.6)`,
   ).run(norm('小鸟游鱼见'));
-  assert.equal(resolvePerson(db, '小鸟游鱼见', 'global').path, 'none', '合并墓碑不算命中');
+  assert.equal((await resolvePerson(db, '小鸟游鱼见', 'global')).path, 'none', '合并墓碑不算命中');
 });
 
-test('P0-8 悬空非 NULL 的名字行当待审，不返回悬空 id', () => {
+test('P0-8 悬空非 NULL 的名字行当待审，不返回悬空 id', async () => {
   const db = makeDb();
   db.exec('PRAGMA foreign_keys = OFF'); // 造「悬空非 NULL」：实体 999 不存在
   db.prepare(
     `INSERT INTO person_names(entity_id, scope, norm, display, kind, evidence, confidence)
      VALUES (999, 'global', ?, '鬼名', 'alias', '', 0.9)`,
   ).run(norm('鬼名'));
-  const r = resolvePerson(db, '鬼名', 'global');
+  const r = await resolvePerson(db, '鬼名', 'global');
   assert.equal(r.entityId, null, '实体 999 不存在，不能拿悬空 id 当人');
   assert.notEqual(r.path, 'hit_name');
 });
 
-test('P0-8 墓碑演员的饰演沿合并链回到活人', () => {
+test('P0-8 墓碑演员的饰演沿合并链回到活人', async () => {
   const db = makeDb();
   db.exec(`
     CREATE TABLE entity_merge (
@@ -262,16 +262,16 @@ test('P0-8 墓碑演员的饰演沿合并链回到活人', () => {
     INSERT INTO entity_merge(src_entity, dst_entity, reason, created_at) VALUES (141, 99, 'manual', '2026-11-01');
     UPDATE entities SET status='merged' WHERE id=141;
   `);
-  const r = resolvePerson(db, '凯瑟琳-库珀', 'c:old-fashioned');
+  const r = await resolvePerson(db, '凯瑟琳-库珀', 'c:old-fashioned');
   assert.equal(r.path, 'hit_role');
   assert.equal(r.entityId, 99, '141 已合到 99，饰演反查要给活人');
 });
 
-test('P0-8 饰演指向不存在实体：跳过，不返回悬空 id', () => {
+test('P0-8 饰演指向不存在实体：跳过，不返回悬空 id', async () => {
   const db = makeDb();
   db.prepare(
     'INSERT INTO person_plays(entity_id, camp_id, role_norm, role_disp, source, confidence) VALUES (999, ?, ?, ?, ?, 0.8)',
   ).run('camp-z', norm('幽灵角色'), '幽灵角色', 'speaker');
-  const r = resolvePerson(db, '幽灵角色', 'c:camp-z');
+  const r = await resolvePerson(db, '幽灵角色', 'c:camp-z');
   assert.equal(r.entityId, null, JSON.stringify(r));
 });

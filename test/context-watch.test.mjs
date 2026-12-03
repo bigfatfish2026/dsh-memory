@@ -97,7 +97,7 @@ function liveSession(overrides = {}) {
   };
 }
 
-test('压缩线按路由 policy 复算：magpie/group/ds 是 104857', () => {
+test('压缩线按路由 policy 复算：magpie/group/ds 是 104857', async () => {
   const policy = selectPolicy(COMPACTION, { provider: 'magpie', model: 'group/ds' });
   assert.equal(policy.source, 'policy');
   assert.equal(
@@ -111,28 +111,28 @@ test('压缩线按路由 policy 复算：magpie/group/ds 是 104857', () => {
   );
 });
 
-test('压缩线：容量项卡住时取容量项', () => {
+test('压缩线：容量项卡住时取容量项', async () => {
   assert.equal(
     compactThreshold({ contextWindow: 100000, thresholdRatio: 0.99, headroomTokens: 1024, reservedTokens: 8192 }),
     90784,
   );
 });
 
-test('压缩线：容量项算崩退回窗口*ratio，不退化成 0', () => {
+test('压缩线：容量项算崩退回窗口*ratio，不退化成 0', async () => {
   assert.equal(
     compactThreshold({ contextWindow: 100000, thresholdRatio: 0.1, headroomTokens: 200000, reservedTokens: 65536 }),
     10000,
   );
 });
 
-test('压缩线：缺 ratio/headroom 时用兜底，窗口无效返回 0', () => {
+test('压缩线：缺 ratio/headroom 时用兜底，窗口无效返回 0', async () => {
   assert.equal(compactThreshold({ contextWindow: 1000000 }), 150000);
   assert.equal(compactThreshold({ contextWindow: 0 }), 0);
   assert.equal(compactThreshold({}), 0);
   assert.equal(FALLBACK_HEADROOM, 65536);
 });
 
-test('提醒线只有一档：压缩线 ×95%（含），没有 80%/98%/100%/130%', () => {
+test('提醒线只有一档：压缩线 ×95%（含），没有 80%/98%/100%/130%', async () => {
   assert.equal(NOTIFY_RATIO, 0.95);
   assert.equal(RESET_RATIO, 0.45);
   assert.equal(notifyThreshold(LINE), NOTIFY_AT);
@@ -147,7 +147,7 @@ test('提醒线只有一档：压缩线 ×95%（含），没有 80%/98%/100%/130
   assert.equal(shouldNotify({ pressureTokens: Math.floor(LINE * 0.98), compactTokens: LINE }).emit, true);
 });
 
-test('每会话只发一次：提醒过就不再发，压低过才重置', () => {
+test('每会话只发一次：提醒过就不再发，压低过才重置', async () => {
   const sent = { notified: true, atTokens: NOTIFY_AT, level: 1, at: 1 };
   // 过线以后继续涨：不再发（下一轮就压了，再发没意义）
   assert.equal(shouldNotify({ pressureTokens: LINE * 1.02, compactTokens: LINE, entry: sent }).emit, false);
@@ -160,7 +160,7 @@ test('每会话只发一次：提醒过就不再发，压低过才重置', () =>
   assert.equal(shouldNotify({ pressureTokens: Math.floor(LINE * 0.96), compactTokens: LINE }).emit, true);
 });
 
-test('旧 state（只有 level）当已提醒，重启不重弹；level 0 不算', () => {
+test('旧 state（只有 level）当已提醒，重启不重弹；level 0 不算', async () => {
   assert.equal(shouldNotify({ pressureTokens: LINE * 1.02, compactTokens: LINE, entry: { level: 4 } }).emit, false);
   assert.equal(shouldNotify({ pressureTokens: LINE * 1.02, compactTokens: LINE, entry: { level: 0 } }).emit, true);
   // 比上次提醒时水位低一半以上也算压过了，能重新提醒
@@ -172,7 +172,7 @@ test('旧 state（只有 level）当已提醒，重启不重弹；level 0 不算
   assert.equal(dipped.reset, true);
 });
 
-test('提醒之后有压缩记录、且水位比上次提醒低，才允许再发一条', () => {
+test('提醒之后有压缩记录、且水位比上次提醒低，才允许再发一条', async () => {
   // 上次是在 104000（约 99%）提醒的；压过一次之后掉到 96%
   const sent = { notified: true, atTokens: 104000, level: 1, at: 1790000000000 };
   // 压缩记录比提醒早：不算压过，继续压着不发
@@ -202,7 +202,7 @@ test('提醒之后有压缩记录、且水位比上次提醒低，才允许再�
   assert.deepEqual(early, { emit: false, reset: true, notified: false, threshold: NOTIFY_AT });
 });
 
-test('lastCompactionAt：只认 since 之后的 compaction/end，往前扫到更早就停', () => {
+test('lastCompactionAt：只认 since 之后的 compaction/end，往前扫到更早就停', async () => {
   const session = {
     log: [
       { type: 'compaction/end', time: 1000 },
@@ -217,7 +217,7 @@ test('lastCompactionAt：只认 since 之后的 compaction/end，往前扫到更
   assert.equal(lastCompactionAt({}, 0), 0);
 });
 
-test('policy 精确匹配 provider+model，匹配不到继承全局', () => {
+test('policy 精确匹配 provider+model，匹配不到继承全局', async () => {
   const grp = selectPolicy(COMPACTION, { provider: 'magpie-grp', model: 'group/ds' });
   assert.equal(grp.source, 'policy');
   assert.equal(grp.thresholdRatio, 0.01953125);
@@ -230,7 +230,7 @@ test('policy 精确匹配 provider+model，匹配不到继承全局', () => {
   assert.equal(selectPolicy(undefined, { provider: 'magpie', model: 'group/ds' }).thresholdRatio, 0.15);
 });
 
-test('文案：当前/压缩线/百分比 + 下一轮会自动压缩一次', () => {
+test('文案：当前/压缩线/百分比 + 下一轮会自动压缩一次', async () => {
   const main = formatPressureMessage({
     origin: 'main',
     pressureTokens: 101000,
@@ -261,7 +261,7 @@ test('文案：当前/压缩线/百分比 + 下一轮会自动压缩一次', () 
   assert.match(noLabel, /子会话（1753f90b）/);
 });
 
-test('事件定义：topic 带点，payload 校验挡掉缺字段', () => {
+test('事件定义：topic 带点，payload 校验挡掉缺字段', async () => {
   assert.equal(PRESSURE_EVENT_DEF.name, 'memory.context.pressure');
   assert.equal(PRESSURE_TOPIC, 'memory.context.pressure');
   const ok = {
@@ -488,7 +488,7 @@ test('事件类型重复注册（热重载）时继续用已注册的那份发�
   assert.equal(published[0].payload.level, 1);
 });
 
-test('子会话判定：compactWorker 没显式打开就跳过，主会话永远不跳', () => {
+test('子会话判定：compactWorker 没显式打开就跳过，主会话永远不跳', async () => {
   assert.equal(shouldSkipSession({ origin: 'worker', compactWorker: false }), true);
   assert.equal(shouldSkipSession({ origin: 'worker', compactWorker: undefined }), true, '配置缺这个键也当没开');
   assert.equal(shouldSkipSession({ origin: 'worker', compactWorker: true }), false, '显式开了才恢复提醒');
@@ -497,7 +497,7 @@ test('子会话判定：compactWorker 没显式打开就跳过，主会话永远
   assert.equal(shouldSkipSession(), false);
 });
 
-test('provider 跳过名单：群会话路由命中就跳过，主会话同名 model 不误伤', () => {
+test('provider 跳过名单：群会话路由命中就跳过，主会话同名 model 不误伤', async () => {
   assert.equal(shouldSkipProvider({ provider: 'magpie-grp', skipProviders: ['magpie-grp'] }), true);
   assert.equal(shouldSkipProvider({ provider: 'magpie', skipProviders: ['magpie-grp'] }), false, '主会话 provider 不同，照发');
   assert.equal(shouldSkipProvider({ provider: 'Magpie-Grp', skipProviders: ['magpie-grp'] }), false, '口径是精确相等');

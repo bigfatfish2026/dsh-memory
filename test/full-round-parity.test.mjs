@@ -24,6 +24,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { applySchema } = await import(`${ROOT}/scripts/apply-pipeline-schema.mjs`);
 const { applyCurateSchema } = await import(`${ROOT}/scripts/apply-curate-schema.mjs`);
@@ -99,7 +102,7 @@ function putSession(root, idx) {
   return file;
 }
 
-function makeSnapshot() {
+async function makeSnapshot() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-full-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -132,13 +135,13 @@ function makeSnapshot() {
   putSession(sessions, 1); putSession(sessions, 2);
   // pending_ops：merge_op + dedupe_check
   const db2 = new DatabaseSync(dbPath);
-  enqueue(db2, 'merge_op', 'mo-1', {
+  await enqueue(db2, 'merge_op', 'mo-1', {
     batch: 'b1', op: 'update', ids: ['m_b'],
     text: '树莓派风扇 3000 转（已复核）',
     evidence: [{ id: 'm_b', quote: '树莓派风扇 3000 转' }],
     source: [{ id: 'm_b', text: '树莓派风扇 3000 转', type: 'world' }],
   }, { now });
-  enqueue(db2, 'dedupe_check', 'dc-1', {
+  await enqueue(db2, 'dedupe_check', 'dc-1', {
     action: 'save', candidate: { text: '树莓派今天温度 47 度。', tags: ['infra'], type: 'world' }, ids: [],
   }, { now });
   db2.close();
@@ -190,7 +193,7 @@ function makeCfg(dir, mode) {
 
 async function runRound(dir, mode) {
   const cfg = makeCfg(dir, mode);
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   store.attachLlm(fakeLlm());
   const sleep = setupSleep(fakeCtx(), store, cfg);
   const out = await sleep.sleepPass({});
@@ -244,7 +247,7 @@ function normalize(dump) {
   return { mem, pending, entities: dump.entities, surface: dump.surface, cache: dump.cache };
 }
 
-const base = makeSnapshot();
+const base = await makeSnapshot();
 
 test('整轮对拍：legacy 两遍稳定、pool 三遍稳定，白名单外逐条一致', async () => {
   const legacyDirs = [];
@@ -271,7 +274,7 @@ test('整轮对拍：legacy 两遍稳定、pool 三遍稳定，白名单外逐�
   }
 });
 
-test('快照本身可复现：同一源快照复制两次，初始 dump 一致', () => {
+test('快照本身可复现：同一源快照复制两次，初始 dump 一致', async () => {
   const a = dump(cloneSnapshot(base));
   const b = dump(cloneSnapshot(base));
   assert.deepEqual(a, b);

@@ -42,7 +42,7 @@ test('runNotify：脚本路径不存在时记 warn、不抛，主流程继续', 
   assert.equal(warn.filter((line) => /spawn 失败/.test(line)).length, 1, 'ENOENT 只记一条，别让随后的 close 再记一次退出码');
 });
 
-test('runNotify：脚本路径为空直接 return，不 spawn 也不记日志', () => {
+test('runNotify：脚本路径为空直接 return，不 spawn 也不记日志', async () => {
   const warn = [];
   assert.doesNotThrow(() => {
     runNotify({ script: '', args: ['x'], label: 'test-empty', log: (line) => warn.push(line) });

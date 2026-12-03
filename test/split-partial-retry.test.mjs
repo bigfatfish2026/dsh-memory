@@ -93,15 +93,15 @@ function fakeStore({ failTexts = [], archiveFails = 0 } = {}) {
   };
 }
 
-function seed(db) {
-  enqueue(db, 'split_item', SRC_ID, { source_id: SRC_ID, text: SOURCE, type: 'world' }, { now: 1 });
+async function seed(db) {
+  await enqueue(db, 'split_item', SRC_ID, { source_id: SRC_ID, text: SOURCE, type: 'world' }, { now: 1 });
 }
 
 test('存储高-3：一段失败不归档原条，op 回 pending；重试跳过已入库的段，不重复入库', async () => {
   const { dbPath, db } = tmpDb();
   const llm = fakeLlm();
   const store = fakeStore({ failTexts: [B] });
-  seed(db);
+  await seed(db);
 
   const logs = [];
   const first = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200, log: (line) => logs.push(line) });
@@ -134,7 +134,7 @@ test('存储高-3：归档失败也不标 done，原条留 active；下一轮重
   const { db } = tmpDb();
   const llm = fakeLlm();
   const store = fakeStore({ archiveFails: 1 });
-  seed(db);
+  await seed(db);
 
   const first = await consumeSplitOps({ db, store, llm, limit: 5, maxChars: 200 });
   assert.equal(first.inserted, 2);
@@ -158,7 +158,7 @@ test('存储中-5：commit 抛错（typeOf 炸）也只算这条失败，consume
   const store = fakeStore();
   // payload.type 给了 world，prepare 不会调 typeOf；commit 里算 type 时才炸
   store.typeOf = () => { throw new Error('inject: typeOf 炸了'); };
-  seed(db);
+  await seed(db);
 
   const logs = [];
   let timer = null;

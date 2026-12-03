@@ -44,35 +44,35 @@ function makeDb() {
 
 const memCount = (db, id) => Number(db.prepare('SELECT mem_count AS n FROM entities WHERE id=?').get(Number(id))?.n || 0);
 
-test('插 memory_entity 才 +1：upsertEntity 建行是 0，重复插不加', () => {
+test('插 memory_entity 才 +1：upsertEntity 建行是 0，重复插不加', async () => {
   const db = makeDb();
-  const ent = upsertEntity(db, { norm: 'jellyfin', display: 'jellyfin', etype: 'service' });
+  const ent = await upsertEntity(db, { norm: 'jellyfin', display: 'jellyfin', etype: 'service' });
   assert.equal(memCount(db, ent.id), 0, '建实体不猜挂载数');
 
-  assert.equal(insertMemoryEntity(db, { memoryId: 'm1', entityId: ent.id, origin: 'agent' }), true);
+  assert.equal(await insertMemoryEntity(db, { memoryId: 'm1', entityId: ent.id, origin: 'agent' }), true);
   assert.equal(memCount(db, ent.id), 1, '插一行 +1');
 
-  assert.equal(insertMemoryEntity(db, { memoryId: 'm1', entityId: ent.id, origin: 'agent' }), false);
+  assert.equal(await insertMemoryEntity(db, { memoryId: 'm1', entityId: ent.id, origin: 'agent' }), false);
   assert.equal(memCount(db, ent.id), 1, 'IGNORE 掉的不加');
 
   // 老实体被 upsert 只更 last_seen，不许动计数
-  upsertEntity(db, { norm: 'jellyfin', display: 'jellyfin', etype: 'service' });
+  await upsertEntity(db, { norm: 'jellyfin', display: 'jellyfin', etype: 'service' });
   assert.equal(memCount(db, ent.id), 1);
 });
 
-test('删 memory_entity 行 -1，减到 0 就停不为负', () => {
+test('删 memory_entity 行 -1，减到 0 就停不为负', async () => {
   const db = makeDb();
-  const ent = upsertEntity(db, { norm: 'navidrome', display: 'navidrome', etype: 'service' });
-  insertMemoryEntity(db, { memoryId: 'm1', entityId: ent.id, ts: '', origin: 'rule' });
-  insertMemoryEntity(db, { memoryId: 'm2', entityId: ent.id, ts: '', origin: 'rule' });
+  const ent = await upsertEntity(db, { norm: 'navidrome', display: 'navidrome', etype: 'service' });
+  await insertMemoryEntity(db, { memoryId: 'm1', entityId: ent.id, ts: '', origin: 'rule' });
+  await insertMemoryEntity(db, { memoryId: 'm2', entityId: ent.id, ts: '', origin: 'rule' });
   assert.equal(memCount(db, ent.id), 2);
 
-  assert.equal(deleteMemoryEntity(db, { memoryId: 'm1', origin: 'rule' }), 1);
+  assert.equal(await deleteMemoryEntity(db, { memoryId: 'm1', origin: 'rule' }), 1);
   assert.equal(memCount(db, ent.id), 1, '删一行 -1');
 
-  assert.equal(deleteMemoryEntity(db, { memoryId: 'm2', origin: 'rule' }), 1);
+  assert.equal(await deleteMemoryEntity(db, { memoryId: 'm2', origin: 'rule' }), 1);
   assert.equal(memCount(db, ent.id), 0);
 
-  assert.equal(deleteMemoryEntity(db, { memoryId: 'm2', origin: 'rule' }), 0);
+  assert.equal(await deleteMemoryEntity(db, { memoryId: 'm2', origin: 'rule' }), 0);
   assert.equal(memCount(db, ent.id), 0, '没有行可删时也不许负数');
 });

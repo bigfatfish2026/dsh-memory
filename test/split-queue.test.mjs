@@ -22,6 +22,9 @@ import { recordSplitFailure } from '../lib/agents/split.js';
 import { enqueue } from '../lib/ingest-index.js';
 import { FIX_SQL } from '../scripts/fix-split-payload-source-id.mjs';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -36,7 +39,7 @@ const sample = (chars) => SENTENCE.repeat(Math.ceil(chars / SENTENCE.length)).sl
 
 const SAMPLES = [249, 444, 375, 365].map((n) => ({ n, text: sample(n) }));
 
-function makeStore({ writeGate = false, llm = null } = {}) {
+async function makeStore({ writeGate = false, llm = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-queue-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -70,7 +73,7 @@ function makeStore({ writeGate = false, llm = null } = {}) {
     logger: { info() {}, warn() {} },
     pipeline: { writeGate },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   if (llm) store.attachLlm(llm);
   return { store, dir, dbPath, cfg };
 }
@@ -98,7 +101,7 @@ function count(dbPath, sql, ...params) {
 
 const logged = () => [];
 
-test('长度口径：四个样本都判超长，预览截断只压提示词副本、不返回空串', () => {
+test('长度口径：四个样本都判超长，预览截断只压提示词副本、不返回空串', async () => {
   for (const { n, text } of SAMPLES) {
     assert.equal(text.length, n);
     assert.equal(needsSplitText(text), true, `${n} 字应判超长`);
@@ -111,7 +114,7 @@ test('长度口径：四个样本都判超长，预览截断只压提示词副�
 });
 
 test('sleep applyActions：add 249 字 → 入队拆分，原样入 payload，不落库', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const sleep = makeSleep(store, cfg);
   const { n, text } = SAMPLES[0];
   const result = await sleep.__applyActions({ add: [{ text, tags: ['infra'] }], merge: [], update: [], archive: [] }, {
@@ -132,7 +135,7 @@ test('sleep applyActions：add 249 字 → 入队拆分，原样入 payload，�
 });
 
 test('sleep applyActions：update 444 字 → 原条一个字不动，新正文入队', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const sleep = makeSleep(store, cfg);
   const { n, text } = SAMPLES[1];
   const result = await sleep.__applyActions({ add: [], merge: [], update: [{ id: 'm_src', text }], archive: [] }, {
@@ -151,7 +154,7 @@ test('sleep applyActions：update 444 字 → 原条一个字不动，新正文�
 });
 
 test('sleep applyActions：merge 375 字 → 源条不合并，合并正文入队并带全 ids', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const sleep = makeSleep(store, cfg);
   const { n, text } = SAMPLES[2];
   const result = await sleep.__applyActions({ add: [], update: [], archive: [], merge: [{ ids: ['m_src', 'm_other'], text }] }, {
@@ -176,7 +179,7 @@ test('sleep applyActions：merge 375 字 → 源条不合并，合并正文入�
 });
 
 test('consolidate：365 字条目入队拆分，一条都不写库', async () => {
-  const { store, dbPath, cfg } = makeStore();
+  const { store, dbPath, cfg } = await makeStore();
   const { n, text } = SAMPLES[3];
   const llm = {
     calls: [],
@@ -207,7 +210,7 @@ test('consolidate：365 字条目入队拆分，一条都不写库', async () =>
 });
 
 test('memory_merge 工具：超长不再抛错，入队拆分并给明确提示', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const tools = [];
   const ctx = { tools: { register: (t) => tools.push(t) }, logger: { info() {}, warn() {} } };
   registerStoreTools(ctx, store, { logger: { info() {}, warn() {} } });
@@ -231,7 +234,7 @@ test('memory_merge 工具：超长不再抛错，入队拆分并给明确提示'
 });
 
 test('memory_save 工具：超长不再退回，入队拆分且原文一字不动', async () => {
-  const { store, dbPath } = makeStore();
+  const { store, dbPath } = await makeStore();
   const tools = [];
   const ctx = { tools: { register: (t) => tools.push(t) }, logger: { info() {}, warn() {} } };
   registerStoreTools(ctx, store, { logger: { info() {}, warn() {} } });
@@ -259,8 +262,8 @@ test('memory_save 工具：超长不再退回，入队拆分且原文一字不�
  * 旧版整份重写：scope/tags/entities/op/batch 全丢，source_id 被改写成队列键
  * split:<sha1>，消费端于是拼出 sleep:split:split:…。现在只覆盖失败相关字段。
  */
-test('recordSplitFailure 回队保留 scope/tags/op/batch，队列键不写回 source_id', () => {
-  const { store } = makeStore();
+test('recordSplitFailure 回队保留 scope/tags/op/batch，队列键不写回 source_id', async () => {
+  const { store } = await makeStore();
   const db = store.db();
   const key = 'split:0123456789abcdef';
   const old = {
@@ -275,8 +278,8 @@ test('recordSplitFailure 回队保留 scope/tags/op/batch，队列键不写回 s
     length: 3,
     reason: 'over_max',
   };
-  enqueue(db, 'split_item', key, old, { now: 1 });
-  const row = recordSplitFailure(db, {
+  await enqueue(db, 'split_item', key, old, { now: 1 });
+  const row = await recordSplitFailure(db, {
     sourceId: key,
     text: '新正文',
     type: '',
@@ -298,23 +301,23 @@ test('recordSplitFailure 回队保留 scope/tags/op/batch，队列键不写回 s
   db.close();
 });
 
-test('recordSplitFailure 回队：有记忆 id 的来源仍保留原 source_id', () => {
-  const { store } = makeStore();
+test('recordSplitFailure 回队：有记忆 id 的来源仍保留原 source_id', async () => {
+  const { store } = await makeStore();
   const db = store.db();
-  enqueue(db, 'split_item', 'mem-42', { source_id: 'mem-42', text: '旧', tags: ['t'] }, { now: 1 });
-  recordSplitFailure(db, { sourceId: 'mem-42', text: '旧', type: 'world', reason: 'split_fail', now: 2 });
+  await enqueue(db, 'split_item', 'mem-42', { source_id: 'mem-42', text: '旧', tags: ['t'] }, { now: 1 });
+  await recordSplitFailure(db, { sourceId: 'mem-42', text: '旧', type: 'world', reason: 'split_fail', now: 2 });
   const got = JSON.parse(db.prepare("SELECT payload_json FROM pending_ops WHERE dedupe_key='mem-42'").get().payload_json);
   assert.equal(got.source_id, 'mem-42');
   assert.deepEqual(got.tags, ['t']);
   db.close();
 });
 
-test('存量迁移：只把 source_id 恰等于 dedupe_key 的 split 行改回空串', () => {
-  const { store } = makeStore();
+test('存量迁移：只把 source_id 恰等于 dedupe_key 的 split 行改回空串', async () => {
+  const { store } = await makeStore();
   const db = store.db();
-  enqueue(db, 'split_item', 'split:aaaaaaaaaaaaaaaa', { source_id: 'split:aaaaaaaaaaaaaaaa', text: '甲' }, { now: 1 });
-  enqueue(db, 'split_item', 'split:bbbbbbbbbbbbbbbb', { source_id: 'mem-9', text: '乙' }, { now: 1 });
-  enqueue(db, 'split_item', 'mem-10', { source_id: 'mem-10', text: '丙' }, { now: 1 });
+  await enqueue(db, 'split_item', 'split:aaaaaaaaaaaaaaaa', { source_id: 'split:aaaaaaaaaaaaaaaa', text: '甲' }, { now: 1 });
+  await enqueue(db, 'split_item', 'split:bbbbbbbbbbbbbbbb', { source_id: 'mem-9', text: '乙' }, { now: 1 });
+  await enqueue(db, 'split_item', 'mem-10', { source_id: 'mem-10', text: '丙' }, { now: 1 });
   db.prepare(FIX_SQL).run();
   const payloadOf = (key) => JSON.parse(db.prepare('SELECT payload_json FROM pending_ops WHERE dedupe_key=?').get(key).payload_json);
   assert.equal(payloadOf('split:aaaaaaaaaaaaaaaa').source_id, '');

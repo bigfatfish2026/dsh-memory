@@ -71,7 +71,7 @@ const statusOf = (db, entityId) => String(db.prepare('SELECT status FROM entitie
 const countDrift = (db) => db.prepare(`SELECT id, mem_count, (SELECT count(*) FROM memory_entity WHERE entity_id=e.id) AS n
   FROM entities e WHERE e.mem_count <> n`).all().map((r) => ({ ...r }));
 
-test('高-1 链式撤销：先撤更晚的那条，撤完不留重复挂载、计数不漂', () => {
+test('高-1 链式撤销：先撤更晚的那条，撤完不留重复挂载、计数不漂', async () => {
   const db = freshDb();
   const a = addEntity(db, 'Alpha Watch');
   const b = addEntity(db, 'alpha-watch');
@@ -127,7 +127,7 @@ test('高-1 链式撤销：先撤更晚的那条，撤完不留重复挂载、�
   db.close();
 });
 
-test('高-2 evidence 快照进事务：实搬条数与快照不符时整步回滚', () => {
+test('高-2 evidence 快照进事务：实搬条数与快照不符时整步回滚', async () => {
   const db = freshDb();
   const a = addEntity(db, 'Delta One');
   const b = addEntity(db, 'delta-one');
@@ -163,7 +163,7 @@ test('高-2 evidence 快照进事务：实搬条数与快照不符时整步回�
   db.close();
 });
 
-test('高-3 数字间分隔符保护：v1.2 不再被折成 v12 合掉，只报 version', () => {
+test('高-3 数字间分隔符保护：v1.2 不再被折成 v12 合掉，只报 version', async () => {
   assert.equal(foldName('v1.2'), 'v1.2', '数字之间的点号要留着');
   assert.equal(foldName('majsoul-watch'), 'majsoulwatch', '字母之间的连字符照旧折叠');
   assert.equal(cleanName('v1.2'), false, '版本名不进自动合');
@@ -185,7 +185,7 @@ test('高-3 数字间分隔符保护：v1.2 不再被折成 v12 合掉，只报 
   db.close();
 });
 
-test('中-4 stale plan：src/dst 已不是 active 时跳过并计数，不硬合', () => {
+test('中-4 stale plan：src/dst 已不是 active 时跳过并计数，不硬合', async () => {
   const db = freshDb();
   const a = addEntity(db, 'Echo One');
   const b = addEntity(db, 'echo-one');
@@ -222,7 +222,7 @@ test('中-4 stale plan：src/dst 已不是 active 时跳过并计数，不硬合
   db2.close();
 });
 
-test('中-5 撤销读写在同一个事务：undone_at 条件更新失手就回滚报 already_undone', () => {
+test('中-5 撤销读写在同一个事务：undone_at 条件更新失手就回滚报 already_undone', async () => {
   const db = freshDb();
   const a = addEntity(db, 'Golf One');
   const b = addEntity(db, 'golf-one');
@@ -251,7 +251,7 @@ test('中-5 撤销读写在同一个事务：undone_at 条件更新失手就回�
   db.close();
 });
 
-test('中-6 撤销回执报真实条数：已经不在 dst 上的行算 skipped', () => {
+test('中-6 撤销回执报真实条数：已经不在 dst 上的行算 skipped', async () => {
   const db = freshDb();
   const a = addEntity(db, 'Hotel One');
   const b = addEntity(db, 'hotel-one');
@@ -279,7 +279,7 @@ test('中-6 撤销回执报真实条数：已经不在 dst 上的行算 skipped'
   db.close();
 });
 
-test('中-11 surface_cross 必须双向成立：单链不传递，双向才合', () => {
+test('中-11 surface_cross 必须双向成立：单链不传递，双向才合', async () => {
   const db = freshDb();
   const x = addEntity(db, 'Kilo');
   const y = addEntity(db, 'Lima');
@@ -362,7 +362,7 @@ function personPlan() {
   }];
 }
 
-test('P0-1 撤回只撤本步差量：dst 原有挂载不丢、合后被删的挂载不复活', () => {
+test('P0-1 撤回只撤本步差量：dst 原有挂载不丢、合后被删的挂载不复活', async () => {
   const db = freshDb();
   const a = addEntity(db, 'India One');
   const b = addEntity(db, 'india-one');
@@ -401,7 +401,7 @@ test('P0-1 撤回只撤本步差量：dst 原有挂载不丢、合后被删的�
   db2.close();
 });
 
-test('P0-2 撤回只还原合并动过的列：人工编辑保留；坏 evidence 拒撤不记已撤', () => {
+test('P0-2 撤回只还原合并动过的列：人工编辑保留；坏 evidence 拒撤不记已撤', async () => {
   const db = freshPersonDb();
   seedPersonPair(db);
   applyEntityTidy(db, { plan: personPlan(), runId: 'p02' });
@@ -430,7 +430,7 @@ test('P0-2 撤回只还原合并动过的列：人工编辑保留；坏 evidence
   db2.close();
 });
 
-test('P0-5 人物跨 scope 同名只报不合，同域证据才自动合（事务内复核）', () => {
+test('P0-5 人物跨 scope 同名只报不合，同域证据才自动合（事务内复核）', async () => {
   const db = freshPersonDb();
   const ent = db.prepare('INSERT INTO entities(id,norm,display,etype,mem_count) VALUES (?,?,?,?,?)');
   ent.run(11, 'ab-c', 'ab-c', 'person', 1);

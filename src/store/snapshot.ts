@@ -11,7 +11,7 @@ import type { SnapshotSource, StoreState } from './types.js';
 
 /** 活跃条目 id -> 向量视图（subarray，只读；别在外面改它）。 */
 export function vecIndexOf(state: StoreState): Map<string, Float32Array> {
-  const all = state.vecDb!.viewAll();
+  const all = state.vecIndex;
   const out: Map<string, Float32Array> = new Map();
   for (const m of state.metas) {
     if (!isActive(m)) continue;

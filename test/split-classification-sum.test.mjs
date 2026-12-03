@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { splitBreakdownOf, splitClassificationSum } from '../lib/pipeline-split.js';
 
-test('对账：493 = 104 + 294 + 85 + 10，不可拆算在回队里不重复计', () => {
+test('对账：493 = 104 + 294 + 85 + 10，不可拆算在回队里不重复计', async () => {
   // 固定夹具：直接按那轮日志的四个分类数构造 stats
   const stats = {
     scanned: 493,
@@ -48,7 +48,7 @@ test('对账：493 = 104 + 294 + 85 + 10，不可拆算在回队里不重复计'
   assert.notEqual(splitClassificationSum(b), doubleCounted);
 });
 
-test('对账：少了 inflateDead 就不等于条数（分类必须逐项加全）', () => {
+test('对账：少了 inflateDead 就不等于条数（分类必须逐项加全）', async () => {
   const b = {
     succeeded: 1, dedupedOnly: 0, skipped: 0, pendingAfter: 0,
     versionMismatch: 0, coverageBlocked: 0, unavoidable: 0, inflateDead: 1, precheckDead: 0,
@@ -56,7 +56,7 @@ test('对账：少了 inflateDead 就不等于条数（分类必须逐项加全�
   assert.equal(splitClassificationSum(b), 2);
 });
 
-test('对账：预检跳过按实际 status 落类（pending 进回队，dead 单列 precheckDead）', () => {
+test('对账：预检跳过按实际 status 落类（pending 进回队，dead 单列 precheckDead）', async () => {
   // 预检不计 attempts 之后正常落 pending：回队 +1，precheckDead 保持 0，合计仍等于条数。
   const ok = {
     succeeded: 0, dedupedOnly: 0, skipped: 0, pendingAfter: 1,

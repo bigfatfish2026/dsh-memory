@@ -51,15 +51,15 @@ type PrepareBox = { ok: true; box: unknown } | { ok: false; error: unknown };
 /** ChannelPool 的注入面：各通道自己给，池不认识任何业务。 */
 export interface ChannelPoolOptions {
   channel?: string;
-  claim?: (limit: number, exclude: number[]) => PoolRow[];
-  prepare?: (row: PoolRow, index: number) => unknown;
-  commit?: (row: PoolRow, box: unknown, index: number) => PoolOutcome;
-  release?: (row: PoolRow, err: unknown, index: number) => PoolOutcome;
+  claim?: (limit: number, exclude: number[]) => PoolRow[] | Promise<PoolRow[]>;
+  prepare?: (row: PoolRow, index: number) => unknown | Promise<unknown>;
+  commit?: (row: PoolRow, box: unknown, index: number) => PoolOutcome | Promise<PoolOutcome>;
+  release?: (row: PoolRow, err: unknown, index: number) => PoolOutcome | Promise<PoolOutcome>;
   onLanded?: ((row: PoolRow, box: unknown, out: unknown, index: number, ms: number) => void) | null;
   concurrency?: number | (() => number);
   writeLock?: WriteLock | null;
-  reap?: (() => void) | null;
-  remaining?: (() => number) | null;
+  reap?: (() => void | Promise<void>) | null;
+  remaining?: (() => number | Promise<number>) | null;
   log?: (line: string) => void;
   idleMs?: number;
   stopWhenEmpty?: boolean;
@@ -139,13 +139,13 @@ export function createWriteLock(): WriteLock {
 export class ChannelPool {
   #channel: string | undefined;
 
-  #claim: ((limit: number, exclude: number[]) => PoolRow[]) | undefined;
+  #claim: ((limit: number, exclude: number[]) => PoolRow[] | Promise<PoolRow[]>) | undefined;
 
-  #prepare: ((row: PoolRow, index: number) => unknown) | undefined;
+  #prepare: ((row: PoolRow, index: number) => unknown | Promise<unknown>) | undefined;
 
-  #commit: ((row: PoolRow, box: unknown, index: number) => PoolOutcome) | undefined;
+  #commit: ((row: PoolRow, box: unknown, index: number) => PoolOutcome | Promise<PoolOutcome>) | undefined;
 
-  #release: ((row: PoolRow, err: unknown, index: number) => PoolOutcome) | undefined;
+  #release: ((row: PoolRow, err: unknown, index: number) => PoolOutcome | Promise<PoolOutcome>) | undefined;
 
   #onLanded: ((row: PoolRow, box: unknown, out: unknown, index: number, ms: number) => void) | null | undefined;
 
@@ -153,9 +153,9 @@ export class ChannelPool {
 
   #writeLock: WriteLock | null | undefined;
 
-  #reap: (() => void) | null | undefined;
+  #reap: (() => void | Promise<void>) | null | undefined;
 
-  #remaining: (() => number) | null | undefined;
+  #remaining: (() => number | Promise<number>) | null | undefined;
 
   #log: (line: string) => void;
 
@@ -275,7 +275,7 @@ export class ChannelPool {
       const got = boxes[i] as PrepareBox;
       const ms = Math.max(0, Date.now() - (startedAt[i] || Date.now()));
       let out: PoolOutcome;
-      const apply = () => (got.ok ? this.#commit!(rows[i], got.box, i) : this.#release!(rows[i], got.error, i));
+      const apply = async () => (got.ok ? this.#commit!(rows[i], got.box, i) : this.#release!(rows[i], got.error, i));
       try {
         out = this.#writeLock ? await this.#writeLock(apply) : await apply();
         // 2026-11-24（t-mwuaarcz-ere0）：commit 返回 {failed} 是「业务没落成」（本次 run 只用来记数——
@@ -289,7 +289,7 @@ export class ChannelPool {
         state.failed += 1;
         // commit 抛错也算这条失败：交给 release 记一次 attempts，池不许因此停掉
         try {
-          const rel = () => this.#release!(rows[i], error, i);
+          const rel = async () => this.#release!(rows[i], error, i);
           if (this.#writeLock) await this.#writeLock(rel);
           else await rel();
         } catch (releaseError) {
@@ -318,7 +318,7 @@ export class ChannelPool {
     state.startedAt = Date.now();
     while (!state.stopped) {
       if (this.#reap) {
-        try { this.#reap(); } catch (error) {
+        try { await this.#reap(); } catch (error) {
           state.errors += 1;
           this.#log(`[pool:${this.#channel}] 租约回收失败：${String((error && (error as { message?: unknown }).message) || error)}`);
         }
@@ -326,7 +326,7 @@ export class ChannelPool {
       const conc = this.#concOf();
       let rows: PoolRow[] = [];
       try {
-        rows = this.#claim!(conc, [...this.#triedThisRound]) || [];
+        rows = (await this.#claim!(conc, [...this.#triedThisRound])) || [];
       } catch (error) {
         state.errors += 1;
         rows = [];
@@ -346,7 +346,7 @@ export class ChannelPool {
       for (const row of rows) if (row && row.id !== undefined) this.#triedThisRound.add(Number(row.id));
       state.running += rows.length;
       if (state.running > state.peakRunning) state.peakRunning = state.running;
-      const left = typeof this.#remaining === 'function' ? Number(this.#remaining()) || 0 : 0;
+      const left = typeof this.#remaining === 'function' ? Number(await this.#remaining()) || 0 : 0;
       this.#log(`[pool:${this.#channel}] 领 ${rows.length} 条 剩 ${left} 条 并发 ${Math.min(conc, rows.length)}`);
       await this.#runBatch(rows, conc);
     }

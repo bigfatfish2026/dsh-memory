@@ -22,9 +22,12 @@ import { runEntityQueueOnce } from '../lib/entity-worker.js';
 import { normalizeEntity } from '../lib/shared/entity-normalize.js';
 import { RELATION_DDL } from '../scripts/apply-person-schema.mjs';
 import {
+
   RELATION_KINDS, recordRelation, liveRelationsOf, whoisRelationsOf, scanRelationSuspects, formatRelationEdge,
   formatRelationForViewer, sliceRelationLines, WHOIS_RELATION_LIMIT,
 } from '../lib/person-relation.js';
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
 
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 const norm = (s) => normalizeEntity(String(s)).norm;
@@ -82,7 +85,7 @@ function seedPeople(db) {
   pl.run(4668, 'little-witch', norm('安娜'), '安娜', 'speaker', 0.8);
 }
 
-test('recordRelation：幂等、dst_label、字典校验、角色端点拦截（plays 例外）', () => {
+test('recordRelation：幂等、dst_label、字典校验、角色端点拦截（plays 例外）', async () => {
   const db = makeDb();
   seedPeople(db);
   db.prepare("INSERT INTO memories(id,text,ts,status) VALUES('m_1','“主人”身份只按 Julia 的 openid 认定','2026-11-25T00:00:00Z','active')").run();
@@ -129,7 +132,7 @@ test('recordRelation：幂等、dst_label、字典校验、角色端点拦截（
   db.close();
 });
 
-test('whois 关系行前缀：与 <对方 display>，不再一律写「与鱼鱼」', () => {
+test('whois 关系行前缀：与 <对方 display>，不再一律写「与鱼鱼」', async () => {
   const db = makeDb();
   seedPeople(db);
   db.prepare("INSERT INTO entities(id,norm,display,etype,mem_count) VALUES(141,?, 'Jellyfish也是鱼', 'person', 2)").run(norm('Jellyfish也是鱼'));
@@ -153,7 +156,7 @@ test('whois 关系行前缀：与 <对方 display>，不再一律写「与鱼鱼
   db.close();
 });
 
-test('evidence 首项校验：含 kind 关键词的原句提到首位；缺原句落 pending 且显示待核', () => {
+test('evidence 首项校验：含 kind 关键词的原句提到首位；缺原句落 pending 且显示待核', async () => {
   const db = makeDb();
   seedPeople(db);
   const mem = db.prepare('INSERT INTO memories(id,text,ts,status) VALUES(?,?,?,?)');
@@ -178,7 +181,7 @@ test('evidence 首项校验：含 kind 关键词的原句提到首位；缺原�
   db.close();
 });
 
-test('gm-of：dst 只有团名也显示成团；whois 关系段不含 attitude', () => {
+test('gm-of：dst 只有团名也显示成团；whois 关系段不含 attitude', async () => {
   const db = makeDb();
   seedPeople(db);
   db.prepare("INSERT INTO memories(id,text,ts,status) VALUES('m_gm','Anri 在 SBI 语料中主持多个团，至少包括《天空邮局》','2026-11-22T00:00:00Z','active')").run();
@@ -201,7 +204,7 @@ test('gm-of：dst 只有团名也显示成团；whois 关系段不含 attitude',
   db.close();
 });
 
-test('whois 关系段截断：最多 5 条，其余折成剩余条数', () => {
+test('whois 关系段截断：最多 5 条，其余折成剩余条数', async () => {
   const lines = Array.from({ length: 7 }, (_, i) => `与 P${i}：同团玩家↔ @ c:x [derived]`);
   const { shown, remaining } = sliceRelationLines(lines);
   assert.equal(shown.length, WHOIS_RELATION_LIMIT);
@@ -211,7 +214,7 @@ test('whois 关系段截断：最多 5 条，其余折成剩余条数', () => {
   assert.equal(sliceRelationLines(lines.slice(0, 3)).remaining, 0, '不足上限不报剩余');
 });
 
-test('夜间待审：活边端点是角色 / person 实体只在角色名集合，各报一类', () => {
+test('夜间待审：活边端点是角色 / person 实体只在角色名集合，各报一类', async () => {
   const db = makeDb();
   seedPeople(db);
   // 安娜是角色（person_plays.role_norm），把它建成 person 实体 → role_person_entity
@@ -228,7 +231,7 @@ test('夜间待审：活边端点是角色 / person 实体只在角色名集合�
   db.close();
 });
 
-test('合并事务搬关系边：src、dst 两列都改指，撞 uq_rel_live 时合并，undo 搬回', () => {
+test('合并事务搬关系边：src、dst 两列都改指，撞 uq_rel_live 时合并，undo 搬回', async () => {
   const db = makeDb();
   const ent = db.prepare('INSERT INTO entities(id,norm,display,etype,mem_count) VALUES(?,?,?,?,?)');
   ent.run(1, 'anri', 'Anri', 'person', 5);
@@ -283,7 +286,7 @@ CREATE TABLE entity_issue (
   PRIMARY KEY (memory_id, entity_norm, reason)) WITHOUT ROWID;
 INSERT INTO meta(key, value) VALUES ('dim', '4'), ('person_schema_version', '2');`;
 
-function makeStore() {
+async function makeStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-rel-queue-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -318,7 +321,7 @@ function makeStore() {
       coarseMaxWords: 4000, coarseBudgetMs: 3, logFile: path.join(dir, 'entity.log'),
     },
   };
-  return { store: createStore(cfg), cfg, dir, dbPath };
+  return { store: await readyStore(cfg), cfg, dir, dbPath };
 }
 
 function fakeLlm(reply) {
@@ -337,7 +340,7 @@ function q(dbPath, sql, ...params) {
 }
 
 test('抽取拦截：角色关系不产 person 实体、不产边；真人关系照产实体与边', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const mem = await store.save('2026-11-28 安奇是安娜的猫姐姐', ['trpg'], 'agent', { type: 'world', scope: 'c:little-witch' });
   await store.flushEntityQueue();
   await runEntityQueueOnce({

@@ -15,7 +15,7 @@ const B = { id: 'm_b', type: 'world', text: '树莓派温度 46 度', ts: '2026-
 const C = { id: 'm_c', type: 'world', text: '风扇 3000 转', ts: '2026-10-01', entities: ['树莓派'] };
 const D = { id: 'm_d', type: 'world', text: '风扇 3200 转', ts: '2026-10-05', entities: ['树莓派'] };
 
-test('分组 prompt：items 按 group 输出，并写明不许跨组', () => {
+test('分组 prompt：items 按 group 输出，并写明不许跨组', async () => {
   const p = buildMergePrompt({ items: [A, B, C, D], groups: [[A, B], [C, D]], clusterId: 'p1' });
   assert.match(p, /"group":1/);
   assert.match(p, /"group":2/);
@@ -23,14 +23,14 @@ test('分组 prompt：items 按 group 输出，并写明不许跨组', () => {
   assert.ok(p.includes('m_a') && p.includes('m_d'));
 });
 
-test('单批 prompt 不变：groups 为空时没有 group 字段与合批提示', () => {
+test('单批 prompt 不变：groups 为空时没有 group 字段与合批提示', async () => {
   const p = buildMergePrompt({ items: [A, B], clusterId: 'p1' });
   assert.ok(!p.includes('"group"'), '单批不许出现 group 字段');
   assert.ok(!p.includes('不许跨组合并'));
   assert.ok(p.includes('m_a') && p.includes('m_b'));
 });
 
-test('groupOpsOf：组内 op 归组、跨组 op 作废、缺组不补空桶', () => {
+test('groupOpsOf：组内 op 归组、跨组 op 作废、缺组不补空桶', async () => {
   const groups = [[{ id: 'm_a' }, { id: 'm_b' }], [{ id: 'm_c' }, { id: 'm_d' }]];
   const ok1 = { op: 'merge', ids: ['m_a', 'm_b'] };
   const ok2 = { op: 'update', ids: ['m_c'] };
@@ -43,7 +43,7 @@ test('groupOpsOf：组内 op 归组、跨组 op 作废、缺组不补空桶', ()
   assert.deepEqual(bad.map((o) => o.ids.join('+')), ['m_b+m_c', 'm_x']);
 });
 
-test('groupOpsOf：全组没给 op 时返回空桶表，调用方按组降级', () => {
+test('groupOpsOf：全组没给 op 时返回空桶表，调用方按组降级', async () => {
   const groups = [[{ id: 'm_a' }, { id: 'm_b' }], [{ id: 'm_c' }, { id: 'm_d' }]];
   const { byGroup, cross } = groupOpsOf([], groups);
   assert.equal(byGroup.size, 0);

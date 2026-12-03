@@ -49,7 +49,7 @@ function op(over = {}) {
   };
 }
 
-test('代码块包裹的 JSON 能解析出 op', () => {
+test('代码块包裹的 JSON 能解析出 op', async () => {
   const raw = '```json\n{"ops":[{"op":"create","text":"结论","evidence":["a","b"],"confidence":0.8}]}\n```';
   const { ops, parseError } = parseObservationOps(raw);
   assert.equal(parseError, undefined);
@@ -57,21 +57,21 @@ test('代码块包裹的 JSON 能解析出 op', () => {
   assert.deepEqual(ops[0], { op: 'create', text: '结论', evidence: ['a', 'b'], confidence: 0.8 });
 });
 
-test('坏 JSON 返回 parseError，不抛', () => {
+test('坏 JSON 返回 parseError，不抛', async () => {
   assert.doesNotThrow(() => parseObservationOps('模型只写了半句话'));
   const out = parseObservationOps('模型只写了半句话');
   assert.deepEqual(out.ops, []);
   assert.match(out.parseError, /^JSON_PARSE_FAILED$/);
 });
 
-test('空输出与空 ops 都正常返回', () => {
+test('空输出与空 ops 都正常返回', async () => {
   assert.equal(parseObservationOps('   ').parseError, 'EMPTY_OUTPUT');
   const empty = parseObservationOps('{"ops":[]}');
   assert.deepEqual(empty.ops, []);
   assert.equal(empty.parseError, undefined);
 });
 
-test('单条字段类型不对只丢该条，后面的照收', () => {
+test('单条字段类型不对只丢该条，后面的照收', async () => {
   const raw = '{"ops":[{"op":"create","text":42,"evidence":["a","b"]},{"op":"create","text":"正常","evidence":["a","b"]}]}';
   const { ops, parseError } = parseObservationOps(raw);
   assert.equal(parseError, undefined);
@@ -79,7 +79,7 @@ test('单条字段类型不对只丢该条，后面的照收', () => {
   assert.equal(ops[0].text, '正常');
 });
 
-test('正常 create 通过（两条独立来源）', () => {
+test('正常 create 通过（两条独立来源）', async () => {
   const { accepted, rejected } = validateObservationOps([op()], ctx());
   assert.equal(rejected.length, 0);
   assert.equal(accepted.length, 1);
@@ -87,13 +87,13 @@ test('正常 create 通过（两条独立来源）', () => {
   assert.deepEqual(accepted[0].evidence, ['a', 'b']);
 });
 
-test('证据不足 2 条被拒', () => {
+test('证据不足 2 条被拒', async () => {
   const { accepted, rejected } = validateObservationOps([op({ evidence: ['a'] })], ctx());
   assert.equal(accepted.length, 0);
   assert.equal(rejected[0].reason, 'INSUFFICIENT_INDEPENDENT');
 });
 
-test('同一来源根下的两条证据只算一票，被拒', () => {
+test('同一来源根下的两条证据只算一票，被拒', async () => {
   const roots = rootsMap({
     a: { roots: ['r1'], uncertain: false },
     a2: { roots: ['r1'], uncertain: false },
@@ -106,7 +106,7 @@ test('同一来源根下的两条证据只算一票，被拒', () => {
   assert.equal(rejected[0].reason, 'INSUFFICIENT_INDEPENDENT');
 });
 
-test('uncertain 来源不计票，被拒', () => {
+test('uncertain 来源不计票，被拒', async () => {
   const roots = rootsMap({
     a: { roots: ['r1'], uncertain: false },
     c: { roots: ['r9'], uncertain: true },
@@ -119,7 +119,7 @@ test('uncertain 来源不计票，被拒', () => {
   assert.equal(rejected[0].reason, 'INSUFFICIENT_INDEPENDENT');
 });
 
-test('不在输入里的证据 id 被拒（防模型编造）', () => {
+test('不在输入里的证据 id 被拒（防模型编造）', async () => {
   const { accepted, rejected } = validateObservationOps(
     [op({ evidence: ['a', 'zzz'] })],
     ctx(),
@@ -128,14 +128,14 @@ test('不在输入里的证据 id 被拒（防模型编造）', () => {
   assert.equal(rejected[0].reason, 'EVIDENCE_NOT_IN_INPUT');
 });
 
-test('evidence 非数组 / 空数组被拒', () => {
+test('evidence 非数组 / 空数组被拒', async () => {
   const missing = validateObservationOps([op({ evidence: undefined })], ctx());
   assert.equal(missing.rejected[0].reason, 'EVIDENCE_EMPTY');
   const empty = validateObservationOps([op({ evidence: [] })], ctx());
   assert.equal(empty.rejected[0].reason, 'EVIDENCE_EMPTY');
 });
 
-test('update 目标不在已有观察里被拒', () => {
+test('update 目标不在已有观察里被拒', async () => {
   const { accepted, rejected } = validateObservationOps(
     [op({ op: 'update', replaces: 'nope' })],
     ctx({ existingObservationIds: ['obs1'] }),
@@ -144,7 +144,7 @@ test('update 目标不在已有观察里被拒', () => {
   assert.equal(rejected[0].reason, 'UNKNOWN_OBSERVATION');
 });
 
-test('update 目标存在且来源够 2 条时通过，replaces 保留', () => {
+test('update 目标存在且来源够 2 条时通过，replaces 保留', async () => {
   const { accepted, rejected } = validateObservationOps(
     [op({ op: 'update', text: '修订后的结论。', replaces: 'obs1' })],
     ctx({ existingObservationIds: ['obs1'] }),
@@ -154,7 +154,7 @@ test('update 目标存在且来源够 2 条时通过，replaces 保留', () => {
   assert.equal(accepted[0].replaces, 'obs1');
 });
 
-test('create 与已有活观察正文完全重复被拒', () => {
+test('create 与已有活观察正文完全重复被拒', async () => {
   const text = '这个实体每次整理都会重算观察。';
   const { accepted, rejected } = validateObservationOps(
     [op({ text })],
@@ -167,7 +167,7 @@ test('create 与已有活观察正文完全重复被拒', () => {
   assert.equal(rejected[0].reason, 'DUPLICATE_OBSERVATION');
 });
 
-test('同批两条相同 create 只留第一条', () => {
+test('同批两条相同 create 只留第一条', async () => {
   const text = '同一批里不要重复写同一条观察。';
   const { accepted, rejected } = validateObservationOps(
     [op({ text }), op({ text })],
@@ -179,7 +179,7 @@ test('同批两条相同 create 只留第一条', () => {
   assert.equal(rejected[0].reason, 'DUPLICATE_IN_BATCH');
 });
 
-test('超长 text 直接拒，不截断', () => {
+test('超长 text 直接拒，不截断', async () => {
   const text = '长'.repeat(21);
   const { accepted, rejected } = validateObservationOps(
     [op({ text })],
@@ -190,14 +190,14 @@ test('超长 text 直接拒，不截断', () => {
   assert.equal(rejected[0].text, text.slice(0, 80));
 });
 
-test('空 text 与 archive 动作都被拒', () => {
+test('空 text 与 archive 动作都被拒', async () => {
   const empty = validateObservationOps([op({ text: '   ' })], ctx());
   assert.equal(empty.rejected[0].reason, 'TEXT_EMPTY');
   const archive = validateObservationOps([op({ op: 'archive' })], ctx());
   assert.equal(archive.rejected[0].reason, 'OP_NOT_ALLOWED');
 });
 
-test('user message 按来源根分组、超长截断、列出已有观察', () => {
+test('user message 按来源根分组、超长截断、列出已有观察', async () => {
   const message = buildObservationUserMessage({
     entity: '树莓派',
     evidences: [
@@ -225,7 +225,7 @@ test('user message 按来源根分组、超长截断、列出已有观察', () =
   assert.match(message, /observation id=obs1 \| status=pending_review \| conf=0.8 \| 证据=a,b \| 旧观察正文/);
 });
 
-test('复核模式在消息末尾追加复核约束，普通 create 模式不带', () => {
+test('复核模式在消息末尾追加复核约束，普通 create 模式不带', async () => {
   const input = {
     entity: '树莓派',
     evidences: [
@@ -249,7 +249,7 @@ test('复核模式在消息末尾追加复核约束，普通 create 模式不带
   );
 });
 
-test('提示词：evidence 只填候选证据 ID，同源切片不够，空结论固定 JSON', () => {
+test('提示词：evidence 只填候选证据 ID，同源切片不够，空结论固定 JSON', async () => {
   assert.match(OBSERVATION_SYSTEM, /evidence 只复制本轮「候选证据」栏方括号里的 ID/);
   assert.match(OBSERVATION_SYSTEM, /来源根和已有观察 ID 不填进 evidence/);
   assert.match(OBSERVATION_SYSTEM, /同一原条的多个切片不足以单独生成观察/);

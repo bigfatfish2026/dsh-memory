@@ -14,7 +14,7 @@
  *   source_id 为空表示「没有原条可归档」（consolidate / memory_merge 这类 add 候选），
  *   消费端会直接用 payload.text 拆，拆完不归档任何条目。
  */
-import type { DatabaseSync } from 'node:sqlite';
+import type { BackendTarget } from './store/backend-target.js';
 import { sha1Hex } from './fingerprint.js';
 import { enqueue } from './ingest-index.js';
 import type { Row } from './store/types.js';
@@ -70,7 +70,7 @@ export function splitQueueKey({ sourceId = '', text = '' }: { sourceId?: string;
  * @param {number} [item.now]
  * @returns {{key:string, row:object|null}|null} 入队成功返回 key；没有库 / 入队抛错返回 null
  */
-export function enqueueSplitItem(db: DatabaseSync | null, item: SplitQueueItem = {}): SplitQueueResult | null {
+export async function enqueueSplitItem(db: BackendTarget | null, item: SplitQueueItem = {}): Promise<SplitQueueResult | null> {
   const text = String(item.text ?? '');
   const sourceId = String(item.sourceId ?? '').trim();
   const log = typeof item.log === 'function' ? item.log : null;
@@ -96,7 +96,7 @@ export function enqueueSplitItem(db: DatabaseSync | null, item: SplitQueueItem =
     scope: String(item.scope || ''),
   };
   try {
-    const row = enqueue(db, SPLIT_KIND, key, payload, {
+    const row = await enqueue(db, SPLIT_KIND, key, payload, {
       now: Number(item.now) || Date.now(),
       dryRun: Boolean(item.dryRun),
       log,

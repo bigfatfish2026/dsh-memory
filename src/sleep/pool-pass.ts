@@ -23,7 +23,7 @@ import { runObservationPass } from './observation-pass.js';
 import type { ObservationPassOutcome, ObservationPassStore } from './observation-pass.js';
 import type { AskObservationResult } from './model-calls.js';
 import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from '../store/sqlite-backend.js';
+import { backendTarget } from '../store/backend-target.js';
 import type { ChannelPoolOptions } from '../pool.js';
 import type { ConcurrencyPick } from '../concurrency.js';
 import type { SleepCfg, SleepCtx, SleepStore } from './env.js';
@@ -125,16 +125,17 @@ export function createPoolPass(env: PoolPassEnv) {
 pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 0 }: { dryRun?: boolean; sinceHours?: number } = {}): Promise<Record<string, unknown>> {
   if (!env.scheduler.beginPass()) return { skipped: 'busy' };
   const started = Date.now();
+  const target = store.backend ?? backendTarget(store.db());
   const db = store.db();
   // 「拒绝」以 discards 真实落账为准：开头/收尾各数一次，差值就是本轮新增。
   // 提案打回（applied.rejected）另列，别再把两个口径写成同一个数。
-  const discardsBefore = discardCountOf(db);
+  const discardsBefore = await discardCountOf(target);
   try {
     const st = stateStore.load();
     const since = sinceHours > 0
       ? Date.now() - sinceHours * 3600000
       : Number(st.lastSleepAt) || Date.now() - 24 * 3600000;
-    if (!hasIngestTables(db)) {
+    if (!(await hasIngestTables(target))) {
       log(cfg, '[pool] 库里缺 ingest_files/pending_ops，pool 模式回退 legacy 路径');
       return await legacySleepPass({ dryRun, sinceHours });
     }
@@ -159,7 +160,7 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
     if (curatePickV.adaptive) log(cfg, formatStageAdaptiveLog('curate', curatePickV));
 
     // ① 规划：只入队，不消费
-    const planned = planPoolQueues(db, { dryRun, lastSleepAt: since });
+    const planned = await planPoolQueues(target, { dryRun, lastSleepAt: since });
     log(
       cfg,
       `[pool] 规划 文件 ${planned.files}（入队 ${planned.ingest}） 合并批 ${planned.batches}（入队 ${planned.merge}，缓存跳过 ${planned.cached}）` +
@@ -180,12 +181,13 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
     let backup = '';
     // 计数口径跟各池领活一致（2026-12-01 F5）：curate 通道里 merge_batch 与 split_item 是两条
     // 独立的线，remaining 只数自己的 kind，别把对方算成「还有活」导致池空转。
-    const left = {
-      ingest: channelStats(db, 'ingest'),
-      curate: channelStats(db, 'curate', { kinds: kindsOfPool('merge') }),
-      split: channelStats(db, 'curate', { kinds: ['split_item'] }),
-      compact: channelStats(db, 'compact'),
-    };
+    const [ingestLeft, curateLeft, splitLeft, compactLeft] = await Promise.all([
+      channelStats(target, 'ingest'),
+      channelStats(target, 'curate', { kinds: kindsOfPool('merge') }),
+      channelStats(target, 'curate', { kinds: ['split_item'] }),
+      channelStats(target, 'compact'),
+    ]);
+    const left = { ingest: ingestLeft, curate: curateLeft, split: splitLeft, compact: compactLeft };
     const hasWork = (left.ingest.pending || 0) + (left.curate.pending || 0)
       + (left.split.pending || 0) + (left.compact.pending || 0) > 0;
     if (!dryRun && hasWork) backup = await snapshot(cfg, store);
@@ -199,13 +201,13 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
       concurrency: concOf(ingestPick),
       writeLock,
       log: poolLog,
-      claim: (n: number, exclude: number[]) => claimChannelOps(db, 'ingest', n, { leaseMs: LEASE_MS, exclude }) as unknown as PoolRowLike[],
-      reap: () => reapChannelOps(db, { leaseMs: LEASE_MS, channel: 'ingest' }),
-      remaining: () => channelStats(db, 'ingest').pending,
+      claim: async (n: number, exclude: number[]) => await claimChannelOps(target, 'ingest', n, { leaseMs: LEASE_MS, exclude }) as unknown as PoolRowLike[],
+      reap: () => reapChannelOps(target, { leaseMs: LEASE_MS, channel: 'ingest' }),
+      remaining: async () => (await channelStats(target, 'ingest')).pending,
       prepare: (op: PoolRowLike) => prepareOneFile(String(op.payload?.path || op.dedupeKey || '')),
       commit: async (op: PoolRowLike, prepared: unknown) => {
         const one = await commitOneFile(prepared as PreparedFile, { dryRun });
-        markOp(db, op.id, 'done', null, { dryRun, log: poolLog });
+        await markOp(target, op.id, 'done', null, { dryRun, log: poolLog });
         ingestStats.processed += 1;
         ingestStats.done += 1;
         ingestStats.events += Number(one.events) || 0;
@@ -214,15 +216,15 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
         mergeInto(total, one);
         return { one };
       },
-      release: (op: PoolRowLike, error: unknown) => {
+      release: async (op: PoolRowLike, error: unknown) => {
         const path0 = String(op.payload?.path || op.dedupeKey || '');
         if (!path0) {
-          markOp(db, op.id, 'dead', 'payload 缺 path', { dryRun, log: poolLog });
+          await markOp(target, op.id, 'dead', 'payload 缺 path', { dryRun, log: poolLog });
           ingestStats.dead += 1;
           return { dead: true };
         }
         // failFile 自己会把这个 ingest_file 账 attempts+1、dead 或回 pending，别再补一刀
-        const f = failFile(db, path0, error, { dryRun, log: poolLog });
+        const f = await failFile(target, path0, error, { dryRun, log: poolLog });
         ingestStats.failed += 1;
         if (f.status === 'dead') { ingestStats.dead += 1; return { dead: true }; }
         ingestStats.queued += 1;
@@ -241,9 +243,9 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
       concurrency: concOf(curatePickV),
       writeLock,
       log: poolLog,
-      claim: (n: number, exclude: number[]) => claimChannelOps(db, 'curate', n, { leaseMs: LEASE_MS, kinds: kindsOfPool('merge'), exclude }) as unknown as PoolRowLike[],
-      reap: () => reapChannelOps(db, { leaseMs: LEASE_MS, channel: 'curate' }),
-      remaining: () => channelStats(db, 'curate', { kinds: kindsOfPool('merge') }).pending,
+      claim: async (n: number, exclude: number[]) => await claimChannelOps(target, 'curate', n, { leaseMs: LEASE_MS, kinds: kindsOfPool('merge'), exclude }) as unknown as PoolRowLike[],
+      reap: () => reapChannelOps(target, { leaseMs: LEASE_MS, channel: 'curate' }),
+      remaining: async () => (await channelStats(target, 'curate', { kinds: kindsOfPool('merge') })).pending,
       prepare: prepareMergeBatchOp,
       commit: async (op: PoolRowLike, box: unknown) => {
         const out: MergeCommitResult = await commitMergeBatchOp(op as unknown as DueOp, box as MergeBox);
@@ -266,8 +268,8 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
         else if (out?.retried) curateStats.retried += 1;
         return out;
       },
-      release: (op: PoolRowLike, error: unknown) => {
-        markOp(db, op.id, 'pending', shortErr(error), { log: poolLog });
+      release: async (op: PoolRowLike, error: unknown) => {
+        await markOp(target, op.id, 'pending', shortErr(error), { log: poolLog });
         curateStats.failed += 1;
         return { failed: true };
       },
@@ -366,7 +368,7 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
     // 收尾：cache 轮转归 compact（纯本地，0 次 LLM），并写一条 curate_run 让 channelStats 能报 llm/local
     try {
       const nowTs = Date.now();
-      backendOf(db).queues.insertCompactRun({
+      await target.queues.insertCompactRun({
         runId: `c_${nowTs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         budget: JSON.stringify({ llm_calls: compactStats.llm, local_ops: compactStats.local, ops: compactStats.ops }),
         owner: sleepOwner, now: nowTs,
@@ -456,7 +458,7 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
       // 没变就不动 lastSleepAt（它是入库水位）：说清楚是「故意不写」，不是没写。
       log(cfg, '[sleep] state 未动（本轮 0 条变更，lastSleepAt 水位不推进）');
     }
-    const discardsAdded = Math.max(0, discardCountOf(db) - discardsBefore);
+    const discardsAdded = Math.max(0, await discardCountOf(target) - discardsBefore);
     const org = {
       calls: curateStats.batches,
       clusters: planned.batches,

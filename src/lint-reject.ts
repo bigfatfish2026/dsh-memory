@@ -55,7 +55,7 @@ function dedupeViolations(violations: unknown): LintViolation[] {
  * @param {{action?:string, sourceId?:string, log?:(line:string)=>void}} [opts]
  * @returns {boolean} 是否落了账
  */
-export function recordLintReject(target: LintRejectTarget, entry: LintRejectEntry | null | undefined, opts: LintRejectOpts = {}): boolean {
+export async function recordLintReject(target: LintRejectTarget, entry: LintRejectEntry | null | undefined, opts: LintRejectOpts = {}): Promise<boolean> {
   const text = String(entry?.text ?? '');
   const violations = dedupeViolations(entry?.violations);
   const reviewer = String(entry?.reviewerReason ?? opts.reviewerReason ?? '').trim();
@@ -68,7 +68,7 @@ export function recordLintReject(target: LintRejectTarget, entry: LintRejectEntr
     return false;
   }
   try {
-    recordDiscard(target, { text, sourceFile: 'lint_reject' }, { verdict: 'LINT_REJECT', reason });
+    await recordDiscard(target as never, { text, sourceFile: 'lint_reject' }, { verdict: 'LINT_REJECT', reason });
     opts.log?.(`[lint] reject 落账：${label} text40=${text.slice(0, 40)}`);
     return true;
   } catch (error) {
@@ -78,11 +78,11 @@ export function recordLintReject(target: LintRejectTarget, entry: LintRejectEntr
 }
 
 /** 一次记一批打回的条目。 */
-export function recordLintRejects(target: LintRejectTarget, rejected: unknown, opts: LintRejectOpts = {}): { total: number; recorded: number } {
+export async function recordLintRejects(target: LintRejectTarget, rejected: unknown, opts: LintRejectOpts = {}): Promise<{ total: number; recorded: number }> {
   const list = Array.isArray(rejected) ? rejected as LintRejectEntry[] : [];
   let ok = 0;
   for (const entry of list) {
-    if (recordLintReject(target, entry, { ...opts, sourceId: entry?.sourceId || opts.sourceId })) ok += 1;
+    if (await recordLintReject(target, entry, { ...opts, sourceId: entry?.sourceId || opts.sourceId })) ok += 1;
   }
   return { total: list.length, recorded: ok };
 }

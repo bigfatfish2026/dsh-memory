@@ -21,7 +21,7 @@ const MINE = 'aa11bb22:4001:999888';
 const DONE_0500 = { '2026-11-14 05:00': 1794605637452 };
 const FRESH_LOCK = { runningAt: NOW.getTime() - 13 * 1000, heartbeatAt: NOW.getTime() - 13 * 1000 };
 
-test('owner 是当前进程：自己的轮还在跑，跳过', () => {
+test('owner 是当前进程：自己的轮还在跑，跳过', async () => {
   assert.equal(
     dueSleepSlotNow({
       slots: SLOTS, done: DONE_0500, now: NOW,
@@ -41,7 +41,7 @@ test('owner 是当前进程：自己的轮还在跑，跳过', () => {
   );
 });
 
-test('owner 是别的进程：不等 180s TTL，当场接管并补跑 12:30', () => {
+test('owner 是别的进程：不等 180s TTL，当场接管并补跑 12:30', async () => {
   // 锁只写了 13 秒，按老逻辑（180s 心跳判活）这会被判「在跑」而跳过
   assert.equal(
     dueSleepSlotNow({
@@ -68,7 +68,7 @@ test('owner 是别的进程：不等 180s TTL，当场接管并补跑 12:30', ()
   );
 });
 
-test('owner 缺失（老 state）：退回 180s 心跳判活，两条分支照旧', () => {
+test('owner 缺失（老 state）：退回 180s 心跳判活，两条分支照旧', async () => {
   const staleAfter = SLEEP_HEARTBEAT_MS * SLEEP_HEARTBEAT_MISSES;
   // 新鲜：判活着，跳过
   assert.equal(
@@ -86,7 +86,7 @@ test('owner 缺失（老 state）：退回 180s 心跳判活，两条分支照�
   );
 });
 
-test('slot 已落标记：不管 owner 是谁都不补（防重复跑）', () => {
+test('slot 已落标记：不管 owner 是谁都不补（防重复跑）', async () => {
   const done = { ...DONE_0500, '2026-11-14 12:30': 1794611111000 };
   assert.equal(
     dueSleepSlotNow({
@@ -105,7 +105,7 @@ test('slot 已落标记：不管 owner 是谁都不补（防重复跑）', () =>
   );
 });
 
-test('owner 生成：带 pid 且同一进程稳定，空的 owner 互不相等', () => {
+test('owner 生成：带 pid 且同一进程稳定，空的 owner 互不相等', async () => {
   const a = sleepOwnerOf();
   const b = sleepOwnerOf();
   assert.equal(a, b, '同一进程两次取到的 owner 必须一样');
@@ -116,7 +116,7 @@ test('owner 生成：带 pid 且同一进程稳定，空的 owner 互不相等',
   assert.equal(sameSleepOwner(MINE, OLD_OWNER), false);
 });
 
-test('接管日志与锁重置写在 runDue 里（源码断言）', () => {
+test('接管日志与锁重置写在 runDue 里（源码断言）', async () => {
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'lib', 'sleep', 'scheduler.js'), 'utf8');
   assert.match(src, /接管上一实例的轮 slot=\$\{key\} 旧 owner=\$\{st\.owner\}/, '接管日志文案');
   // 阶段 4：writeState(cfg, {...st, X}) 换成 stateStore.patch(X)，行为不变（patch 内部先读最新 state）

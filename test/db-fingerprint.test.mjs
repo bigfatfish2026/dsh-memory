@@ -35,7 +35,7 @@ const insert = (db, id, seq) => db
   .prepare('INSERT INTO memories (id, text, rowSeq, status, ts) VALUES (?, ?, ?, NULL, ?)')
   .run(id, `记忆 ${id}`, seq, '2026-11-01T00:00:00Z');
 
-test('逻辑指纹：空库几个数都是 0，能取出 digest', () => {
+test('逻辑指纹：空库几个数都是 0，能取出 digest', async () => {
   const { dbPath, db } = tmpDb();
   db.close();
   const fp = logicalFingerprint(dbPath);
@@ -49,7 +49,7 @@ test('逻辑指纹：空库几个数都是 0，能取出 digest', () => {
   assert.match(fp.digest, /^[0-9a-f]{16}$/);
 });
 
-test('逻辑指纹：插一行就变，diff 只说变了的字段', () => {
+test('逻辑指纹：插一行就变，diff 只说变了的字段', async () => {
   const { dbPath, db } = tmpDb();
   db.close();
   const before = logicalFingerprint(dbPath);
@@ -62,7 +62,7 @@ test('逻辑指纹：插一行就变，diff 只说变了的字段', () => {
   assert.deepEqual(diffFingerprint(before, before), []);
 });
 
-test('逻辑指纹：vec_map / 三张新表任一变化都能抓到', () => {
+test('逻辑指纹：vec_map / 三张新表任一变化都能抓到', async () => {
   const { dbPath, db } = tmpDb();
   db.close();
   const before = logicalFingerprint(dbPath);
@@ -81,7 +81,7 @@ test('逻辑指纹：vec_map / 三张新表任一变化都能抓到', () => {
   ]);
 });
 
-test('WAL 里写的新行：主库文件大小/mtime 不动，逻辑指纹却看得见（sha 守卫失效的那个洞）', () => {
+test('WAL 里写的新行：主库文件大小/mtime 不动，逻辑指纹却看得见（sha 守卫失效的那个洞）', async () => {
   const { dbPath } = tmpDb({ wal: true });
   // 先落一个 checkpoint，让主库文件是"干净"的
   const setup = new DatabaseSync(dbPath);
@@ -106,7 +106,7 @@ test('WAL 里写的新行：主库文件大小/mtime 不动，逻辑指纹却看
   assert.deepEqual(diffFingerprint(fpBefore, fpAfter), ['memories: 0 → 1', 'maxRowSeq: null → 7']);
 });
 
-test('逻辑指纹：打不开的库返回 error，不退回文件 sha 假装成功', () => {
+test('逻辑指纹：打不开的库返回 error，不退回文件 sha 假装成功', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-fp-bad-'));
   const fp = logicalFingerprint(path.join(dir, 'nope.db'));
   assert.ok(fp.error);
@@ -114,7 +114,7 @@ test('逻辑指纹：打不开的库返回 error，不退回文件 sha 假装成
   assert.deepEqual(diffFingerprint(fp, fp), [`无法比对：${fp.error}`]);
 });
 
-test('逻辑指纹：缺表记 null，不当成 0 行', () => {
+test('逻辑指纹：缺表记 null，不当成 0 行', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-fp-partial-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath);

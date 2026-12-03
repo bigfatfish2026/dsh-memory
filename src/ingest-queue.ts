@@ -6,7 +6,7 @@
  * 2026-11-05 第二步：把「一个全局 lastSleepAt 游标 + 末 20 个文件」换成按文件 ack。
  * 本模块只碰库和文件，不调模型、不落记忆；模型调用仍在 sleep.js 里。
  *
- * 约定：db 是 node:sqlite 的 DatabaseSync（store.db() 拿得到），表由
+ * 约定：入参是 StoreState / BackendAsync（也兼容旧测试的裸 DatabaseSync），SQL 全走异步后端；表由
  * scripts/apply-pipeline-schema.mjs 建好；这里不建表，缺表由调用方决定回退。
  *
  * 2026-11-15：闭包收成 IngestQueue 类。这个类持有两样可变状态：
@@ -15,14 +15,14 @@
  * 扫描文件、判 dry-run、拼行之类的纯函数留在模块里，不硬包成方法。
  */
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from './store/sqlite-backend.js';
+import type { AsyncLedgerOps } from './store/backend-async.js';
+import { backendTarget } from './store/backend-target.js';
+import type { BackendTarget } from './store/backend-target.js';
 import { lastEventTsOf } from './transcript.js';
 import * as paths from './shared/paths.js';
 import type { SessionEvent } from './transcript.js';
 import { Ledger, recordAttempt } from './ledger.js';
-import type { LedgerId, LedgerItem, LedgerOps } from './ledger.js';
-import { withTransaction } from './shared/tx.js';
+import type { LedgerId, LedgerItem } from './ledger.js';
 import { kindsOfChannel, channelOfKindDef, defaultKindRegistry } from './kind-handlers.js';
 import {
   dryRunRow, dryRunSkip, loadEvents, parseSinceDay, rowOf, scanSessions, statFile,
@@ -59,10 +59,10 @@ export const MAX_ATTEMPTS = 5;
 export const LEASE_MS = 10 * 60000;
 
 /** 三张表在不在；开关打开了但库没建表时调用方要能发现。 */
-export function hasIngestTables(db: DatabaseSync | null | undefined): boolean {
-  if (!db) return false;
+export async function hasIngestTables(target: BackendTarget | null | undefined): Promise<boolean> {
+  if (!target) return false;
   try {
-    return backendOf(db).queues.hasIngestTables();
+    return await backendTarget(target).queues.hasIngestTables();
   } catch {
     return false;
   }
@@ -96,11 +96,11 @@ export function channelOfKind(kind: unknown): string {
  * compact 通道 kind）。SQLite 改不了 CHECK，只能 12-step 重建；只做一次，失败就返回 false
  * （调用方按「没有这个 kind」降级，不要因此把整轮整理拖死）。
  */
-export function ensurePendingKinds(db: DatabaseSync | null | undefined): boolean {
-  if (!db) return false;
+export async function ensurePendingKinds(target: BackendTarget | null | undefined): Promise<boolean> {
+  if (!target) return false;
   const wanted = defaultKindRegistry.list().map((d) => String(d.kind));
   try {
-    return backendOf(db).queues.ensurePendingKinds(wanted);
+    return await backendTarget(target).queues.ensurePendingKinds(wanted);
   } catch {
     return false;
   }
@@ -117,62 +117,61 @@ export function ensurePendingKinds(db: DatabaseSync | null | undefined): boolean
  * 状态名映射：pending↔待领、running↔在跑、done、dead；没有 skipped。
  * 租约语义跟这张表走：running 的 updated_ts 就是租约起点（没有单独的 lease_expires 列）。
  */
-export function pendingOpsOps(db: DatabaseSync, { channel, kinds = [], leaseMs = LEASE_MS, ensure = null }: { channel?: string; kinds?: string[]; leaseMs?: number; ensure?: (() => boolean) | null } = {}): LedgerOps {
-  return backendOf(db).queues.pendingOpsOps({ channel, kinds, leaseMs, ensure });
+export function pendingOpsOps(target: BackendTarget, { channel, kinds = [], leaseMs = LEASE_MS, ensure = null }: { channel?: string; kinds?: string[]; leaseMs?: number; ensure?: (() => boolean) | null } = {}): Promise<AsyncLedgerOps> {
+  return backendTarget(target).queues.pendingOpsOps({ channel, kinds, leaseMs, ensure });
 }
 
 /**
  * 每库一个队列实例：Ledger 缓存与 channel 自愈标记都挂在实例上，同一 db 的调用方看到同一份。
  * 不再用模块级 WeakSet 存可变状态。
  */
-const QUEUES = new WeakMap<DatabaseSync, IngestQueue>();
+const QUEUES = new WeakMap<object, IngestQueue>();
 
-/** 取（或建）某个连接对应的 IngestQueue。 */
-export function ingestQueueOf(db: DatabaseSync): IngestQueue {
-  let queue = QUEUES.get(db);
+/** 取（或建）某个后端对应的 IngestQueue。 */
+export function ingestQueueOf(target: BackendTarget): IngestQueue {
+  const key = target as object;
+  let queue = QUEUES.get(key);
   if (!queue) {
-    queue = new IngestQueue(db);
-    QUEUES.set(db, queue);
+    queue = new IngestQueue(target);
+    QUEUES.set(key, queue);
   }
   return queue;
 }
 
 /** 按 db 取队列并做一次 channel 列自愈（旧导出 ensureChannelColumn 的实现）。 */
-export function ensureChannelColumn(db: DatabaseSync | null | undefined, { force = false }: { force?: boolean } = {}): boolean {
-  if (!db) return false;
-  return ingestQueueOf(db).ensureChannelColumn({ force });
+export function ensureChannelColumn(target: BackendTarget | null | undefined, { force = false }: { force?: boolean } = {}): Promise<boolean> {
+  if (!target) return Promise.resolve(false);
+  return ingestQueueOf(target).ensureChannelColumn({ force });
 }
 
 export class IngestQueue {
-  #db: DatabaseSync;
+  #target: BackendTarget;
 
   #ledgers = new Map<string, Ledger>();
 
   /** 每个连接只自愈一次：老库 ADD COLUMN + 回填 channel，之后是一条空 UPDATE。 */
   #channelReady = false;
 
-  constructor(db: DatabaseSync) {
-    this.#db = db;
+  constructor(target: BackendTarget) {
+    this.#target = target;
   }
 
-  get db(): DatabaseSync {
-    return this.#db;
+  get backend() {
+    return backendTarget(this.#target);
   }
 
   /** 幂等加列 + 回填。没表/加不上就返回 false，调用方按「没有通道列」退化处理。 */
-  ensureChannelColumn({ force = false }: { force?: boolean } = {}): boolean {
-    const db = this.#db;
-    if (!db) return false;
+  async ensureChannelColumn({ force = false }: { force?: boolean } = {}): Promise<boolean> {
     if (!force && this.#channelReady) return true;
     // 老库的 pending_ops 没有 revocation_sweep 这个 kind（CHECK 约束挡着）：就地重建一次。
-    ensurePendingKinds(db);
+    await ensurePendingKinds(this.#target);
     try {
-      const backend = backendOf(db);
-      const cols = backend.columnNames('pending_ops');
+      const backend = this.backend;
+      const cols = await backend.columnNames('pending_ops');
       if (!cols.includes('channel')) {
-        backend.exec("ALTER TABLE pending_ops ADD COLUMN channel TEXT NOT NULL DEFAULT ''");
+        await backend.exec("ALTER TABLE pending_ops ADD COLUMN channel TEXT NOT NULL DEFAULT ''");
       }
-      backend.exec('CREATE INDEX IF NOT EXISTS idx_pending_channel ON pending_ops(channel, status, next_try_at, attempts)');
+      await backend.exec('CREATE INDEX IF NOT EXISTS idx_pending_channel ON pending_ops(channel, status, next_try_at, attempts)');
       // 2026-11-14：回填 channel 一律问 kind 注册表，不许在这里另写一张表。
       // 原来写死「merge_batch/merge_op/dedupe_check/split_item → curate」，而阶段 5 起
       // merge_op / dedupe_check 归 compact：老账被改成 curate 后两个池都领不到它们，
@@ -181,7 +180,7 @@ export class IngestQueue {
       for (const kind of ['ingest_file', 'merge_batch', 'split_item', 'merge_op', 'dedupe_check', 'revocation_sweep']) {
         const ch = channelOfKindDef(kind);
         if (!ch) continue;
-        backend.queues.updateChannel(kind, ch);
+        await backend.queues.updateChannel(kind, ch);
       }
       this.#channelReady = true;
       return true;
@@ -191,7 +190,8 @@ export class IngestQueue {
   }
 
   /** 通道账本：阈值 5、attempts 失败时加（两表历史差异由参数化解决，不写死在 ledger 里）。 */
-  ledgerFor(channel: string = '', kinds: string[] = [], leaseMs: number = LEASE_MS): Ledger {
+  async ledgerFor(channel: string = '', kinds: string[] = [], leaseMs: number = LEASE_MS): Promise<Ledger> {
+    await this.ensureChannelColumn();
     const key = `${channel}|${(kinds || []).join(',')}|${Math.max(1000, Number(leaseMs) || LEASE_MS)}`;
     let ledger = this.#ledgers.get(key);
     if (!ledger) {
@@ -202,7 +202,7 @@ export class IngestQueue {
         leaseMs,
         attemptsAt: 'fail',
         backoffMs: () => 0,
-        ops: pendingOpsOps(this.#db, { channel, kinds, leaseMs, ensure: () => this.ensureChannelColumn() }),
+        ops: await pendingOpsOps(this.#target, { channel, kinds, leaseMs, ensure: () => true }),
       });
       this.#ledgers.set(key, ledger);
     }
@@ -214,40 +214,36 @@ export class IngestQueue {
    * updated_ts 就是租约起点，超 LEASE_MS 由 reap 捞回）。
    * **不许一次把整队标 running**——limit 由调用方给的成本通道并发数决定。
    */
-  claim(channel: string, limit: number, { now = Date.now(), leaseMs = LEASE_MS, kinds: only = null, exclude = [] }: { now?: number; leaseMs?: number; kinds?: string[] | null; exclude?: unknown[] } = {}): LedgerItem[] {
+  async claim(channel: string, limit: number, { now = Date.now(), leaseMs = LEASE_MS, kinds: only = null, exclude = [] }: { now?: number; leaseMs?: number; kinds?: string[] | null; exclude?: unknown[] } = {}): Promise<LedgerItem[]> {
     const n = Math.max(0, Math.floor(Number(limit) || 0));
-    const db = this.#db;
-    if (!db || !n) return [];
+    if (!n) return [];
     // kinds：同一条通道里只领某几种活（比如 curate 通道的合并池只领 merge_batch，拆分另有人领）
     const kinds = Array.isArray(only) && only.length ? only : ((KINDS_OF_CHANNEL as Record<string, string[]>)[channel] || []);
     if (!kinds.length) return [];
-    this.ensureChannelColumn();
+    await this.ensureChannelColumn();
     // 领活粒度/并发上限/这是唯一取活入口的语义都在 ledger.claim 里
-    return this.ledgerFor(channel, kinds, leaseMs).claim(n, { exclude, now });
+    return (await this.ledgerFor(channel, kinds, leaseMs)).claim(n, { exclude, now });
   }
 
   /** 租约回收：running 超过 leaseMs 没更新，视为进程崩了，捞回 pending。 */
-  reap(channel: string | null = null, { now = Date.now(), leaseMs = LEASE_MS }: { now?: number; leaseMs?: number } = {}): number {
-    const db = this.#db;
-    if (!db) return 0;
+  async reap(channel: string | null = null, { now = Date.now(), leaseMs = LEASE_MS }: { now?: number; leaseMs?: number } = {}): Promise<number> {
     try {
-      return this.ledgerFor(channel || '', (KINDS_OF_CHANNEL as Record<string, string[]>)[channel as string] || [], leaseMs).reap({ now });
+      return await (await this.ledgerFor(channel || '', (KINDS_OF_CHANNEL as Record<string, string[]>)[channel as string] || [], leaseMs)).reap({ now });
     } catch {
       return 0;
     }
   }
 
   /** 某通道各状态条数（池汇总、队列可观测用）。kinds 覆盖时只数这几种活。 */
-  stats(channel: string, { kinds: only = null }: { kinds?: string[] | null } = {}): ChannelStats {
-    const db = this.#db;
+  async stats(channel: string, { kinds: only = null }: { kinds?: string[] | null } = {}): Promise<ChannelStats> {
     const kinds = Array.isArray(only) && only.length
       ? only
       : ((KINDS_OF_CHANNEL as Record<string, string[]>)[channel] || []);
-    if (!db || !kinds.length) return { total: 0 } as ChannelStats;
-    this.ensureChannelColumn();
+    if (!kinds.length) return { total: 0 } as ChannelStats;
+    await this.ensureChannelColumn();
     let out: ChannelStats;
     try {
-      out = this.ledgerFor(channel, kinds).stats();
+      out = await (await this.ledgerFor(channel, kinds)).stats();
     } catch {
       out = { total: 0 } as ChannelStats;
     }
@@ -255,7 +251,7 @@ export class IngestQueue {
     // 这两项来自最近一条 channel='compact' 的 curate_run（由 sleep 的 compact 池收尾写入）。
     if (channel === 'compact') {
       try {
-        const row = backendOf(db).queues.latestCompactBudget();
+        const row = await this.backend.queues.latestCompactBudget();
         const b = row ? JSON.parse(row.budget_json as string || '{}') : {};
         out.llm_calls = Number(b.llm_calls) || 0;
         out.local_ops = Number(b.local_ops) || 0;
@@ -278,8 +274,7 @@ export class IngestQueue {
    * 返回 {todo, legacy, done, overBudget}。todo/overBudget 元素带 path/mtime/size/
    * lastAckedTs/lastEventTs/attempts/status/reason；legacy 是等 bootstrap 标的旧文件。
    */
-  planFiles(files: SessionFileInfo[], { lastSleepAt = 0, budget = 0, cache = null }: { lastSleepAt?: number; budget?: number; cache?: Map<string, SessionEvent[]> | null } = {}): PlanFilesResult {
-    const db = this.#db;
+  async planFiles(files: SessionFileInfo[], { lastSleepAt = 0, budget = 0, cache = null }: { lastSleepAt?: number; budget?: number; cache?: Map<string, SessionEvent[]> | null } = {}): Promise<PlanFilesResult> {
     const todo = [];
     const legacy = [];
     const done = [];
@@ -288,7 +283,7 @@ export class IngestQueue {
     const limit = Number(budget) > 0 ? Math.max(0, Math.floor(Number(budget))) : Infinity;
 
     for (const file of files || []) {
-      const row = rowOf(db, file.path);
+      const row = await rowOf(this.#target, file.path);
       const base = { path: file.path, mtime: file.mtime, size: file.size };
 
       if (!row) {
@@ -372,12 +367,11 @@ export class IngestQueue {
    *  最后事件时间 >  lastSleepAt → status='pending'、last_acked_ts=lastSleepAt。
    * 已有行的文件不动（幂等，可重复调）。返回 {scanned, legacy, pending, skipped, errors}。
    */
-  bootstrapLegacy(files: SessionFileInfo[], lastSleepAt: number, { cache = null, now = Date.now(), dryRun = false, log = null }: { cache?: Map<string, SessionEvent[]> | null; now?: number; dryRun?: boolean; log?: ((line: string) => void) | null } = {}): BootstrapResult {
-    const db = this.#db;
+  async bootstrapLegacy(files: SessionFileInfo[], lastSleepAt: number, { cache = null, now = Date.now(), dryRun = false, log = null }: { cache?: Map<string, SessionEvent[]> | null; now?: number; dryRun?: boolean; log?: ((line: string) => void) | null } = {}): Promise<BootstrapResult> {
     const out = { scanned: 0, legacy: 0, pending: 0, skipped: 0, errors: 0, dryRun, lastSleepAt: Number(lastSleepAt) || 0 };
     for (const file of files || []) {
       out.scanned += 1;
-      if (rowOf(db, file.path)) {
+      if (await rowOf(this.#target, file.path)) {
         out.skipped += 1;
         continue;
       }
@@ -393,13 +387,13 @@ export class IngestQueue {
       }
       const lastTs = file.lastEventTs !== undefined ? Number(file.lastEventTs) || 0 : lastEventTsOf(events);
       if (lastTs <= out.lastSleepAt) {
-        if (!dryRun) backendOf(db).queues.upsertIngestFile({
+        if (!dryRun) await this.backend.queues.upsertIngestFile({
           path: file.path, mtime: Number(st.mtime), size: Number(st.size), lastAcked: lastTs,
           status: 'legacy_acked', attempts: 0, lastError: null, updatedTs: now, mode: 'insert',
         });
         out.legacy += 1;
       } else {
-        if (!dryRun) backendOf(db).queues.upsertIngestFile({
+        if (!dryRun) await this.backend.queues.upsertIngestFile({
           path: file.path, mtime: Number(st.mtime), size: Number(st.size), lastAcked: out.lastSleepAt,
           status: 'pending', attempts: 0, lastError: null, updatedTs: now, mode: 'insert',
         });
@@ -420,8 +414,7 @@ export class IngestQueue {
    * 整文件 ack：一个事务写 last_acked_ts/mtime/size/status='done'/attempts=0（§3.3 第 4 步）。
    * 只在所有候选都落定（入库/判重丢弃/终态 rejected）之后调；mtime/size 默认现取。
    */
-  ackFile(filePath: string, lastEventTs: number, { status = 'done', mtime, size, now = Date.now(), dryRun = false, log = null }: { status?: string; mtime?: number; size?: number; now?: number; dryRun?: boolean; log?: ((line: string) => void) | null } = {}): AckResult {
-    const db = this.#db;
+  async ackFile(filePath: string, lastEventTs: number, { status = 'done', mtime, size, now = Date.now(), dryRun = false, log = null }: { status?: string; mtime?: number; size?: number; now?: number; dryRun?: boolean; log?: ((line: string) => void) | null } = {}): Promise<AckResult> {
     const st = statFile(filePath);
     const m = Number(mtime ?? st?.mtime ?? 0);
     const s = Number(size ?? st?.size ?? 0);
@@ -429,7 +422,7 @@ export class IngestQueue {
     if (dryRunSkip(dryRun, log, `ackFile ${filePath} ts=${ts}`)) {
       return { path: filePath, lastEventTs: ts, status, mtime: m, size: s, dryRun: true };
     }
-    backendOf(db).queues.upsertIngestFile({
+    await this.backend.queues.upsertIngestFile({
       path: filePath, mtime: m, size: s, lastAcked: ts, status,
       attempts: 0, lastError: null, updatedTs: now, mode: 'ack',
     });
@@ -443,9 +436,8 @@ export class IngestQueue {
    *
    * mtime/size 故意不更新：下一轮文件对不上表，自然重新进 pending。
    */
-  failFile(filePath: string, err: unknown, { now = Date.now(), dryRun = false, log = null }: { now?: number; dryRun?: boolean; log?: ((line: string) => void) | null } = {}): FailResult {
-    const db = this.#db;
-    const row = rowOf(db, filePath);
+  async failFile(filePath: string, err: unknown, { now = Date.now(), dryRun = false, log = null }: { now?: number; dryRun?: boolean; log?: ((line: string) => void) | null } = {}): Promise<FailResult> {
+    const row = await rowOf(this.#target, filePath);
     // attempts 到 5 标 dead，不再自动捞；next_try_at 就写现在（不排退避时间）。口径在 ledger.recordAttempt。
     const rec = recordAttempt({ attempts: row?.attempts as number | undefined, maxAttempts: MAX_ATTEMPTS, error: err, now });
     const attempts = rec.attempts;
@@ -458,15 +450,15 @@ export class IngestQueue {
     }
     // 存储中-9：ingest_files 的 attempts、pending_ops 的入队与状态三步是一笔账，必须同一事务。
     // channel 列自愈先在事务外做：ensurePendingKinds 自己会 BEGIN/ROLLBACK，套进来会把外层滚掉。
-    const hasChannel = this.ensureChannelColumn();
-    withTransaction(db, () => {
-      backendOf(db).queues.upsertIngestFile({
+    const hasChannel = await this.ensureChannelColumn();
+    await this.backend.transaction(async () => {
+      await this.backend.queues.upsertIngestFile({
         path: filePath, mtime: Number(st.mtime), size: Number(st.size), lastAcked: Number(row?.last_acked_ts) || 0,
         status, attempts, lastError: message, updatedTs: now, mode: 'fail',
       });
 
-      const op = this.enqueue('ingest_file', filePath, { path: filePath }, { now, channelColumn: hasChannel });
-      backendOf(db).queues.updatePendingOp(op.id as LedgerId, {
+      const op = await this.enqueue('ingest_file', filePath, { path: filePath }, { now, channelColumn: hasChannel });
+      await this.backend.queues.updatePendingOp(op.id as LedgerId, {
         attempts, nextTryAt, lastError: message, status: status === 'dead' ? 'dead' : 'pending', updatedTs: now,
       });
     });
@@ -484,7 +476,7 @@ export class IngestQueue {
    * attempts 清零、status 回 pending、next_try_at 从现在起算；payload 一模一样的老账继续躺着，
    * 该人工捞还是人工捞。默认 false，ingest_file 的老语义一个字没变。
    */
-  enqueue(kind: string, dedupeKey: string, payload: unknown, {
+  async enqueue(kind: string, dedupeKey: string, payload: unknown, {
     now = Date.now(), nextTryAt = now, dryRun = false, log = null, reviveDead = false, reviveKeys = null,
     channelColumn = null,
   }: {
@@ -495,8 +487,7 @@ export class IngestQueue {
     reviveDead?: boolean;
     reviveKeys?: string[] | null;
     channelColumn?: boolean | null;
-  } = {}): Row {
-    const db = this.#db;
+  } = {}): Promise<Row> {
     const payloadJson = typeof payload === 'string' ? payload : JSON.stringify(payload ?? {});
     if (dryRunSkip(dryRun, log, `enqueue ${kind}/${String(dedupeKey).slice(0, 80)}`)) {
       return dryRunRow(kind, dedupeKey, payloadJson, now, nextTryAt);
@@ -505,10 +496,10 @@ export class IngestQueue {
     // 补不上（视图/只读库）就退回不带列的写法，功能不受影响。
     // channelColumn（2026-11-15）：调用方已经在一个事务里时，把自愈结果传进来，
     // 别在事务里再做一次 ensurePendingKinds 的 BEGIN/ROLLBACK（那会把外层那笔一起滚掉）。
-    const hasChannel = channelColumn === null ? this.ensureChannelColumn() : Boolean(channelColumn);
+    const hasChannel = channelColumn === null ? await this.ensureChannelColumn() : Boolean(channelColumn);
     const channel = channelOfKind(kind);
-    const queues = backendOf(db).queues;
-    const prior = queues.pendingOpByKindKey(kind, String(dedupeKey));
+    const queues = this.backend.queues;
+    const prior = await queues.pendingOpByKindKey(kind, String(dedupeKey));
     // reviveKeys：判「新证据」时只比这几项内容，其余字段（比如
     // 每轮都变的失败摘要 reason）不参与。不传就和以前一样整串逐字节比。
     const contentOf = (json: string): string => {
@@ -526,36 +517,35 @@ export class IngestQueue {
     const revive = Boolean(
       reviveDead && prior && prior.status === 'dead' && contentOf(prior.payload_json as string) !== contentOf(payloadJson),
     );
-    queues.insertPendingOp({
+    await queues.insertPendingOp({
       kind, dedupeKey: String(dedupeKey), payload: payloadJson,
       nextTryAt: Number(nextTryAt) || now, now, channel: hasChannel ? channel : null,
     });
     if (revive) {
-      queues.revivePendingOp(kind, String(dedupeKey), Number(nextTryAt) || now, now);
+      await queues.revivePendingOp(kind, String(dedupeKey), Number(nextTryAt) || now, now);
       try { log?.(`[retry] revive kind=${kind} key=${String(dedupeKey).slice(0, 16)} reason=payload_changed`); } catch { /* 日志不许反过来影响入队 */ }
     }
-    return queues.pendingOpByKindKey(kind, String(dedupeKey)) as Row;
+    return await queues.pendingOpByKindKey(kind, String(dedupeKey)) as Row;
   }
 
   /**
    * 领取到期任务（§4.2）：先回收超租约的 running，再按 attempts/next_try_at 取 limit 条并置 running。
    * kind 可选，没接线的 kind 不会被误领。返回 [{id, kind, dedupeKey, payload, attempts, nextTryAt}]。
    */
-  dueOps(limit: number, { now = Date.now(), kind = null, leaseMs = LEASE_MS, exclude = [] }: { now?: number; kind?: string | null; leaseMs?: number; exclude?: unknown[] } = {}): DueOp[] {
-    const db = this.#db;
+  async dueOps(limit: number, { now = Date.now(), kind = null, leaseMs = LEASE_MS, exclude = [] }: { now?: number; kind?: string | null; leaseMs?: number; exclude?: unknown[] } = {}): Promise<DueOp[]> {
     // Infinity = 不限条数（把当期到期的账全领）；0/负数 = 不领
     const unlimited = limit === Infinity;
     const n = unlimited ? 0 : Math.max(0, Math.floor(Number(limit) || 0));
     if (!unlimited && n <= 0) return [];
     // 先回收超租约的 running：跟 reap 一个账（attempts+1，超限 dead），不然崩在半路的毒账
     // 走这条路会被永远捞回、永远死不了。
-    backendOf(db).queues.pendingOpsOps({ leaseMs }).reap({ now, channel: '', kinds: [], maxAttempts: MAX_ATTEMPTS });
-    const rows = backendOf(db).queues.duePendingOps({ now, kind, exclude, limit: unlimited ? null : n });
+    await (await this.backend.queues.pendingOpsOps({ leaseMs })).reap({ now, channel: '', kinds: [], maxAttempts: MAX_ATTEMPTS });
+    const rows = await this.backend.queues.duePendingOps({ now, kind, exclude, limit: unlimited ? null : n });
     if (!rows.length) return [];
-    const queues = backendOf(db).queues;
+    const queues = this.backend.queues;
     const out = [];
     for (const row of rows) {
-      if (queues.markRunningOp(row.id as LedgerId, now) !== 1) continue;
+      if (await queues.markRunningOp(row.id as LedgerId, now) !== 1) continue;
       let payload = null;
       try {
         payload = JSON.parse(row.payload_json as string);
@@ -583,30 +573,29 @@ export class IngestQueue {
    * increment:false（2026-11-05 t-fix-truncate）：有些重放路径里 attempts 已经由下面那层
    * （比如 dedupe 的 enqueue ON CONFLICT）加过了，这里只把 running 放回 pending、不重复计数。
    */
-  markOp(id: LedgerId, status: string, err: unknown = null, { now = Date.now(), dryRun = false, log = null, increment = true }: { now?: number; dryRun?: boolean; log?: ((line: string) => void) | null; increment?: boolean } = {}): Row | null {
-    const db = this.#db;
+  async markOp(id: LedgerId, status: string, err: unknown = null, { now = Date.now(), dryRun = false, log = null, increment = true }: { now?: number; dryRun?: boolean; log?: ((line: string) => void) | null; increment?: boolean } = {}): Promise<Row | null> {
     if (dryRunSkip(dryRun, log, `markOp id=${id} status=${status}`)) {
       return { id, status: 'dry_run', dryRun: true };
     }
-    const row = backendOf(db).queues.pendingOp(id);
+    const row = await this.backend.queues.pendingOp(id);
     if (!row) return null;
     const message = err === null || err === undefined ? row.last_error as string | null : String((err as Error && ((err as Error).message || err)) || err as string).slice(0, 500);
     // 状态迁移交给 ledger：pending→fail（attempts+1，到 5 转 dead）、done→finish、dead→kill。
     // 阈值不再在这里写死；increment:false 是「attempts 已在别处加过」，只放回 pending。
-    const ledger = this.ledgerFor(row.channel as string || channelOfKind(row.kind), [], LEASE_MS);
+    const ledger = await this.ledgerFor(row.channel as string || channelOfKind(row.kind), [], LEASE_MS);
     if (status === 'pending' && increment === false) {
-      ledger.release(id, { error: message, now });
+      await ledger.release(id, { error: message, now });
     } else if (status === 'pending') {
-      ledger.fail(id, { attempts: row.attempts as number | undefined, error: message, now });
+      await ledger.fail(id, { attempts: row.attempts as number | undefined, error: message, now });
     } else if (status === 'done') {
-      ledger.finish(id, { error: message, now });
+      await ledger.finish(id, { error: message, now });
     } else if (status === 'dead') {
-      ledger.kill(id, { error: message, now });
+      await ledger.kill(id, { error: message, now });
     } else {
       // running 这类原始状态迁移不经过状态机（重放时会直接改回 running）
-      backendOf(db).queues.updatePendingOp(id, { status, lastError: message, updatedTs: now });
+      await this.backend.queues.updatePendingOp(id, { status, lastError: message, updatedTs: now });
     }
-    return backendOf(db).queues.pendingOp(id) as Row | null;
+    return await this.backend.queues.pendingOp(id) as Row | null;
   }
 
   /**
@@ -616,17 +605,16 @@ export class IngestQueue {
    *                               last_acked_ts = min(当前 ack, 该日 00:00)，不强制覆盖。
    * 只改 ingest_files，不跑模型。返回 {mode, changed, skipped, since?}。
    */
-  backfill(spec: string, { files = null, cache = null, now = Date.now() }: { files?: SessionFileInfo[] | null; cache?: Map<string, SessionEvent[]> | null; now?: number } = {}): BackfillResult {
-    const db = this.#db;
+  async backfill(spec: string, { files = null, cache = null, now = Date.now() }: { files?: SessionFileInfo[] | null; cache?: Map<string, SessionEvent[]> | null; now?: number } = {}): Promise<BackfillResult> {
     const raw = String(spec || '').trim();
     if (!raw) throw new Error('--backfill 需要一个绝对路径或 YYYY-MM-DD');
     const out: BackfillResult = { mode: '', changed: [], skipped: [], since: null };
 
     if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
       const abs = path.resolve(raw);
-      const row = rowOf(db, abs);
+      const row = await rowOf(this.#target, abs);
       if (row) {
-        backendOf(db).queues.updateIngestPending(abs, 0, now);
+        await this.backend.queues.updateIngestPending(abs, 0, now);
       } else {
         const st = statFile(abs);
         if (!st) {
@@ -634,7 +622,7 @@ export class IngestQueue {
           out.skipped.push({ path: abs, reason: 'not_found' });
           return out;
         }
-        backendOf(db).queues.insertIngestFileIfMissing({
+        await this.backend.queues.insertIngestFileIfMissing({
           path: abs, mtime: Number(st.mtime), size: Number(st.size), lastAcked: 0, updatedTs: now,
         });
       }
@@ -648,9 +636,9 @@ export class IngestQueue {
     out.mode = 'since';
     out.since = since;
     const list = files || scanSessions(paths.sessionsRoot());
-    const queues = backendOf(db).queues;
+    const queues = this.backend.queues;
     for (const file of list || []) {
-      const row = rowOf(db, file.path);
+      const row = await rowOf(this.#target, file.path);
       const events = file.lastEventTs !== undefined ? null : loadEvents(file.path, cache);
       if (file.lastEventTs === undefined && !events) {
         out.skipped.push({ path: file.path, reason: 'unreadable' });
@@ -662,14 +650,14 @@ export class IngestQueue {
         continue;
       }
       if (row) {
-        queues.updateIngestPending(file.path, Math.min(Number(row.last_acked_ts) || 0, since), now);
+        await queues.updateIngestPending(file.path, Math.min(Number(row.last_acked_ts) || 0, since), now);
       } else {
         const st = file.mtime !== undefined ? { mtime: file.mtime, size: file.size } : statFile(file.path);
         if (!st) {
           out.skipped.push({ path: file.path, reason: 'not_found' });
           continue;
         }
-        queues.insertIngestFileIfMissing({
+        await queues.insertIngestFileIfMissing({
           path: file.path, mtime: Number(st.mtime), size: Number(st.size), lastAcked: since, updatedTs: now,
         });
       }

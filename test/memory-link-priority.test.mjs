@@ -46,7 +46,7 @@ const rows = (db) => db.prepare('SELECT src, dst, origin FROM memory_link ORDER 
 const edges = (db, src) =>
   db.prepare("SELECT dst, origin FROM memory_link WHERE src=? AND rel='supersedes' ORDER BY dst").all(src).map(plain);
 
-test('schema：partial unique 已从 DDL 撤掉，DDL 会主动 drop 旧索引', () => {
+test('schema：partial unique 已从 DDL 撤掉，DDL 会主动 drop 旧索引', async () => {
   assert.ok(DDL.includes('DROP INDEX IF EXISTS uq_memory_link_supersedes_src'));
   assert.ok(!/CREATE UNIQUE INDEX[^;]*uq_memory_link_supersedes_src/.test(DDL));
   // 真建一遍：同一个 src 允许两条 supersedes
@@ -59,7 +59,7 @@ test('schema：partial unique 已从 DDL 撤掉，DDL 会主动 drop 旧索引',
   db.close();
 });
 
-test('queue 写边成功，同 dst 重复写返回 edge_exists 且不增行', () => {
+test('queue 写边成功，同 dst 重复写返回 edge_exists 且不增行', async () => {
   const db = makeDb();
   const first = writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'queue', now: 1 });
   assert.equal(first.ok, true);
@@ -70,7 +70,7 @@ test('queue 写边成功，同 dst 重复写返回 edge_exists 且不增行', ()
   db.close();
 });
 
-test('curate 不覆盖 queue：不同 dst 写不进去，queue 那条留着', () => {
+test('curate 不覆盖 queue：不同 dst 写不进去，queue 那条留着', async () => {
   const db = makeDb();
   writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'queue', now: 1 });
   const r = writeSupersedesLink(db, { src: 'new1', dst: 'oldB', origin: 'curate', now: 2 });
@@ -80,7 +80,7 @@ test('curate 不覆盖 queue：不同 dst 写不进去，queue 那条留着', ()
   db.close();
 });
 
-test('queue 覆盖 legacy：不同 dst 时顶掉 legacy 边，只留 queue', () => {
+test('queue 覆盖 legacy：不同 dst 时顶掉 legacy 边，只留 queue', async () => {
   const db = makeDb();
   writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'legacy', now: 1 });
   const r = writeSupersedesLink(db, { src: 'new1', dst: 'oldB', origin: 'queue', now: 2 });
@@ -90,7 +90,7 @@ test('queue 覆盖 legacy：不同 dst 时顶掉 legacy 边，只留 queue', () 
   db.close();
 });
 
-test('queue 覆盖 legacy：同 dst 时升级 origin，不产生第二行', () => {
+test('queue 覆盖 legacy：同 dst 时升级 origin，不产生第二行', async () => {
   const db = makeDb();
   writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'legacy', now: 1 });
   const r = writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'queue', now: 2 });
@@ -99,7 +99,7 @@ test('queue 覆盖 legacy：同 dst 时升级 origin，不产生第二行', () =
   db.close();
 });
 
-test('curate 覆盖 legacy，但 legacy 抢不动 curate（src_locked）', () => {
+test('curate 覆盖 legacy，但 legacy 抢不动 curate（src_locked）', async () => {
   const db = makeDb();
   writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'legacy', now: 1 });
   const up = writeSupersedesLink(db, { src: 'new1', dst: 'oldB', origin: 'curate', now: 2 });
@@ -112,7 +112,7 @@ test('curate 覆盖 legacy，但 legacy 抢不动 curate（src_locked）', () =>
   db.close();
 });
 
-test('legacy 在 queue 边面前一律挡住（queue_edge_kept）', () => {
+test('legacy 在 queue 边面前一律挡住（queue_edge_kept）', async () => {
   const db = makeDb();
   writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'queue', now: 1 });
   const r = writeSupersedesLink(db, { src: 'new1', dst: 'oldB', origin: 'legacy', now: 2 });
@@ -122,7 +122,7 @@ test('legacy 在 queue 边面前一律挡住（queue_edge_kept）', () => {
   db.close();
 });
 
-test('同级不同 dst 允许多目标并存（取代是一对多）', () => {
+test('同级不同 dst 允许多目标并存（取代是一对多）', async () => {
   const db = makeDb();
   assert.equal(writeSupersedesLink(db, { src: 'new1', dst: 'oldA', origin: 'queue', now: 1 }).ok, true);
   const r = writeSupersedesLink(db, { src: 'new1', dst: 'oldB', origin: 'queue', now: 2 });
@@ -134,7 +134,7 @@ test('同级不同 dst 允许多目标并存（取代是一对多）', () => {
   db.close();
 });
 
-test('target 不是 active / 自环 / 表不存在都拒绝', () => {
+test('target 不是 active / 自环 / 表不存在都拒绝', async () => {
   const db = makeDb();
   assert.equal(writeSupersedesLink(db, { src: 'new1', dst: 'archivedOld', origin: 'queue' }).reason, 'target_not_active');
   assert.equal(writeSupersedesLink(db, { src: 'new1', dst: 'new1', origin: 'queue' }).reason, 'self_link');
@@ -144,7 +144,7 @@ test('target 不是 active / 自环 / 表不存在都拒绝', () => {
   noTable.close();
 });
 
-test('回填判据：A 拆分血缘 → split_of，B 合并血缘 → merged_into', () => {
+test('回填判据：A 拆分血缘 → split_of，B 合并血缘 → merged_into', async () => {
   const base = { src: 's1', src_status: 'active', src_ts: '2026-11-02', dst: 'd1', dst_id: 'd1', dst_ts: '2026-11-01' };
   assert.equal(classifyEdge({ ...base, source: 'split' }).rel, 'split_of');
   assert.equal(classifyEdge({ ...base, source: 'split:abc' }).rel, 'split_of');
@@ -153,7 +153,7 @@ test('回填判据：A 拆分血缘 → split_of，B 合并血缘 → merged_int
   assert.equal(classifyEdge({ ...base, source: 'sleep', src_status: 'merged' }).rel, 'merged_into');
 });
 
-test('回填判据：C 只认白名单真取代，D 其余跳过', () => {
+test('回填判据：C 只认白名单真取代，D 其余跳过', async () => {
   const [pair] = [...REAL_SUPERSEDES];
   const [src, dst] = pair.split('>');
   assert.equal(REAL_SUPERSEDES.size, 41);
@@ -165,7 +165,7 @@ test('回填判据：C 只认白名单真取代，D 其余跳过', () => {
   assert.equal(other.reason, 'not_audited_supersedes');
 });
 
-test('回填判据：悬空 dst / 自环 / 时间倒挂不建边', () => {
+test('回填判据：悬空 dst / 自环 / 时间倒挂不建边', async () => {
   const base = { src: 's1', src_status: 'archived', src_ts: '2026-11-02', source: 'split' };
   assert.equal(classifyEdge({ ...base, dst: 'd1', dst_id: null, dst_ts: '2026-11-01' }).reason, 'dangling_dst');
   assert.equal(classifyEdge({ ...base, dst: 's1', dst_id: 's1', dst_ts: '2026-11-01' }).reason, 'self_loop');

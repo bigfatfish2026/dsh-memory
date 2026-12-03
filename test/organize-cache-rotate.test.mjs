@@ -47,7 +47,7 @@ function archiveRows(cfg) {
   return rows;
 }
 
-test('超阈值：只留最新 200 条，最旧的溢出去归档', () => {
+test('超阈值：只留最新 200 条，最旧的溢出去归档', async () => {
   const { cfg } = tmpCfg();
   const cache = makeCache(250);
   const v = trimOrganizeCache(cfg, cache);
@@ -63,7 +63,7 @@ test('超阈值：只留最新 200 条，最旧的溢出去归档', () => {
   assert.notEqual(v.kept[keyOf(250)], undefined);
 });
 
-test('未超阈值：原样返回，不建目录、不写文件', () => {
+test('未超阈值：原样返回，不建目录、不写文件', async () => {
   const { cfg } = tmpCfg();
   const cache = makeCache(200);
   const v = trimOrganizeCache(cfg, cache);
@@ -72,7 +72,7 @@ test('未超阈值：原样返回，不建目录、不写文件', () => {
   assert.equal(fs.existsSync(cfg.organizeArchiveDir), false);
 });
 
-test('跨月分卷：按写入时间归属月份，各进各的 gzip', () => {
+test('跨月分卷：按写入时间归属月份，各进各的 gzip', async () => {
   const { cfg } = tmpCfg({ organizeCacheMax: 1 });
   const sep = Date.UTC(2026, 8, 10, 12, 0, 0);
   const oct = Date.UTC(2026, 9, 2, 3, 0, 0);
@@ -98,7 +98,7 @@ test('跨月分卷：按写入时间归属月份，各进各的 gzip', () => {
   ].sort());
 });
 
-test('gzip 内容可解可读：一行一条 {key, value, archivedAt}', () => {
+test('gzip 内容可解可读：一行一条 {key, value, archivedAt}', async () => {
   const { cfg } = tmpCfg({ organizeCacheMax: 1 });
   const cache = makeCache(3);
   const now = Date.UTC(2026, 10, 9, 14, 30, 0);
@@ -120,7 +120,7 @@ test('gzip 内容可解可读：一行一条 {key, value, archivedAt}', () => {
   assert.equal(zlib.gunzipSync(buf).toString('utf8').trim().split('\n').length, files[0].count);
 });
 
-test('归档条数守恒：归档 + 主文件 = 迁移前总数', () => {
+test('归档条数守恒：归档 + 主文件 = 迁移前总数', async () => {
   const { cfg } = tmpCfg();
   const cache = makeCache(255);
   const before = Object.keys(cache).length;
@@ -130,7 +130,7 @@ test('归档条数守恒：归档 + 主文件 = 迁移前总数', () => {
   assert.equal(new Set(rows.map((r) => r.key)).size, rows.length);
 });
 
-test('目录不可写：不丢条目，只 warn，返回原 cache', () => {
+test('目录不可写：不丢条目，只 warn，返回原 cache', async () => {
   const { dir, cfg } = tmpCfg();
   const blocker = path.join(dir, 'not-a-dir');
   fs.writeFileSync(blocker, 'x');
@@ -146,7 +146,7 @@ test('目录不可写：不丢条目，只 warn，返回原 cache', () => {
   assert.match(warns[0], /主文件保持原样/);
 });
 
-test('重复迁移幂等：同一批 cache 跑两次，归档不重复写', () => {
+test('重复迁移幂等：同一批 cache 跑两次，归档不重复写', async () => {
   const { cfg } = tmpCfg();
   const cache = makeCache(230);
   const first = trimOrganizeCache(cfg, cache);
@@ -165,7 +165,7 @@ test('重复迁移幂等：同一批 cache 跑两次，归档不重复写', () =
   assert.equal(Object.keys(third.kept).length, 200);
 });
 
-test('加载路径不读归档：归档里有坏文件也照常读主文件', () => {
+test('加载路径不读归档：归档里有坏文件也照常读主文件', async () => {
   const { cfg } = tmpCfg();
   const cache = makeCache(3);
   fs.mkdirSync(cfg.organizeArchiveDir, { recursive: true });
@@ -179,14 +179,14 @@ test('加载路径不读归档：归档里有坏文件也照常读主文件', ()
   assert.deepEqual(Object.keys(readState(cfg).organizeCache).sort(), Object.keys(cache).sort());
 });
 
-test('默认值：上限 200、归档目录跟 stateFile 同级', () => {
+test('默认值：上限 200、归档目录跟 stateFile 同级', async () => {
   assert.equal(DEFAULT_CACHE_MAX, 200);
   const cfg = { stateFile: '/x/y/sleep.state.json' };
   assert.equal(archiveDirOf(cfg), path.join('/x/y', 'organize-archive'));
   assert.equal(archiveDirOf({ ...cfg, organizeArchiveDir: '/z/arch' }), '/z/arch');
 });
 
-test('同月文件已存在：旧行原样保留，只追加新行（不覆盖、不删）', () => {
+test('同月文件已存在：旧行原样保留，只追加新行（不覆盖、不删）', async () => {
   const { cfg } = tmpCfg({ organizeCacheMax: 1 });
   const month = '2026-11';
   fs.mkdirSync(cfg.organizeArchiveDir, { recursive: true });

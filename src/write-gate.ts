@@ -8,7 +8,9 @@
  * 设计见 docs/sleep-pipeline-redesign.md 第 1(a)、2.3 节。
  */
 import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from './store/sqlite-backend.js';
+import type { BackendAsync } from './store/backend-async.js';
+import type { StoreDb } from './store/sql/types.js';
+import { backendTarget } from './store/backend-target.js';
 import { sha1Hex } from './fingerprint.js';
 import { relatedEntriesScored } from './related.js';
 import type { MemoryRecord } from './store/types.js';
@@ -34,11 +36,13 @@ export interface GateVerdict {
 
 /** 闸的落点：裸 sqlite 连接（有 prepare）、带 db() 的 store，或只带 db() 属性的 store 壳。 */
 export interface GateStore {
+  backend?: import('./store/backend-async.js').BackendAsync<import('./store/sql/types.js').StoreDb>;
   prepare?: (sql: string) => unknown;
   db?: (() => DatabaseSync) | DatabaseSync;
+  memories?: unknown;
   listAll?: () => MemoryRecord[];
   metas?: () => MemoryRecord[];
-  vectors?: { knn?: KnnFn };
+  vectors?: { knn?: KnnFn; search?: (...args: never[]) => unknown };
   knn?: KnnFn;
 }
 
@@ -69,11 +73,12 @@ export function hashText(text: unknown): string {
   return sha1Hex(normalizeText(text));
 }
 
-function dbOf(target: GateStore): DatabaseSync {
-  if (target && typeof target.prepare === 'function') return target as DatabaseSync;
-  if (target && typeof target.db === 'function') return (target.db as () => DatabaseSync)();
-  if (target && target.db && typeof (target.db as DatabaseSync).prepare === 'function') return target.db as DatabaseSync;
-  throw new Error('write-gate: 需要 sqlite 连接或带 db() 的 store');
+function backendOfGate(target: GateStore): BackendAsync<StoreDb> {
+  if (target && target.backend) return target.backend;
+  if (target && typeof target.prepare === 'function') return backendTarget(target as unknown as DatabaseSync);
+  if (target && typeof target.db === 'function') return backendTarget((target.db as () => DatabaseSync)());
+  if (target && target.db) return backendTarget(target.db as DatabaseSync);
+  return backendTarget(target as never);
 }
 
 function parseEntities(value: unknown): string[] {
@@ -87,16 +92,15 @@ function parseEntities(value: unknown): string[] {
   }
 }
 
-function metasOf(target: GateStore, db: DatabaseSync): MemoryRecord[] {
+async function metasOf(target: GateStore, backend: BackendAsync<StoreDb>): Promise<MemoryRecord[]> {
   if (target && typeof target.listAll === 'function') return target.listAll();
   if (target && typeof target.metas === 'function') return target.metas();
-  return backendOf(db).memories.gateRows()
+  return (await backend.memories.gateRows())
     .map((row) => ({ ...row, entities: parseEntities(row.entities) })) as MemoryRecord[];
 }
 
 function knnOf(target: GateStore, opts: FindOpts): KnnFn | null {
   if (typeof opts.knn === 'function') return opts.knn;
-  if (target && target.vectors && typeof target.vectors.knn === 'function') return target.vectors.knn.bind(target.vectors);
   if (target && typeof target.knn === 'function') return target.knn.bind(target);
   return null;
 }
@@ -116,30 +120,31 @@ function knnOf(target: GateStore, opts: FindOpts): KnnFn | null {
  * @returns {Promise<{hash:Array, knn:Array, related:Array, hashValue:string}>}
  */
 export async function findCandidates(target: GateStore, text: unknown, opts: FindOpts = {}): Promise<CandidateHints> {
-  const db = dbOf(target);
+  const backend = backendOfGate(target);
   const k = Math.max(1, Number(opts.k) || 10);
   const exclude = new Set((opts.excludeIds || []).map(String));
   const body = String(text ?? '').trim();
   const hashValue = hashText(body);
 
-  const hash = backendOf(db).memories.allIdText()
+  const hash = (await backend.memories.allIdText())
     .map((row) => ({ id: String(row.id), text: row.text, hash: hashText(row.text) }))
     .filter((row) => row.hash === hashValue && !exclude.has(row.id));
 
   let knn: Array<{ id: string; similarity: number }> = [];
   const knnFn = knnOf(target, opts);
-  if (knnFn) {
+  if (knnFn || backend.vectorSearch) {
     let vec = opts.vector;
     if (!vec && typeof opts.embed === 'function') vec = await opts.embed(body);
     if (vec) {
-      knn = (knnFn(vec, k) || [])
+      const hits = knnFn ? await knnFn(vec, k) : await backend.vectorSearch(vec, k);
+      knn = (hits || [])
         .map((hit) => ({ id: String(hit.id), similarity: Number(hit.similarity) }))
         .filter((hit) => !exclude.has(hit.id))
         .slice(0, k);
     }
   }
 
-  const related = relatedEntriesScored(body, opts.entities || [], metasOf(target, db), 8)
+  const related = relatedEntriesScored(body, opts.entities || [], await metasOf(target, backend), 8)
     .filter(({ m }) => !exclude.has(String(m.id)))
     .map(({ m, score }) => ({ id: String(m.id), text: m.text, score, source: 'related' }));
 
@@ -208,11 +213,11 @@ export async function judge(candidate: { text?: unknown; hash?: string }, hints:
  * @param {{verdict:string, matchedId?:string|null, reason?:string}} result
  * @returns {{hash:string, id:number|bigint}}
  */
-export function recordDiscard(target: GateStore, item: { text?: unknown; sourceFile?: string; source_file?: string }, result: { verdict?: string; matchedId?: string | null; reason?: string }): { hash: string; id: number | bigint } {
-  const db = dbOf(target);
+export async function recordDiscard(target: GateStore, item: { text?: unknown; sourceFile?: string; source_file?: string }, result: { verdict?: string; matchedId?: string | null; reason?: string }): Promise<{ hash: string; id: number | bigint }> {
+  const backend = backendOfGate(target);
   const text = String(item?.text ?? '').trim();
   const hash = hashText(text);
-  const id = backendOf(db).discards.record({
+  const id = await backend.discards.record({
     hash, text, matchedId: result?.matchedId || null, verdict: result?.verdict || null,
     reason: result?.reason || null, sourceFile: item?.sourceFile || item?.source_file || null,
   });
@@ -227,9 +232,9 @@ export function recordDiscard(target: GateStore, item: { text?: unknown; sourceF
  * 现在汇总直接用「轮开始时/收尾时」两次行数差，报的是真实落账条数；提案打回另列。
  * 表不在就返回 0，不让对账把整轮拖死。
  */
-export function discardCountOf(target: GateStore): number {
+export async function discardCountOf(target: GateStore): Promise<number> {
   try {
-    return backendOf(dbOf(target)).discards.count();
+    return await backendOfGate(target).discards.count();
   } catch {
     return 0;
   }
@@ -253,7 +258,7 @@ export async function gate(target: GateStore, item: { text?: unknown; entities?:
   const result = await judge({ ...item, text }, hints, opts);
   let discarded = false;
   if (result.verdict === 'DUPLICATE') {
-    recordDiscard(target, item, result);
+    await recordDiscard(target, item, result);
     discarded = true;
   }
   return { ...result, discarded };

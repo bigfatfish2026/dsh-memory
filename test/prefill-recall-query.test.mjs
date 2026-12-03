@@ -86,7 +86,7 @@ test('剔除后仍超 500 字 → 正常截断到 500', async () => {
   assert.equal(sent[0], long.slice(0, 500));
 });
 
-test('recallQuery 本身：单字符括号行不算包裹，正文里的括号不误伤', () => {
+test('recallQuery 本身：单字符括号行不算包裹，正文里的括号不误伤', async () => {
   assert.equal(recallQuery('（'), '（');
   assert.equal(recallQuery('（看看这个）'), '（看看这个）');
   assert.equal(recallQuery('（看看这个）\n真的问题'), '真的问题');

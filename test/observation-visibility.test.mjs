@@ -20,6 +20,9 @@ import { createStore, registerStoreTools } from '../lib/store.js';
 import { setupAutoPrefill } from '../lib/prefill.js';
 import { applyCurateSchema } from '../scripts/apply-curate-schema.mjs';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -65,7 +68,7 @@ const vecOf = (cos) => [cos, Math.sqrt(Math.max(0, 1 - cos * cos)), 0, 0];
  * @param {object} opts.seeds 直接写进 memories + 向量索引的种子行
  * @param {boolean} opts.withLink 是否建 memory_link（观察证据边要它）
  */
-function makeStore({ seeds = [], withLink = false } = {}) {
+async function makeStore({ seeds = [], withLink = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-observation-visibility-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -113,13 +116,13 @@ function makeStore({ seeds = [], withLink = false } = {}) {
     logger: { info() {}, warn() {} },
     pipeline: { textLint: false, writeGate: false },
   };
-  return { store: createStore(cfg), cfg, dir, dbPath };
+  return { store: await readyStore(cfg), cfg, dir, dbPath };
 }
 
 test('默认召回：pending_review 的自动观察不出现，active 的自动观察出现；管理视图能看见', async () => {
   const activeText = '树莓派 2026-11-21 运行稳定，温度与内存都正常';
   const reviewText = '树莓派 2026-11-21 温度偏高，等待复核后再采信';
-  const { store } = makeStore({
+  const { store } = await makeStore({
     seeds: [
       { id: 'm_ev1', text: '树莓派 2026-11-21 温度 45 度，风扇转速正常', entities: ['树莓派'], cos: 0.9 },
       { id: 'm_obs_ok', text: activeText, type: 'observation', entities: ['树莓派'], autoObservation: true, cos: 0.95 },
@@ -138,7 +141,7 @@ test('默认召回：pending_review 的自动观察不出现，active 的自动�
 
 test('手工 observation 行为不变：archived 仍按非 active 0.3 权重留影子', async () => {
   const manualText = '风扇转速三千转，散热片是铜的';
-  const { store } = makeStore({
+  const { store } = await makeStore({
     seeds: [
       { id: 'm_world', text: '磁盘空间还剩百分之十五，暂时不用清', cos: 0.7 },
       // 手工写的观察：没有 extra.autoObservation，archived 也只是影子
@@ -154,7 +157,7 @@ test('手工 observation 行为不变：archived 仍按非 active 0.3 权重留�
 });
 
 test('memory_entity：pending_review 不计数不列出；active 观察带证据 id 并渲染证据链', async () => {
-  const { store } = makeStore({ withLink: true });
+  const { store } = await makeStore({ withLink: true });
   const a = await store.save('2026-11-21 树莓派温度 45 度，风扇转速正常', ['infra'], 'agent', {
     type: 'world', entities: ['树莓派'],
   });
@@ -172,7 +175,7 @@ test('memory_entity：pending_review 不计数不列出；active 观察带证据
     text: reviewText, entities: ['树莓派'], evidenceIds: [a.id, b.id],
   }, { status: 'pending_review' });
 
-  const view = store.entityView('树莓派');
+  const view = await store.entityView('树莓派');
   assert.equal(view.counts.observation, 1, 'observation 计数只算可见观察');
   assert.equal(view.total, 3, 'world 两条 + active 观察一条');
   assert.ok(!view.items.some((it) => it.text === reviewText), 'pending_review 不列出');

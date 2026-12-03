@@ -12,10 +12,11 @@
  * 表由 scripts/apply-curate-schema.mjs 建，本文件不建表；缺表由调用方决定跳过。
  */
 import os from 'node:os';
-import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from './store/sqlite-backend.js';
 import { createLedger } from './ledger.js';
-import type { Ledger, LedgerCounts, LedgerId, LedgerItem, LedgerOps } from './ledger.js';
+import type { Ledger, LedgerCounts, LedgerId, LedgerItem } from './ledger.js';
+import type { AsyncLedgerOps } from './store/backend-async.js';
+import { backendTarget } from './store/backend-target.js';
+import type { BackendTarget } from './store/backend-target.js';
 
 /**
  * 领到手的 curate 行：ledger 的 LedgerItem 加这张表的键列。
@@ -50,17 +51,17 @@ export const BACKOFF_MS = [60000, 5 * 60000, 30 * 60000];
 export const BATCH = 8;
 
 /** 三张表在不在（curate_run 也要，消费端写 run 记录才有意义）。 */
-export function hasCurateTables(db: DatabaseSync | null | undefined): boolean {
-  if (!db) return false;
+export async function hasCurateTables(target: BackendTarget | null | undefined): Promise<boolean> {
+  if (!target) return false;
   try {
-    return backendOf(db).queues.hasCurateTables();
+    return await backendTarget(target).queues.hasCurateTables();
   } catch {
     return false;
   }
 }
 
 /** 缺表提示每连接只打一次：表没建时每写一条记忆都 WARN 会把 memory_store.log 刷满。 */
-const NO_TABLE_WARNED = new WeakSet<DatabaseSync>();
+const NO_TABLE_WARNED = new WeakSet<object>();
 
 /** 本进程的租约 owner：host:pid，排障时一眼看出是谁领的。 */
 export function leaseOwner(): string {
@@ -71,12 +72,12 @@ export function leaseOwner(): string {
  * curate_queue 的表适配器：SQL 留在这里，状态机在 ledger。
  * 字段/状态名跟表走，ledger 只认「待领 / 在跑 / 完成 / 死 / 跳过」五个语义。
  */
-export function curateQueueOps(db: DatabaseSync): LedgerOps {
-  return backendOf(db).queues.curateOps({ channel: CHANNEL, kind: KIND, leaseMs: LEASE_MS });
+export function curateQueueOps(target: BackendTarget): Promise<AsyncLedgerOps> {
+  return backendTarget(target).queues.curateOps({ channel: CHANNEL, kind: KIND, leaseMs: LEASE_MS });
 }
 
 /** 建这张表的账本。阈值/退避/attempts 时机都由这里传，ledger 不硬编码。 */
-export function curateLedger(db: DatabaseSync, { leaseMs = LEASE_MS }: { leaseMs?: number } = {}): Ledger {
+export async function curateLedger(target: BackendTarget, { leaseMs = LEASE_MS }: { leaseMs?: number } = {}): Promise<Ledger> {
   return createLedger({
     channel: `curate/${KIND}`,
     kinds: [KIND],
@@ -84,7 +85,7 @@ export function curateLedger(db: DatabaseSync, { leaseMs = LEASE_MS }: { leaseMs
     leaseMs: Number(leaseMs) || LEASE_MS,
     attemptsAt: 'claim',
     backoffMs: (attempts) => BACKOFF_MS[Math.min(Math.max(Number(attempts) || 1, 1) - 1, BACKOFF_MS.length - 1)],
-    ops: curateQueueOps(db),
+    ops: await curateQueueOps(target),
   });
 }
 
@@ -99,17 +100,17 @@ export function curateLedger(db: DatabaseSync, { leaseMs = LEASE_MS }: { leaseMs
  * @param {(line:string)=>void} [item.log]
  * @returns {{key:string, id:number|null, created:boolean}|null} 没有库/没表/失败返回 null
  */
-export function enqueueEntityExtract(db: DatabaseSync | null, item: EnqueueEntityExtractOptions = {}): { key: string; id: number | null; created: boolean } | null {
+export async function enqueueEntityExtract(target: BackendTarget | null, item: EnqueueEntityExtractOptions = {}): Promise<{ key: string; id: number | null; created: boolean } | null> {
   const memoryId = String(item.memoryId || '').trim();
   const log = typeof item.log === 'function' ? item.log : null;
   if (!memoryId) return null;
-  if (!db) {
+  if (!target) {
     log?.(`[entity-queue] 没有库可入队 memory=${memoryId}`);
     return null;
   }
-  if (!hasCurateTables(db)) {
-    if (!NO_TABLE_WARNED.has(db)) {
-      NO_TABLE_WARNED.add(db);
+  if (!(await hasCurateTables(target))) {
+    if (!NO_TABLE_WARNED.has(target as object)) {
+      NO_TABLE_WARNED.add(target as object);
       log?.('[entity-queue] curate_queue/curate_run 不在，入队静默跳过（先跑 scripts/apply-curate-schema.mjs）');
     }
     return null;
@@ -121,9 +122,9 @@ export function enqueueEntityExtract(db: DatabaseSync | null, item: EnqueueEntit
   }
   const now = Number(item.now) || Date.now();
   try {
-    const queues = backendOf(db).queues;
-    const before = queues.curateQueueRow(CHANNEL, KIND, memoryId);
-    const id = queues.enqueueCurate({
+    const queues = backendTarget(target).queues;
+    const before = await queues.curateQueueRow(CHANNEL, KIND, memoryId);
+    const id = await queues.enqueueCurate({
       channel: CHANNEL, kind: KIND, dedupeKey: memoryId, payload,
       priority: Number(item.priority) || 50, now,
     });
@@ -138,26 +139,26 @@ export function enqueueEntityExtract(db: DatabaseSync | null, item: EnqueueEntit
  * 原子领取：两步 CAS（先选后改，UPDATE 带 state='ready' 条件），逻辑在 ledger。
  * @returns {Array<{id:number, dedupe_key:string, payload_json:string, attempts:number, next_try_at:number}>}
  */
-export function claimBatch(db: DatabaseSync | null, { owner = leaseOwner(), batch = BATCH, now = Date.now(), leaseMs = LEASE_MS }: { owner?: string; batch?: number; now?: number; leaseMs?: number } = {}): CurateClaim[] {
-  if (!db || !hasCurateTables(db)) return [];
-  return curateLedger(db, { leaseMs }).claim(batch, { now, owner }) as CurateClaim[];
+export async function claimBatch(target: BackendTarget | null, { owner = leaseOwner(), batch = BATCH, now = Date.now(), leaseMs = LEASE_MS }: { owner?: string; batch?: number; now?: number; leaseMs?: number } = {}): Promise<CurateClaim[]> {
+  if (!target || !(await hasCurateTables(target))) return [];
+  return await (await curateLedger(target, { leaseMs })).claim(batch, { now, owner }) as CurateClaim[];
 }
 
 /** 一批处理完：逐条 state='done'，返回真正改到的条数。 */
-export function markDone(db: DatabaseSync | null, ids: LedgerId[] | null | undefined, { now = Date.now() }: { now?: number } = {}): number {
-  if (!db || !ids?.length) return 0;
-  const ledger = curateLedger(db);
+export async function markDone(target: BackendTarget | null, ids: LedgerId[] | null | undefined, { now = Date.now() }: { now?: number } = {}): Promise<number> {
+  if (!target || !ids?.length) return 0;
+  const ledger = await curateLedger(target);
   let n = 0;
-  for (const id of ids) n += Number(ledger.finish(id, { now })) || 0;
+  for (const id of ids) n += Number(await ledger.finish(id, { now })) || 0;
   return n;
 }
 
 /** 一条都没抽到 / 全被闸拒：state='skipped'（不占重试额度）。 */
-export function markSkipped(db: DatabaseSync | null, ids: LedgerId[] | null | undefined, { now = Date.now(), reason = '' }: { now?: number; reason?: string } = {}): number {
-  if (!db || !ids?.length) return 0;
-  const ledger = curateLedger(db);
+export async function markSkipped(target: BackendTarget | null, ids: LedgerId[] | null | undefined, { now = Date.now(), reason = '' }: { now?: number; reason?: string } = {}): Promise<number> {
+  if (!target || !ids?.length) return 0;
+  const ledger = await curateLedger(target);
   let n = 0;
-  for (const id of ids) n += Number(ledger.skip(id, { error: reason, now })) || 0;
+  for (const id of ids) n += Number(await ledger.skip(id, { error: reason, now })) || 0;
   return n;
 }
 
@@ -165,19 +166,19 @@ export function markSkipped(db: DatabaseSync | null, ids: LedgerId[] | null | un
  * 一条失败：attempts 到上限就 dead，否则回 ready 并按阶梯退避。
  * attempts 是领取时 +1 后的值（claimBatch 返回的就是它）。
  */
-export function failOne(db: DatabaseSync | null, { id, attempts, error, now = Date.now() }: { id?: LedgerId | null; attempts?: number; error?: unknown; now?: number } = {}): { state: string; attempts: number; nextTryAt?: number } {
-  if (!db || !id) return { state: 'unknown', attempts: 0 };
-  return curateLedger(db).fail(id, { attempts, error, now });
+export async function failOne(target: BackendTarget | null, { id, attempts, error, now = Date.now() }: { id?: LedgerId | null; attempts?: number; error?: unknown; now?: number } = {}): Promise<{ state: string; attempts: number; nextTryAt?: number }> {
+  if (!target || !id) return { state: 'unknown', attempts: 0 };
+  return (await curateLedger(target)).fail(id, { attempts, error, now });
 }
 
 /** 租约过期的捞回 ready（attempts 领取时已经 +1，这里不再加）。 */
-export function reapExpired(db: DatabaseSync | null, { now = Date.now() }: { now?: number } = {}): number {
-  if (!db || !hasCurateTables(db)) return 0;
-  return curateLedger(db).reap({ now });
+export async function reapExpired(target: BackendTarget | null, { now = Date.now() }: { now?: number } = {}): Promise<number> {
+  if (!target || !(await hasCurateTables(target))) return 0;
+  return (await curateLedger(target)).reap({ now });
 }
 
 /** 队列现状：消费端日志和验收都用它。 */
-export function queueStats(db: DatabaseSync | null | undefined): LedgerCounts | null {
-  if (!db || !hasCurateTables(db)) return null;
-  return curateLedger(db).stats();
+export async function queueStats(target: BackendTarget | null | undefined): Promise<LedgerCounts | null> {
+  if (!target || !(await hasCurateTables(target))) return null;
+  return (await curateLedger(target)).stats();
 }

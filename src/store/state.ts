@@ -7,13 +7,13 @@
  * 一个 state 对象，各模块只拿 state，不另开库、不另存副本。
  *
  * state 上挂的东西分两类：
- *   - 数据：db / metas / snapshotVersion / maxRowSeq / rowSeqById / dim / vecDb /
- *     coarseMatcher / pendingEnqueues / tokenCache / dfCache / 计数；
+ *   - 数据：db（内部兼容面）/ metas / snapshotVersion / maxRowSeq / rowSeqById / dim /
+ *     vecIndex / coarseMatcher / pendingEnqueues / tokenCache / dfCache / 计数；
  *   - 基础设施：connect / tableExists / embedTexts / currentLlm / writeTx /
  *     enqueueEntityLater / attachLlm / flushEntityQueue。
  *
- * vecDb 与 coarseMatcher 的创建留在 store.js：它们必须在 ensureSchema 之后开，
- * 顺序写在一处比藏在 state 构造函数里好查。
+ * coarseMatcher 的创建留在 store.js：它必须在 ensureSchema 之后开，
+ * 顺序写在一处比藏在 state 构造函数里好查；向量视图由 ready() 异步填 state.vecIndex。
  */
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -78,7 +78,7 @@ function createInitialState(cfg: StoreConfig): StoreStateBase {
     maxRowSeq: 0,
     rowSeqById: new Map<string, number>(),
     dim: 0,
-    vecDb: null,
+    vecIndex: new Map<string, Float32Array>(),
     coarseMatcher: null,
     /** 等异步入队落地（测试与关机前收尾用；正常写路径不 await 它）。 */
     pendingEnqueues: [],
@@ -157,10 +157,10 @@ function installRuntime(state: StoreState): void {
   function enqueueEntityLater(memoryId: string): void {
     const p: Promise<void> = new Promise((resolve) => {
       // 不用 unref：这一拍只是把 INSERT 挪出写事务，unref 掉会在进程空闲时把入队直接丢给 GC
-      setImmediate(() => {
+      setImmediate(async () => {
         try {
           if (cfg.entityQueue?.enqueue !== false) {
-            enqueueEntityExtract(state.connect(), {
+            await enqueueEntityExtract(state.backend, {
               memoryId,
               log: (line: string) => logStore(cfg, 'WARN', '实体队列', line),
             });
@@ -228,7 +228,7 @@ export function createStoreState(cfg: StoreConfig): StoreState {
       db.exec('PRAGMA synchronous = NORMAL;');
     } catch { /* PRAGMA 起不来也继续，库照样能读 */ }
     state.db = db;
-    state.backend = createKyselySqliteBackend({
+    const backend = createKyselySqliteBackend({
       dbPath: state.dbPath,
       driver: nodeSqliteDriver(db),
       missingMessage: (missing: string) => {
@@ -237,6 +237,8 @@ export function createStoreState(cfg: StoreConfig): StoreState {
         return message;
       },
     }) as unknown as StoreState['backend'];
+    (backend as { syncDb?: () => DatabaseSync }).syncDb = () => db;
+    state.backend = backend;
     installDb(state, () => state.db as DatabaseSync);
   }
   installRuntime(state);

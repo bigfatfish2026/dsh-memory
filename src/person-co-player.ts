@@ -132,11 +132,11 @@ function eligiblePerson(db: DatabaseSync, entityId: number, roles: Set<string>):
  * 从 sbi 的 speaker 对补团成员：只认 person-resolve 的硬键/名字命中。
  * 角色名反查（hit_role）不算——那是在说「谁演了这个角色」，不是「这个人在这场里」。
  */
-function augmentFromSbi(
+async function augmentFromSbi(
   db: DatabaseSync,
   byCamp: Map<string, Set<number>>,
   { sbiDbPath, log }: { sbiDbPath: string; log: (line: string) => void },
-): { sbiCamps: number; sbiPlayers: number } {
+): Promise<{ sbiCamps: number; sbiPlayers: number }> {
   const empty = { sbiCamps: 0, sbiPlayers: 0 };
   if (!sbiDbPath || !fs.existsSync(sbiDbPath)) {
     log(`[co-player] sbi 库不在（${sbiDbPath || '(未配置)'}），只按 person_plays 重算`);
@@ -148,7 +148,7 @@ function augmentFromSbi(
     const camps = (sbi.prepare('SELECT DISTINCT camp_id FROM chunks').all() as Array<{ camp_id?: unknown }>)
       .map((r) => String(r.camp_id ?? '')).filter(Boolean);
     const resolver = personResolverOf(db);
-    const index = resolver.indexSnapshot();
+    const index = await resolver.indexSnapshot();
     if (!index) {
       log('[co-player] 人物索引不可用，sbi speaker 不参与本轮');
       return empty;
@@ -167,7 +167,7 @@ function augmentFromSbi(
       const players = byCamp.get(camp) ?? new Set<number>();
       let before = players.size;
       for (const name of names) {
-        const hit = resolver.resolveWithIndex(index, name, `c:${camp}`, { campId: camp, playerName: name });
+        const hit = await resolver.resolveWithIndex(index, name, `c:${camp}`, { campId: camp, playerName: name });
         if (!hit.entityId) continue;
         if (hit.path !== 'hit_identifier' && hit.path !== 'hit_name') continue;
         const id = Number(hit.entityId);
@@ -208,10 +208,10 @@ function pairsOf(byCamp: Map<string, Set<number>>): Map<string, Set<string>> {
 }
 
 /** 只算不写：给夜间池与 --dry-run 共用。 */
-export function deriveCoPlayer(
+export async function deriveCoPlayer(
   db: DatabaseSync,
   { sbiDbPath = '', storePath = '', log = null }: CoPlayerRecalcOptions = {},
-): CoPlayerDerived {
+): Promise<CoPlayerDerived> {
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
   const byCamp = playsByCamp(db);
   // person_plays 的 entity_id 理论上都是人，但存量里可能有纯角色实体（角色名被抽成 person 的漏网行）。
@@ -221,7 +221,7 @@ export function deriveCoPlayer(
     for (const id of [...ids]) if (!eligiblePerson(db, id, roles)) ids.delete(id);
   }
   const playsPairs = pairsOf(byCamp).size;
-  const sbi = augmentFromSbi(db, byCamp, { sbiDbPath: sbiDbPath || defaultSbiDbPath(storePath), log: emit });
+  const sbi = await augmentFromSbi(db, byCamp, { sbiDbPath: sbiDbPath || defaultSbiDbPath(storePath), log: emit });
   const pairCamps = pairsOf(byCamp);
   const pairs: CoPlayerPair[] = [...pairCamps.entries()]
     .map(([key, camps]) => {
@@ -246,13 +246,13 @@ export function deriveCoPlayer(
  * 再按本轮派生结果逐 (对, 团) 插一条。单事务、幂等：同一份数据跑两次行数一致。
  * dryRun 只算账、一个字节都不写。
  */
-export function recalcCoPlayer(db: DatabaseSync, opts: CoPlayerRecalcOptions = {}): CoPlayerRecalcResult {
+export async function recalcCoPlayer(db: DatabaseSync, opts: CoPlayerRecalcOptions = {}): Promise<CoPlayerRecalcResult> {
   const { now = Date.now(), dryRun = false, log = null } = opts;
   const emit: (line: string) => void = typeof log === 'function' ? log : () => {};
   if (!backendOf(db).tableExists('person_relations')) {
     throw new Error('recalcCoPlayer：person_relations 表不在，先跑 scripts/apply-person-schema.mjs --apply');
   }
-  const derived = deriveCoPlayer(db, opts);
+  const derived = await deriveCoPlayer(db, opts);
   const planned = derived.pairs.reduce((n, p) => n + p.camps.length, 0);
   const oldRows = backendOf(db).people.countDerivedRelations('co-player', 'derived', false);
 

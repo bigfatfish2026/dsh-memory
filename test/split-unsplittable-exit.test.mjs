@@ -60,14 +60,14 @@ function opRow(db, key) {
   return db.prepare('SELECT status, attempts, last_error, payload_json FROM pending_ops WHERE dedupe_key = ?').get(key);
 }
 
-function enqueueNoCut(db, key, payload) {
-  enqueue(db, 'split_item', key, { source_id: '', text: NO_CUT_TEXT, type: 'world', ...payload });
+async function enqueueNoCut(db, key, payload) {
+  await enqueue(db, 'split_item', key, { source_id: '', text: NO_CUT_TEXT, type: 'world', ...payload });
 }
 
 test('有原条：预检无切点 → done keep_unsplittable，原文不动、库零写', async () => {
   const { db } = tmpDb();
   const store = fakeStore([{ id: 'm_keep', text: NO_CUT_TEXT }]);
-  enqueue(db, 'split_item', 'm_keep', { source_id: 'm_keep', text: NO_CUT_TEXT, type: 'world' });
+  await enqueue(db, 'split_item', 'm_keep', { source_id: 'm_keep', text: NO_CUT_TEXT, type: 'world' });
   const logs = [];
   const stats = await consumeSplitOps({
     db, store, llm: noopLlm(), maxChars: 200, unsplittableExit: 'on', log: (line) => logs.push(line),
@@ -87,7 +87,7 @@ test('有原条：预检无切点 → done keep_unsplittable，原文不动、�
 test('无原条：预检无切点 → 原文落库 tag=unsplit，done landed，第二轮领 0', async () => {
   const { db } = tmpDb();
   const store = fakeStore();
-  enqueueNoCut(db, QUEUE_KEY, {});
+  await enqueueNoCut(db, QUEUE_KEY, {});
   const stats = await consumeSplitOps({
     db, store, llm: noopLlm(), maxChars: 200, unsplittableExit: 'on', log: () => {},
   });
@@ -113,7 +113,7 @@ test('无原条：预检无切点 → 原文落库 tag=unsplit，done landed，�
 test('判定缓存命中：无原条也走出口，不再每轮回队', async () => {
   const { db } = tmpDb();
   const store = fakeStore();
-  enqueueNoCut(db, QUEUE_KEY, {});
+  await enqueueNoCut(db, QUEUE_KEY, {});
   // 有切点的正文才能走到缓存判定（预检只挡完全没切点的）
   const text = '小林去机房巡检时看了风扇的运转情况，顺手记下当天的温湿度与磁盘读数。小林把灰擦干净才走。';
   db.prepare("UPDATE pending_ops SET payload_json=json_set(payload_json,'$.text',?) WHERE dedupe_key=?").run(text, QUEUE_KEY);
@@ -135,7 +135,7 @@ test('判定缓存命中：无原条也走出口，不再每轮回队', async ()
 test('判重：写入闸返回 discarded → done unsplittable_duplicate', async () => {
   const { db } = tmpDb();
   const store = fakeStore([], { saveImpl: async () => ({ discarded: true }) });
-  enqueueNoCut(db, QUEUE_KEY, {});
+  await enqueueNoCut(db, QUEUE_KEY, {});
   const stats = await consumeSplitOps({
     db, store, llm: noopLlm(), maxChars: 200, unsplittableExit: 'on', log: () => {},
   });
@@ -154,7 +154,7 @@ test('正文 lint 拒：done 前抛 LINT_REJECT → dead unsplittable_lint_rejec
       throw error;
     },
   });
-  enqueueNoCut(db, QUEUE_KEY, {});
+  await enqueueNoCut(db, QUEUE_KEY, {});
   const stats = await consumeSplitOps({
     db, store, llm: noopLlm(), maxChars: 200, unsplittableExit: 'on', log: () => {},
   });
@@ -175,7 +175,7 @@ test('写入闸未决：回 pending，attempts 不涨', async () => {
       throw error;
     },
   });
-  enqueueNoCut(db, QUEUE_KEY, {});
+  await enqueueNoCut(db, QUEUE_KEY, {});
   const stats = await consumeSplitOps({
     db, store, llm: noopLlm(), maxChars: 200, unsplittableExit: 'on', log: () => {},
   });
@@ -191,7 +191,7 @@ test('重入幂等：同来源同正文已落库 → 直接 done，不再写一�
   const { db } = tmpDb();
   const partSource = `sleep:split:queue:${QUEUE_KEY}`;
   const store = fakeStore([{ id: 'old_1', text: NO_CUT_TEXT, source: partSource }]);
-  enqueueNoCut(db, QUEUE_KEY, {});
+  await enqueueNoCut(db, QUEUE_KEY, {});
   const stats = await consumeSplitOps({
     db, store, llm: noopLlm(), maxChars: 200, unsplittableExit: 'on', log: () => {},
   });
@@ -204,7 +204,7 @@ test('重入幂等：同来源同正文已落库 → 直接 done，不再写一�
 test("dry 模式：只打 dry=1 日志，库零写、op 仍回队", async () => {
   const { db } = tmpDb();
   const store = fakeStore();
-  enqueueNoCut(db, QUEUE_KEY, {});
+  await enqueueNoCut(db, QUEUE_KEY, {});
   const logs = [];
   const stats = await consumeSplitOps({
     db, store, llm: noopLlm(), maxChars: 200, unsplittableExit: 'dry', log: (line) => logs.push(line),

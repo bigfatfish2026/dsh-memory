@@ -22,6 +22,9 @@ import { estimateTokens } from '../lib/token-window.js';
 import { enqueue, MAX_ATTEMPTS } from '../lib/ingest-index.js';
 import { merge } from '../lib/agents/merge.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -53,7 +56,7 @@ const ITEMS = [
   { id: 'm_2', type: 'world', text: '树莓派风扇转速 3000 转。', ts: '2026-11-01T00:00:00Z', entities: ['树莓派'] },
 ];
 
-function makeStore({ rows = SEEDS, writeGate = false, clusterQuestionMin = 0.78, contextWindowTokens = 0 } = {}) {
+async function makeStore({ rows = SEEDS, writeGate = false, clusterQuestionMin = 0.78, contextWindowTokens = 0 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-truncate-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -103,7 +106,7 @@ function makeStore({ rows = SEEDS, writeGate = false, clusterQuestionMin = 0.78,
     addPassChars: 1000,
     logger: { info() {}, warn() {} },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   return { store, cfg, dir, dbPath };
 }
 
@@ -218,7 +221,7 @@ test('消费侧切批：一批多大由窗口 token 决定（窗口小批多、�
     entities: ['树莓派'],
   }));
   // 窗口 1200：输出预留 300、提示词外壳 600，只剩 300 token 给条目 → 必须切多批
-  const small = makeStore({ rows, contextWindowTokens: 1200 });
+  const small = await makeStore({ rows, contextWindowTokens: 1200 });
   const llmSmall = fakeLlm([updateFirstItem]);
   const sleepSmall = makeSleep(small.store, small.cfg, llmSmall);
   const out = await sleepSmall.organizePass({ dryRun: false });
@@ -235,7 +238,7 @@ test('消费侧切批：一批多大由窗口 token 决定（窗口小批多、�
   assert.equal(llmSmall.calls.length, out.batches);
 
   // 窗口 200000：同样的 30 条一批全塞进去，不再按条数硬切
-  const big = makeStore({ rows, contextWindowTokens: 200000 });
+  const big = await makeStore({ rows, contextWindowTokens: 200000 });
   const llmBig = fakeLlm([updateFirstItem]);
   const sleepBig = makeSleep(big.store, big.cfg, llmBig);
   const bigOut = await sleepBig.organizePass({ dryRun: false });
@@ -244,7 +247,7 @@ test('消费侧切批：一批多大由窗口 token 决定（窗口小批多、�
   assert.equal(itemsOfPrompt(llmBig.calls[0]).length, 30);
 });
 
-test('切批助手：按 token 预算切，预算 0（窗口未知）不切', () => {
+test('切批助手：按 token 预算切，预算 0（窗口未知）不切', async () => {
   const rows = Array.from({ length: 30 }, (_, i) => ({ id: `m_${i + 1}`, text: `第${i + 1}条`, vec: null }));
   const vecOf = new Map(rows.map((r) => [r.id, [1, 0, 0, 0]]));
   const whole = splitAgentBatches({ queue: [{ cluster: rows, score: 1 }], vecOf, budgetTokens: 0 });
@@ -372,7 +375,7 @@ test('撞墙单独记因：finish=length + 双通道空 → reasoning_exhausted�
 });
 
 test('撞墙落账：last_error 以 reasoning_exhausted 开头，不再是 empty_response', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.78 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.78 });
   const llm = fakeLlm([() => [
     { type: 'reasoning-delta', text: '想'.repeat(500) },
     { type: 'finish', reason: { kind: 'length' }, usage: { completionTokens: 6000, reasoningTokens: 5980 } },
@@ -395,7 +398,7 @@ test('撞墙落账：last_error 以 reasoning_exhausted 开头，不再是 empty
 });
 
 test('空 ops 走 noop：不落 pending、不重试，下一轮命中缓存', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.78 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.78 });
   const llm = fakeLlm([() => toolChunks('{"ops":[]}')]);
   const sleep = makeSleep(store, cfg, llm);
 
@@ -458,7 +461,7 @@ test('解析失败：两个通道各留前 600 字，带 finishReason 与 comple
 });
 
 test('解析失败落账：last_error 带原文摘要，不只是 parse_fail 四个字', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.78 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.78 });
   const llm = fakeLlm([brokenChunks]);
   const sleep = makeSleep(store, cfg, llm);
   await sleep.organizePass({ dryRun: false });
@@ -475,7 +478,7 @@ test('解析失败落账：last_error 带原文摘要，不只是 parse_fail 四
 // ── 4a. merge_batch 重放 ───────────────────────────────────────────────
 
 test('merge_batch 重放：账本成员重新提合并，成功一次标 done', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.99 });
   insertPending(dbPath, {
     kind: 'merge_batch',
     key: 'a'.repeat(16),
@@ -493,7 +496,7 @@ test('merge_batch 重放：账本成员重新提合并，成功一次标 done', 
 });
 
 test('merge_batch 重放：失败不换策略、不转 split，只累加 attempts 并留在 pending', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.99 });
   insertPending(dbPath, {
     kind: 'merge_batch',
     key: 'b'.repeat(16),
@@ -526,7 +529,7 @@ test('merge_batch 重放：失败不换策略、不转 split，只累加 attempt
 });
 
 test('merge_batch 重放：成员再多也不按固定条数切小批重排，原账重试', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.99 });
   const ids = ['m_1', 'm_2', 'm_3', 'm_4', 'm_5', 'm_6', 'm_7'];
   insertPending(dbPath, {
     kind: 'merge_batch',
@@ -550,7 +553,7 @@ test('merge_batch 重放：成员再多也不按固定条数切小批重排，�
 // ── 4b. merge_op 重放 ─────────────────────────────────────────────────
 
 test('merge_op 重放：单条修复性重验，通过就落地并标 done', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.99 });
   insertPending(dbPath, {
     kind: 'merge_op',
     key: 'c'.repeat(16),
@@ -576,7 +579,7 @@ test('merge_op 重放：单条修复性重验，通过就落地并标 done', asy
 });
 
 test('merge_op 重放：验不过就记账重试，不再按次数转 split_item', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.99 });
   insertPending(dbPath, {
     kind: 'merge_op',
     key: 'd'.repeat(16),
@@ -605,7 +608,7 @@ test('merge_op 重放：验不过就记账重试，不再按次数转 split_item
 });
 
 test('merge_op 重放：源条已归档但有 payload.source → 照原文验过并收口 replay_source_gone', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.99 });
   insertPending(dbPath, {
     kind: 'merge_op',
     key: 'f'.repeat(16),
@@ -633,7 +636,7 @@ test('merge_op 重放：源条已归档但有 payload.source → 照原文验过
 });
 
 test('merge_op 重放：老账只有 quote、没有 ids/source → 跳过并记 no_source_for_replay', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.99 });
   insertPending(dbPath, {
     kind: 'merge_op',
     key: 'g'.repeat(16),
@@ -653,7 +656,7 @@ test('merge_op 重放：老账只有 quote、没有 ids/source → 跳过并记 
 // ── 4c. dedupe_check 重放 ─────────────────────────────────────────────
 
 test('dedupe_check 重放：重新过写入闸，判得出就补写并标 done', async () => {
-  const { store, cfg, dbPath } = makeStore({ writeGate: true, clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ writeGate: true, clusterQuestionMin: 0.99 });
   const text = '树莓派今天 46 度，风扇 3100 转。';
   store.attachLlm(fakeLlm([brokenChunks]));
   await assert.rejects(store.save(text, [], 'test', { type: 'world', entities: ['树莓派'] }), /写入闸未决/);
@@ -673,7 +676,7 @@ test('dedupe_check 重放：重新过写入闸，判得出就补写并标 done',
 });
 
 test('dedupe_check 重放：一直判不出，attempts 到顶转 dead', async () => {
-  const { store, cfg, dbPath } = makeStore({ writeGate: true, clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ writeGate: true, clusterQuestionMin: 0.99 });
   const text = '树莓派今天 47 度，风扇 3200 转。';
   const broken = () => brokenChunks();
   store.attachLlm(fakeLlm([broken]));
@@ -700,19 +703,19 @@ test('dedupe_check 重放：一直判不出，attempts 到顶转 dead', async ()
 
 // ── 老账本不重置 attempts ──────────────────────────────────────────────
 
-test('enqueue：同一 key 不重置 attempts，只有 payload 变了（新证据）才复活', () => {
-  const { dbPath } = makeStore({ rows: SEEDS });
+test('enqueue：同一 key 不重置 attempts，只有 payload 变了（新证据）才复活', async () => {
+  const { dbPath } = await makeStore({ rows: SEEDS });
   const db = new DatabaseSync(dbPath);
   try {
-    const first = enqueue(db, 'merge_op', 'k1', { text: 'a' }, { reviveDead: true });
+    const first = await enqueue(db, 'merge_op', 'k1', { text: 'a' }, { reviveDead: true });
     assert.equal(Number(first.attempts), 0);
     db.prepare("UPDATE pending_ops SET attempts = 3, status = 'dead' WHERE kind = 'merge_op' AND dedupe_key = 'k1'").run();
 
-    const same = enqueue(db, 'merge_op', 'k1', { text: 'a' }, { reviveDead: true });
+    const same = await enqueue(db, 'merge_op', 'k1', { text: 'a' }, { reviveDead: true });
     assert.equal(same.status, 'dead', 'payload 一模一样的老账继续躺着，不无限重试');
     assert.equal(Number(same.attempts), 3);
 
-    const changed = enqueue(db, 'merge_op', 'k1', { text: 'b' }, { reviveDead: true });
+    const changed = await enqueue(db, 'merge_op', 'k1', { text: 'b' }, { reviveDead: true });
     assert.equal(changed.status, 'pending', '新证据要能重放，别被老 attempts 卡死');
     assert.equal(Number(changed.attempts), 0);
   } finally {
@@ -725,7 +728,7 @@ test('enqueue：同一 key 不重置 attempts，只有 payload 变了（新证�
 test('dedupe_check 账本带 ids：update / merge 未决都记得该动哪条', async () => {
   // m_4 的向量和假 embed 输出一致（cos=1.0），正文不同但近似 → 写入闸必须问模型
   const rows4 = [...SEEDS, { id: 'm_4', text: '树莓派风扇转了三千零一转。', vec: [0.9, 0.2, 0.2, 0] }];
-  const { store, dbPath } = makeStore({ rows: rows4, writeGate: true, clusterQuestionMin: 0.99 });
+  const { store, dbPath } = await makeStore({ rows: rows4, writeGate: true, clusterQuestionMin: 0.99 });
   store.attachLlm(fakeLlm([brokenChunks]));
 
   // 改 m_1 的正文、但内容跟 m_4 撞近似（m_1 自己被排除出召回）→ 必须问模型，模型坏了就未决
@@ -745,7 +748,7 @@ test('dedupe_check 账本带 ids：update / merge 未决都记得该动哪条', 
 });
 
 test('dedupe_check 重放：老账没 ids 时按正文 + 实体召回补位，改对条目', async () => {
-  const { store, cfg, dbPath } = makeStore({ writeGate: true, clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ writeGate: true, clusterQuestionMin: 0.99 });
   insertPending(dbPath, {
     kind: 'dedupe_check',
     key: 'h'.repeat(16),
@@ -767,7 +770,7 @@ test('dedupe_check 重放：老账没 ids 时按正文 + 实体召回补位，�
 });
 
 test('dedupe_check 重放：老账 action=merge 但只召回一条 → 按 update 落地，不硬走 merge', async () => {
-  const { store, cfg, dbPath } = makeStore({ writeGate: true, clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ writeGate: true, clusterQuestionMin: 0.99 });
   insertPending(dbPath, {
     kind: 'dedupe_check',
     key: 'i'.repeat(16),
@@ -788,7 +791,7 @@ test('dedupe_check 重放：老账 action=merge 但只召回一条 → 按 updat
 });
 
 test('dedupe_check 重放：召回也找不到 → dead，last_error 写 payload_missing_ids_no_candidate', async () => {
-  const { store, cfg, dbPath } = makeStore({ writeGate: true, clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ writeGate: true, clusterQuestionMin: 0.99 });
   insertPending(dbPath, {
     kind: 'dedupe_check',
     key: 'j'.repeat(16),
@@ -813,7 +816,7 @@ test('dedupe_check 重放：召回也找不到 → dead，last_error 写 payload
 // ── 5. 重放不再按条数预算────────────────────
 
 test('重放全领：5 条 merge_batch 账在同一轮全部试过，不按 replayBudget 截断', async () => {
-  const { store, cfg, dbPath } = makeStore({ clusterQuestionMin: 0.99 });
+  const { store, cfg, dbPath } = await makeStore({ clusterQuestionMin: 0.99 });
   for (let i = 0; i < 5; i += 1) {
     insertPending(dbPath, {
       kind: 'merge_batch',

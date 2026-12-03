@@ -8,6 +8,9 @@ import { applySchema } from '../scripts/apply-pipeline-schema.mjs';
 import { createStore } from '../lib/store.js';
 import { setupSleep } from '../lib/sleep.js';
 
+/** 异步初始化：构造返回后等 ready()，测试里的同步读才有数据。 */
+async function readyStore(cfg) { const store = createStore(cfg); await store.ready(); return store; }
+
 const VEC_SO = path.join(import.meta.dirname, '../node_modules/sqlite-vec-linux-arm64/vec0.so');
 
 const MEMORY_DDL = `CREATE TABLE memories (
@@ -36,7 +39,7 @@ const MERGE_OP = {
   reason: '同一台机器的两条状态',
 };
 
-function makeStore({ agentPipeline = true } = {}) {
+async function makeStore({ agentPipeline = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-merge-pending-'));
   const dbPath = path.join(dir, 'memory.db');
   const db = new DatabaseSync(dbPath, { allowExtension: true });
@@ -82,7 +85,7 @@ function makeStore({ agentPipeline = true } = {}) {
     clusterChanges: 4,
     logger: { info() {}, warn() {} },
   };
-  const store = createStore(cfg);
+  const store = await readyStore(cfg);
   return { store, cfg, dir, dbPath };
 }
 
@@ -128,7 +131,7 @@ function query(dbPath, sql, ...params) {
 }
 
 test('空动作：有效 noop 写 organizeCache，不落 pending，下一轮命中缓存', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const llm = fakeLlm([() => toolChunks('{"ops":[]}')]);
   const sleep = setupSleep({ llm, provide() {}, effect: () => () => {}, tools: { register() {} } }, store, cfg);
 
@@ -157,7 +160,7 @@ test('空动作：有效 noop 写 organizeCache，不落 pending，下一轮命�
 });
 
 test('解析失败：attempts 每轮累加，到第 5 次判死（每轮只问一遍，不无限重试）', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const broken = () => [
     { type: 'text-delta', text: '不是 JSON' },
     { type: 'tool-call-delta', index: 0, name: 'submit_ops', argumentsDelta: '{oops' },
@@ -181,7 +184,7 @@ test('解析失败：attempts 每轮累加，到第 5 次判死（每轮只问�
 });
 
 test('成功提案：不进 pending，合并落库并写 acted 缓存', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const llm = fakeLlm([() => toolChunks(JSON.stringify({ ops: [MERGE_OP] }))]);
   const sleep = setupSleep({ llm, provide() {}, effect: () => () => {}, tools: { register() {} } }, store, cfg);
 
@@ -206,7 +209,7 @@ test('成功提案：不进 pending，合并落库并写 acted 缓存', async ()
 });
 
 test('dryRun：一个字节都不写 pending_ops，也不写 organizeCache', async () => {
-  const { store, cfg, dbPath } = makeStore();
+  const { store, cfg, dbPath } = await makeStore();
   const llm = fakeLlm([() => toolChunks('{"ops":[]}')]);
   const sleep = setupSleep({ llm, provide() {}, effect: () => () => {}, tools: { register() {} } }, store, cfg);
 
@@ -218,7 +221,7 @@ test('dryRun：一个字节都不写 pending_ops，也不写 organizeCache', asy
 });
 
 test('开关默认关：organizePass 仍走老分簇路径（dry 跑，行为未变）', async () => {
-  const { store, cfg, dbPath } = makeStore({ agentPipeline: false });
+  const { store, cfg, dbPath } = await makeStore({ agentPipeline: false });
   const legacy = () => textChunks('{"merge":[],"update":[],"archive":[],"add":[]}');
   const llm = fakeLlm([legacy]);
   const sleep = setupSleep({ llm, provide() {}, effect: () => () => {}, tools: { register() {} } }, store, cfg);

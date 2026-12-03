@@ -18,6 +18,8 @@
  * 2026-11-15：闭包收成 Ledger 类，状态机状态（阈值/租约/退避/适配器/日志）
  * 全是私有字段；createLedger 保留为工厂（测试与旧引用照用），recordAttempt 仍是纯函数。
  */
+import type { AsyncLedgerOps } from './store/backend-async.js';
+
 export const DEFAULT_MAX_ATTEMPTS = 5;
 export const DEFAULT_LEASE_MS = 10 * 60000;
 
@@ -96,6 +98,25 @@ function messageOf(error: unknown): string | null {
   return String((error as Error && ((error as Error).message || error)) || error as string).slice(0, 500);
 }
 
+/** 同步适配器（测试/旧脚本）包成异步面；已经是异步面的原样返回。 */
+function toAsyncOps(ops: LedgerOps | AsyncLedgerOps): AsyncLedgerOps {
+  // 同步适配器包一层 Promise；异步适配器也会被包一层，await 会展开，语义不变。
+  const sync = ops as LedgerOps;
+  return {
+    ready: async () => sync.ready(),
+    select: async (q) => sync.select(q) ?? [],
+    markRunning: async (row, o) => sync.markRunning(row, o),
+    mapClaimed: (row, attempts) => sync.mapClaimed(row, attempts),
+    setDone: async (id, o) => sync.setDone(id, o),
+    setBack: async (id, o) => sync.setBack(id, o),
+    setDead: async (id, o) => sync.setDead(id, o),
+    ...(sync.setSkipped ? { setSkipped: async (id, o) => sync.setSkipped!(id, o) } : {}),
+    reap: async (q) => sync.reap(q),
+    counts: async (q) => sync.counts(q),
+    backState: sync.backState,
+  };
+}
+
 /**
  * 队列状态机。一个实例 = 一张表的一个通道账本；阈值/租约/退避/适配器都是构造参数。
  */
@@ -112,7 +133,7 @@ export class Ledger {
 
   #backoffMs: ((attempts: number) => number) | null;
 
-  #ops: LedgerOps;
+  #ops: AsyncLedgerOps;
 
   #log: (line: string) => void;
 
@@ -135,7 +156,7 @@ export class Ledger {
     leaseMs?: number;
     attemptsAt?: 'claim' | 'fail';
     backoffMs?: ((attempts: number) => number) | null;
-    ops?: LedgerOps;
+    ops?: LedgerOps | AsyncLedgerOps;
     log?: (line: string) => void;
   } = {}) {
     if (!ops) throw new Error('ledger: 缺少 ops 适配器');
@@ -145,7 +166,7 @@ export class Ledger {
     this.#leaseMs = leaseMs;
     this.#attemptsAt = attemptsAt;
     this.#backoffMs = backoffMs;
-    this.#ops = ops;
+    this.#ops = toAsyncOps(ops);
     this.#log = log;
   }
 
@@ -184,14 +205,14 @@ export class Ledger {
    * 领一批：limit 由调用方的并发数决定。
    * @returns {Array<object>} 适配器映射后的统一行（id/kind/dedupeKey/payload/attempts/...）
    */
-  claim(limit: number, { exclude = [], now = Date.now(), owner = '' }: { exclude?: unknown[]; now?: number; owner?: string } = {}): LedgerItem[] {
+  async claim(limit: number, { exclude = [], now = Date.now(), owner = '' }: { exclude?: unknown[]; now?: number; owner?: string } = {}): Promise<LedgerItem[]> {
     const n = Math.max(0, Math.floor(Number(limit) || 0));
-    if (!n || !this.#ops.ready()) return [];
-    const rows = this.#ops.select({ limit: n, exclude, now, kinds: this.#kinds, channel: this.#channel }) || [];
+    if (!n || !(await this.#ops.ready())) return [];
+    const rows = (await this.#ops.select({ limit: n, exclude, now, kinds: this.#kinds, channel: this.#channel })) || [];
     const out = [];
     for (const row of rows) {
       // 两步 CAS：UPDATE 带 state=pending 条件，changes()===1 才算领到；抢不到换下一行。
-      const changes = Number(this.#ops.markRunning(row, { now, owner, leaseMs: this.#leaseMs })) || 0;
+      const changes = Number(await this.#ops.markRunning(row, { now, owner, leaseMs: this.#leaseMs })) || 0;
       if (changes !== 1) continue;
       out.push(this.#ops.mapClaimed(row, this.#claimedAttempts(row.attempts)));
     }
@@ -199,45 +220,45 @@ export class Ledger {
   }
 
   /** 收尾成功：置 done。 */
-  finish(id: LedgerId, { now = Date.now(), error = null }: { now?: number; error?: unknown } = {}): unknown {
-    return this.#ops.setDone(id, { now, message: messageOf(error) }) ?? null;
+  async finish(id: LedgerId, { now = Date.now(), error = null }: { now?: number; error?: unknown } = {}): Promise<unknown> {
+    return (await this.#ops.setDone(id, { now, message: messageOf(error) })) ?? null;
   }
 
   /**
    * 收尾失败：attempts 到阈值转 dead，否则回 pending 并按 backoffMs 排下次到期时间。
    * @param {object} opts.attempts 领取时拿到的 attempts（curate_queue 已含本次，pending_ops 不含）
    */
-  fail(id: LedgerId, { attempts = 0, error = null, now = Date.now() }: { attempts?: number; error?: unknown; now?: number } = {}): { state: string; attempts: number; nextTryAt?: number } {
+  async fail(id: LedgerId, { attempts = 0, error = null, now = Date.now() }: { attempts?: number; error?: unknown; now?: number } = {}): Promise<{ state: string; attempts: number; nextTryAt?: number }> {
     const effective = this.#failedAttempts(attempts);
     const message = messageOf(error);
     if (effective >= this.#maxAttempts) {
-      this.#ops.setDead(id, { message, attempts: effective, now });
+      await this.#ops.setDead(id, { message, attempts: effective, now });
       this.#log(`[ledger:${this.#channel}] dead id=${id} attempts=${effective} 到阈值 ${this.#maxAttempts}`);
       return { state: 'dead', attempts: effective };
     }
     const delay = typeof this.#backoffMs === 'function' ? Math.max(0, Number(this.#backoffMs(effective)) || 0) : 0;
     const nextTryAt = now + delay;
-    this.#ops.setBack(id, { message, attempts: effective, nextTryAt, now });
+    await this.#ops.setBack(id, { message, attempts: effective, nextTryAt, now });
     // 对外报这张表自己的状态名（curate_queue 叫 ready，pending_ops 叫 pending）
     return { state: this.#ops.backState || 'pending', attempts: effective, nextTryAt };
   }
 
   /** 放回 pending 但不记账（attempts 已在别处加过）：只给确实需要的路径用。 */
-  release(id: LedgerId, { error = null, now = Date.now() }: { error?: unknown; now?: number } = {}): { state: string } {
-    this.#ops.setBack(id, { message: messageOf(error), attempts: null, nextTryAt: now, now });
+  async release(id: LedgerId, { error = null, now = Date.now() }: { error?: unknown; now?: number } = {}): Promise<{ state: string }> {
+    await this.#ops.setBack(id, { message: messageOf(error), attempts: null, nextTryAt: now, now });
     return { state: this.#ops.backState || 'pending' };
   }
 
   /** 直接判死（毒账、payload 缺字段这类重试也不会变好的活）。 */
-  kill(id: LedgerId, { error = null, now = Date.now() }: { error?: unknown; now?: number } = {}): { state: 'dead' } {
-    this.#ops.setDead(id, { message: messageOf(error), attempts: null, now });
+  async kill(id: LedgerId, { error = null, now = Date.now() }: { error?: unknown; now?: number } = {}): Promise<{ state: 'dead' }> {
+    await this.#ops.setDead(id, { message: messageOf(error), attempts: null, now });
     return { state: 'dead' };
   }
 
   /** 直接跳过（网关全拒、正文已不存在这类不该占重试额度的活）。 */
-  skip(id: LedgerId, { error = null, now = Date.now() }: { error?: unknown; now?: number } = {}): { state: 'skipped' } {
+  async skip(id: LedgerId, { error = null, now = Date.now() }: { error?: unknown; now?: number } = {}): Promise<{ state: 'skipped' }> {
     if (typeof this.#ops.setSkipped !== 'function') return { state: 'skipped' };
-    this.#ops.setSkipped(id, { message: messageOf(error), now });
+    await this.#ops.setSkipped(id, { message: messageOf(error), now });
     return { state: 'skipped' };
   }
 
@@ -246,13 +267,13 @@ export class Ledger {
    * `lease_expired`；curate_queue：回待领）。返回捞回（含判死）条数。
    * maxAttempts 传给适配器，判死只在适配器那一层落 SQL。
    */
-  reap({ now = Date.now() }: { now?: number } = {}): number {
-    return Number(this.#ops.reap({ now, channel: this.#channel, kinds: this.#kinds, maxAttempts: this.#maxAttempts })) || 0;
+  async reap({ now = Date.now() }: { now?: number } = {}): Promise<number> {
+    return Number(await this.#ops.reap({ now, channel: this.#channel, kinds: this.#kinds, maxAttempts: this.#maxAttempts })) || 0;
   }
 
   /** 分状态计数；通道没活（kinds 为空/表不在）时返回 { total: 0 }。 */
-  stats(): LedgerCounts {
-    return this.#ops.counts({ channel: this.#channel, kinds: this.#kinds }) || { total: 0 } as LedgerCounts;
+  async stats(): Promise<LedgerCounts> {
+    return (await this.#ops.counts({ channel: this.#channel, kinds: this.#kinds })) || { total: 0 } as LedgerCounts;
   }
 }
 

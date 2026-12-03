@@ -16,8 +16,8 @@
  *   source='text'  文本 JSON 回退
  *   source='rule'  规则层直接命中（字面 hash 完全相同 / 相似度没到阈值），没花模型调用
  */
-import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from '../store/sqlite-backend.js';
+import { backendTarget } from '../store/backend-target.js';
+import type { BackendTarget } from '../store/backend-target.js';
 import { findCandidates, judge } from '../write-gate.js';
 import type { CandidateHints, GateStore, GateVerdict, KnnFn } from '../write-gate.js';
 import { maxTokensOption } from '../llm-params.js';
@@ -165,25 +165,16 @@ function parseVerdict(raw: unknown): { verdict: string; matchedId: string | null
   return { verdict, matchedId, reason };
 }
 
-function dbOf(target: unknown): DatabaseSync | null {
-  if (target && typeof (target as DatabaseSync).prepare === 'function') return target as DatabaseSync;
-  if (target && typeof (target as GateStore).db === 'function') return ((target as GateStore).db as () => DatabaseSync)();
-  if (target && (target as GateStore).db && typeof ((target as GateStore).db as DatabaseSync).prepare === 'function') return (target as GateStore).db as DatabaseSync;
-  return null;
-}
-
 /** 给提示词的召回列表：knn / related / hash 合成一份，带 id、text、score、status。 */
-function recallList(target: unknown, hints: CandidateHints): DedupeRecallEntry[] {
-  const db = dbOf(target);
+async function recallList(target: unknown, hints: CandidateHints): Promise<DedupeRecallEntry[]> {
   const meta = new Map<string, { text: unknown; status: unknown }>();
-  if (db) {
-    try {
-      for (const row of backendOf(db).memories.allIdTextStatus() as Array<{ id: unknown; text: unknown; status: unknown }>) {
-        meta.set(String(row.id), { text: row.text, status: row.status || 'active' });
-      }
-    } catch {
-      /* 只影响提示词里的 status，不影响裁决 */
+  try {
+    const backend = backendTarget(target as BackendTarget);
+    for (const row of await backend.memories.allIdTextStatus() as Array<{ id: unknown; text: unknown; status: unknown }>) {
+      meta.set(String(row.id), { text: row.text, status: row.status || 'active' });
     }
+  } catch {
+    /* 只影响提示词里的 status，不影响裁决 */
   }
   const out = new Map<string, DedupeRecallEntry>();
   const push = (id: unknown, text: unknown, score: unknown): void => {
@@ -366,7 +357,7 @@ export async function dedupe(opts: DedupeOptions = {}): Promise<DedupeResult | u
               provider,
               model,
               candidate: input.candidate as DedupeCandidate,
-              recall: recallList(target, input.recall as CandidateHints ?? hints),
+              recall: await recallList(target, input.recall as CandidateHints ?? hints),
               log,
               diagnostics,
               maxTokens,

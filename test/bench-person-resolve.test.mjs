@@ -8,7 +8,7 @@ import { maskIdentifiers } from '../scripts/bench-person-resolve.mjs';
 
 const KEYS = ['ABCDEF0123456789ABCDEF0123456789', 'FEDCBA9876543210FEDCBA9876543210'];
 
-test('标识按 namespace 聚合，键值不进输出', () => {
+test('标识按 namespace 聚合，键值不进输出', async () => {
   const out = maskIdentifiers([
     { namespace: 'qq:group', key: KEYS[0] },
     { namespace: 'qq:group', key: KEYS[1] },

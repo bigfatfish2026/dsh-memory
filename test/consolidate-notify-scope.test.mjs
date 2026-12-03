@@ -120,7 +120,7 @@ function prefsWith(scope, sessionId) {
   return { overrides: {}, presets: {}, sessionIds: { [`qqbot:1905918172:${scope}:PEERID`]: sessionId } };
 }
 
-test('qqScopeOf：按 prefs 的 sessionKey 第三段认 group / c2c，查不到给 null', () => {
+test('qqScopeOf：按 prefs 的 sessionKey 第三段认 group / c2c，查不到给 null', async () => {
   const ctx = (payload) => ({ get: () => ({ payload: () => payload }) });
   assert.equal(qqScopeOf(ctx(prefsWith('group', 'session-a')), 'session-a'), 'group');
   assert.equal(qqScopeOf(ctx(prefsWith('c2c', 'session-b')), 'session-b'), 'c2c');

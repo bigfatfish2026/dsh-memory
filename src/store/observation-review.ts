@@ -19,8 +19,10 @@
  * observation-records → records，而 records / entity-graph 要导入本文件，直接引常量会形成
  * 循环依赖。两处字符串与 observation-records.ts:30、:38 保持一致。
  */
-import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from './sqlite-backend.js';
+import type { BackendAsync } from './backend-async.js';
+import type { StoreDb } from './sql/types.js';
+import { backendTarget } from './backend-target.js';
+import type { BackendTarget } from './backend-target.js';
 import { independentSourceCount, sourceRootsOf } from '../sleep/observation-sources.js';
 import type { EvidenceLink } from '../sleep/observation-sources.js';
 import { enqueueObserveTask } from './observe-queue.js';
@@ -74,10 +76,10 @@ function idsOf(value: unknown): string[] {
 }
 
 /** 按 id 读整行（rowToRecord 会把 extra 摊平回顶层，autoObservation 直接可读）。 */
-function recordsById(db: DatabaseSync, ids: string[]): Map<string, MemoryRecord> {
+async function recordsById(backend: BackendAsync<StoreDb>, ids: string[]): Promise<Map<string, MemoryRecord>> {
   const out = new Map<string, MemoryRecord>();
   if (!ids.length) return out;
-  for (const row of backendOf(db).memories.rowsByIds(ids)) {
+  for (const row of await backend.memories.rowsByIds(ids)) {
     const rec = rowToRecord(row);
     out.set(String(rec.id), rec);
   }
@@ -85,30 +87,29 @@ function recordsById(db: DatabaseSync, ids: string[]): Map<string, MemoryRecord>
 }
 
 /** 一条观察的全部证据边（dst 列表，按建边顺序）。 */
-function evidenceEdges(db: DatabaseSync, observationId: string): string[] {
-  return backendOf(db).links.evidenceOf(observationId);
+function evidenceEdges(backend: BackendAsync<StoreDb>, observationId: string): Promise<string[]> {
+  return backend.links.evidenceOf(observationId);
 }
 
 /** 和这批证据有关的全部边：来源根要把拆分/合并血缘一起看到，不能只看 derived_from。 */
-function linksTouching(db: DatabaseSync, ids: string[]): EvidenceLink[] {
-  return backendOf(db).links.touching(ids) as unknown as EvidenceLink[];
+async function linksTouching(backend: BackendAsync<StoreDb>, ids: string[]): Promise<EvidenceLink[]> {
+  return await backend.links.touching(ids) as unknown as EvidenceLink[];
 }
 
-function deleteEdge(db: DatabaseSync, observationId: string, evidenceId: string): number {
-  return backendOf(db).links.delete(observationId, evidenceId, EVIDENCE_REL);
+function deleteEdge(backend: BackendAsync<StoreDb>, observationId: string, evidenceId: string): Promise<number> {
+  return backend.links.delete(observationId, evidenceId, EVIDENCE_REL);
 }
 
-function moveEdge(db: DatabaseSync, observationId: string, from: string, to: string): number {
-  return backendOf(db).links.move(observationId, from, to, EVIDENCE_REL);
+function moveEdge(backend: BackendAsync<StoreDb>, observationId: string, from: string, to: string): Promise<number> {
+  return backend.links.move(observationId, from, to, EVIDENCE_REL);
 }
 
 /** 观察版本号 +1；meta 缺表/写失败只吞掉（与 observation-records 的 bump 同口径）。 */
-function bumpEpoch(db: DatabaseSync): void {
+async function bumpEpoch(backend: BackendAsync<StoreDb>): Promise<void> {
   try {
-    const backend = backendOf(db);
-    const value = backend.meta.value(EPOCH_KEY);
+    const value = await backend.meta.value(EPOCH_KEY);
     const next = (Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : 0) + 1;
-    backend.meta.set(EPOCH_KEY, String(next));
+    await backend.meta.set(EPOCH_KEY, String(next));
   } catch {
     // 没有 meta 表的老库：状态照样改，版本号下次启动从 0 起算
   }
@@ -129,8 +130,8 @@ function extraOf(record: MemoryRecord): Row {
  * 不用 upsertRow 是因为本函数只拿得到 db（entity-graph 的解挂路径没有 StoreState），
  * 其余列保持原样，`present` 也不改。
  */
-function writeReviewRow(db: DatabaseSync, record: MemoryRecord): void {
-  backendOf(db).memories.writeReview({
+async function writeReviewRow(backend: BackendAsync<StoreDb>, record: MemoryRecord): Promise<void> {
+  await backend.memories.writeReview({
     id: record.id,
     status: record.status,
     reason: record.reason,
@@ -140,18 +141,18 @@ function writeReviewRow(db: DatabaseSync, record: MemoryRecord): void {
 }
 
 /** 观察的实体登记到 observe_task；开关关着或表不在时由 enqueueObserveTask 静默跳过。 */
-function enqueueReview(db: DatabaseSync, record: MemoryRecord, opts: ReviewOptions): void {
+async function enqueueReview(backend: BackendAsync<StoreDb>, record: MemoryRecord, opts: ReviewOptions): Promise<void> {
   if (opts.skipNotify) return;
   if (opts.cfg && opts.cfg.observe?.enabled !== true) return;
   for (const key of entityKeysOf(entityList(record.entities))) {
     let entityId = '';
     try {
-      const id = backendOf(db).entities.idByNorm(key);
+      const id = await backend.entities.idByNorm(key);
       if (id !== null) entityId = String(id);
     } catch {
       entityId = '';
     }
-    enqueueObserveTask(db, key, {
+    await enqueueObserveTask(backend, key, {
       entityId,
       reason: 'review',
       now: opts.now,
@@ -179,23 +180,25 @@ function successorUsable(
  * 调用方必须已经在写事务里；本函数只发单条语句，不自己开事务。
  * 任何异常都吞掉并返回空结果：复核是派生的，不能把证据本身的写路径带崩。
  */
-export function reviewObservationsOnEvidenceChange(
-  db: DatabaseSync | null | undefined,
+export async function reviewObservationsOnEvidenceChange(
+  target: BackendTarget | null | undefined,
   change: EvidenceChange,
   opts: ReviewOptions = {},
-): ReviewResult {
+): Promise<ReviewResult> {
   try {
-    if (!db || !backendOf(db).links.hasTable()) return EMPTY;
+    if (!target) return EMPTY;
+    const backend = backendTarget(target);
+    if (!(await backend.links.hasTable())) return EMPTY;
     const kind = change?.kind;
     if (!['archive', 'merge', 'rewrite', 'unmount'].includes(String(kind))) return EMPTY;
     const evidenceIds = idsOf(change.evidenceIds);
     if (!evidenceIds.length) return EMPTY;
 
     // a. 反查引用这些证据的观察 id（derived_from 的方向是 观察 → 证据）
-    const observationIds = backendOf(db).links.observationsOf(evidenceIds, EVIDENCE_REL);
+    const observationIds = await backend.links.observationsOf(evidenceIds, EVIDENCE_REL);
     if (!observationIds.length) return EMPTY;
 
-    const observationRecords = recordsById(db, observationIds);
+    const observationRecords = await recordsById(backend, observationIds);
     const result: ReviewResult = { reviewed: 0, archived: 0, pending: 0, updated: [] };
     const nowIso = new Date(Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now()).toISOString();
     const evidenceSet = new Set(evidenceIds);
@@ -206,7 +209,7 @@ export function reviewObservationsOnEvidenceChange(
       if (!observation || observation.autoObservation !== true) continue;
       result.reviewed += 1;
 
-      let edges = evidenceEdges(db, observationId);
+      let edges = await evidenceEdges(backend, observationId);
       let edgesChanged = false;
       let needsReview = observation.needsModelReview === true;
 
@@ -214,7 +217,7 @@ export function reviewObservationsOnEvidenceChange(
         // c-archive：证据失效，边直接删（memory_link 是硬删，没有软删列）
         for (const evidenceId of [...edges]) {
           if (!evidenceSet.has(evidenceId)) continue;
-          if (deleteEdge(db, observationId, evidenceId) > 0) {
+          if (await deleteEdge(backend, observationId, evidenceId) > 0) {
             edges = edges.filter((id) => id !== evidenceId);
             edgesChanged = true;
           }
@@ -225,7 +228,7 @@ export function reviewObservationsOnEvidenceChange(
         const successorIds = evidenceIds
           .map((id) => String(successorOf[id] || '').trim())
           .filter(Boolean);
-        const successorRecords = recordsById(db, successorIds);
+        const successorRecords = await recordsById(backend, successorIds);
         for (const evidenceId of [...edges]) {
           if (!evidenceSet.has(evidenceId)) continue;
           const successorId = String(successorOf[evidenceId] || '').trim();
@@ -233,10 +236,10 @@ export function reviewObservationsOnEvidenceChange(
             && successorId !== evidenceId
             && !edges.includes(successorId)
             && successorUsable(observation, successorId, successorRecords);
-          if (usable && moveEdge(db, observationId, evidenceId, successorId) > 0) {
+          if (usable && await moveEdge(backend, observationId, evidenceId, successorId) > 0) {
             edges = edges.map((id) => (id === evidenceId ? successorId : id));
           } else {
-            deleteEdge(db, observationId, evidenceId);
+            await deleteEdge(backend, observationId, evidenceId);
             edges = edges.filter((id) => id !== evidenceId);
           }
           edgesChanged = true;
@@ -247,8 +250,8 @@ export function reviewObservationsOnEvidenceChange(
       }
 
       // d. 用处理后的边重算独立来源（来源根口径，不是条数）
-      const edgeRecords = recordsById(db, edges);
-      const links = linksTouching(db, edges);
+      const edgeRecords = await recordsById(backend, edges);
+      const links = await linksTouching(backend, edges);
       const rootsMap = sourceRootsOf(edgeRecords.values(), links);
       const count = independentSourceCount(edges, rootsMap);
       const allInvalid = edges.length === 0
@@ -275,10 +278,10 @@ export function reviewObservationsOnEvidenceChange(
         updatedAt: nowIso,
       };
       if (needsReview) next.needsModelReview = true;
-      writeReviewRow(db, next);
+      await writeReviewRow(backend, next);
 
       // e. 状态变化：版本号 +1；只有转 pending_review 的观察才登记 review 任务
-      bumpEpoch(db);
+      await bumpEpoch(backend);
       result.updated.push(next);
       if (target === 'archived') {
         result.archived += 1;
@@ -286,7 +289,7 @@ export function reviewObservationsOnEvidenceChange(
         continue;
       }
       result.pending += 1;
-      enqueueReview(db, next, opts);
+      await enqueueReview(backend, next, opts);
     }
 
     return result;

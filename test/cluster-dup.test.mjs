@@ -14,7 +14,7 @@ function nearDupSet(n) {
   return { items, vecOf };
 }
 
-test('近似重复组 3 条：全部进结果，不再只留第一条', () => {
+test('近似重复组 3 条：全部进结果，不再只留第一条', async () => {
   const { items, vecOf } = nearDupSet(3);
   const batches = clusterForSleep(items, vecOf, { maxSize: 30, nearDup: 0.9 });
   const flat = batches.flat().map((m) => m.id).sort();
@@ -23,7 +23,7 @@ test('近似重复组 3 条：全部进结果，不再只留第一条', () => {
   assert.ok(dupBatch, `应有一批装下 3 条，实际批次：${JSON.stringify(batches.map((b) => b.map((m) => m.id)))}`);
 });
 
-test('近似重复组 5 条、maxSize=4：切块后仍一条不丢', () => {
+test('近似重复组 5 条、maxSize=4：切块后仍一条不丢', async () => {
   const { items, vecOf } = nearDupSet(5);
   const batches = clusterForSleep(items, vecOf, { maxSize: 4, nearDup: 0.9 });
   const flat = batches.flat().map((m) => m.id).sort();
@@ -31,7 +31,7 @@ test('近似重复组 5 条、maxSize=4：切块后仍一条不丢', () => {
   assert.equal(batches.every((b) => b.length <= 4), true);
 });
 
-test('混入不相似的条目：近重复组照样完整，普通条目按实体分桶', () => {
+test('混入不相似的条目：近重复组照样完整，普通条目按实体分桶', async () => {
   const { items, vecOf } = nearDupSet(3);
   items.push({ id: 'm_other', text: '风扇转速三千转', tags: [], entities: ['树莓派'] });
   vecOf.set('m_other', Float32Array.from([0, 1, 0, 0]));

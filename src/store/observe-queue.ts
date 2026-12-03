@@ -23,8 +23,8 @@
  * 再被跳过一次（轻量查表，不调模型）。查不到实体行、etype 为空一律放行：和写侧同一口径，
  * 「不知道类型」不当脏键。
  */
-import type { DatabaseSync } from 'node:sqlite';
-import { backendOf } from './sqlite-backend.js';
+import type { BackendTarget } from './backend-target.js';
+import { backendTarget } from './backend-target.js';
 
 /** 默认租约：模型一次生成 + 落库 10 分钟够用；过期由 claim 直接重领，不另跑 reap。 */
 export const OBSERVE_LEASE_MS = 10 * 60 * 1000;
@@ -96,10 +96,10 @@ export interface ObserveSettleOptions {
 }
 
 /** 表在不在：老库没跑迁移时调用方要能优雅跳过。 */
-export function hasObserveTaskTable(db: DatabaseSync | null | undefined): boolean {
-  if (!db) return false;
+export async function hasObserveTaskTable(target: BackendTarget | null | undefined): Promise<boolean> {
+  if (!target) return false;
   try {
-    return backendOf(db).queues.hasObserveTaskTable();
+    return await backendTarget(target).queues.hasObserveTaskTable();
   } catch {
     return false;
   }
@@ -111,11 +111,11 @@ export function hasObserveTaskTable(db: DatabaseSync | null | undefined): boolea
  * 缺 entities 表、查不到行、etype 为空/异常一律返回空串：调用方按「不知道类型」放行，
  * 不因为旧库没跑实体迁移就把登记 / 领活整段关掉。写侧与 claim 侧共用这一处查询。
  */
-export function entityEtypeOf(db: DatabaseSync | null | undefined, key: unknown): string {
+export async function entityEtypeOf(target: BackendTarget | null | undefined, key: unknown): Promise<string> {
   const norm = String(key ?? '').trim();
-  if (!db || !norm) return '';
+  if (!target || !norm) return '';
   try {
-    return backendOf(db).entities.etypeByNorm(norm).trim().toLowerCase();
+    return (await backendTarget(target).entities.etypeByNorm(norm)).trim().toLowerCase();
   } catch {
     return '';
   }
@@ -138,15 +138,15 @@ function messageOf(error: unknown): string {
  *       enqueued_ts 不动（排队先后仍按第一次登记算，避免证据一变更就插队）。
  * 证据变更打断在跑的任务就靠这一条：version 变了，旧结果 complete/fail 都会返回 false。
  */
-export function enqueueObserveTask(
-  db: DatabaseSync | null | undefined,
+export async function enqueueObserveTask(
+  target: BackendTarget | null | undefined,
   entityKey: string,
   opts: EnqueueObserveOptions = {},
-): EnqueueObserveResult | null {
+): Promise<EnqueueObserveResult | null> {
   const key = String(entityKey ?? '').trim();
   const log = typeof opts.log === 'function' ? opts.log : null;
   if (!key) return null;
-  if (!db || !hasObserveTaskTable(db)) {
+  if (!target || !(await hasObserveTaskTable(target))) {
     log?.(`[observe] 没有 observe_task，登记跳过 key=${key}（先跑 scripts/apply-observe-schema.mjs）`);
     return null;
   }
@@ -154,7 +154,7 @@ export function enqueueObserveTask(
   const entityId = String(opts.entityId ?? '');
   const reason = String(opts.reason ?? '');
   try {
-    const out = backendOf(db).queues.enqueueObserveTask({ entityKey: key, entityId, reason, now });
+    const out = await backendTarget(target).queues.enqueueObserveTask({ entityKey: key, entityId, reason, now });
     return { entityKey: key, version: out.version, created: out.created };
   } catch (error) {
     log?.(`[observe] 登记失败 key=${key}：${messageOf(error)}`);
@@ -178,18 +178,18 @@ export function enqueueObserveTask(
  * 不删行、不涨 version、不动 tries，CAS 没改到说明并发改了行，交给下一轮。
  * 查不到实体行 / etype 为空照旧领取（entityEtypeOf 返回空串）。
  */
-export function claimObserveTasks(
-  db: DatabaseSync | null | undefined,
+export async function claimObserveTasks(
+  target: BackendTarget | null | undefined,
   { limit = OBSERVE_BATCH, owner = '', leaseMs = OBSERVE_LEASE_MS, now = Date.now(), log }: ClaimObserveOptions = {},
-): ObserveClaim[] {
-  if (!db || !hasObserveTaskTable(db)) return [];
+): Promise<ObserveClaim[]> {
+  if (!target || !(await hasObserveTaskTable(target))) return [];
   const cap = Math.max(1, toInt(limit, OBSERVE_BATCH));
   const lease = Math.max(1000, toInt(leaseMs, OBSERVE_LEASE_MS));
   const at = toInt(now, Date.now());
   const ownerText = String(owner ?? '');
   const logLine = typeof log === 'function' ? log : null;
-  const queues = backendOf(db).queues;
-  const rows = queues.observeTaskPending(at, cap) as Array<{
+  const queues = backendTarget(target).queues;
+  const rows = await queues.observeTaskPending(at, cap) as Array<{
     entity_key?: unknown;
     entity_id?: unknown;
     status?: unknown;
@@ -202,15 +202,15 @@ export function claimObserveTasks(
   for (const row of rows) {
     const entityKey = String(row.entity_key ?? '');
     const version = toInt(row.version, 0);
-    const etype = entityEtypeOf(db, entityKey);
+    const etype = await entityEtypeOf(target, entityKey);
     if (SKIP_OBSERVE_ETYPES.has(etype)) {
-      const marked = queues.markObserveSkipped(entityKey, version, at, OBSERVE_SKIP_ERROR);
+      const marked = await queues.markObserveSkipped(entityKey, version, at, OBSERVE_SKIP_ERROR);
       if (marked > 0) {
         logLine?.(`[observe] 领活跳过非实体类 key=${entityKey} etype=${etype} version=${version}`);
       }
       continue;
     }
-    const res = queues.leaseObserveTask({ entityKey, version, owner: ownerText, leaseUntil: at + lease, now: at });
+    const res = await queues.leaseObserveTask({ entityKey, version, owner: ownerText, leaseUntil: at + lease, now: at });
     if (res > 0) {
       // 候选取到的 status 与 CAS 修改的是同一行同一版本：leased 的都已涨到 version+1
       const claimedVersion = String(row.status ?? '') === 'leased' ? version + 1 : version;
@@ -231,17 +231,17 @@ export function claimObserveTasks(
  * 返回 false 时一行都不改——证据在模型跑期间变了，或租约已被别人重领，
  * 这份结果作废，任务留给当前 owner / 下一轮。
  */
-export function completeObserveTask(
-  db: DatabaseSync | null | undefined,
+export async function completeObserveTask(
+  target: BackendTarget | null | undefined,
   entityKey: string,
   version: number,
   { now = Date.now(), owner }: ObserveSettleOptions = {},
-): ObserveSettleResult {
-  if (!db || !hasObserveTaskTable(db)) return false;
+): Promise<ObserveSettleResult> {
+  if (!target || !(await hasObserveTaskTable(target))) return false;
   const at = toInt(now, Date.now());
   // owner 不传时绑 NULL，条件恒真，旧调用行为不变
   const ownerText = owner === undefined ? null : String(owner);
-  return backendOf(db).queues.completeObserveTask(String(entityKey ?? '').trim(), toInt(version, -1), at, ownerText) > 0;
+  return await backendTarget(target).queues.completeObserveTask(String(entityKey ?? '').trim(), toInt(version, -1), at, ownerText) > 0;
 }
 
 /**
@@ -249,16 +249,16 @@ export function completeObserveTask(
  * 返回 false（版本已被 enqueue 顶掉 / 已过期重领 / owner 不符）时不改任何行，
  * 旧任务的失败账不记在新任务头上，也不会清掉新 owner 的租约。
  */
-export function failObserveTask(
-  db: DatabaseSync | null | undefined,
+export async function failObserveTask(
+  target: BackendTarget | null | undefined,
   entityKey: string,
   version: number,
   error: unknown,
   { now = Date.now(), owner }: ObserveSettleOptions = {},
-): ObserveSettleResult {
-  if (!db || !hasObserveTaskTable(db)) return false;
+): Promise<ObserveSettleResult> {
+  if (!target || !(await hasObserveTaskTable(target))) return false;
   const at = toInt(now, Date.now());
   const message = messageOf(error).slice(0, LAST_ERROR_MAX);
   const ownerText = owner === undefined ? null : String(owner);
-  return backendOf(db).queues.failObserveTask(String(entityKey ?? '').trim(), toInt(version, -1), at, message, ownerText) > 0;
+  return await backendTarget(target).queues.failObserveTask(String(entityKey ?? '').trim(), toInt(version, -1), at, message, ownerText) > 0;
 }

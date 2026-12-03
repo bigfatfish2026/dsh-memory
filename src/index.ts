@@ -765,7 +765,7 @@ export function apply(ctx: MemoryPluginContext, config: MemoryConfig): void {
   store.attachLlm?.(() => llmOf(ctx, { site: 'write_gate', cfg }));
   // observation 写侧登记：records / pipeline-split 走 state.cfg 的同一开关；
   // entity-graph 的「挂载晚到」没有 cfg 入口，装配处按同一份配置设到每库实例（默认 false = 一行不写）。
-  entityGraphOf(store.db()).setObserveEnabled(cfg.observe?.enabled === true);
+  entityGraphOf(store.backend).setObserveEnabled(cfg.observe?.enabled === true);
   registerStoreTools(ctx as unknown as ToolContextLike, store, cfg as StoreConfig);
   // 压线提醒跟着已有的 llm/stream 钩子走，不另开定时器；要在 setupConsolidate 之前建好。
   const contextWatch = setupContextWatch(ctx as unknown as ContextWatchCtx, cfg);

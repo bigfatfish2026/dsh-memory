@@ -98,7 +98,7 @@ function planFor(db, entityId = OLD_ID, run = RUN) {
   } };
 }
 
-test('唯一仓证据：迁到完整路径实体，surface 新增/改指、count 按原文计数', () => {
+test('唯一仓证据：迁到完整路径实体，surface 新增/改指、count 按原文计数', async () => {
   const db = freshDb();
   seedMemory(db, { id: 'm1', text: `看 ${P('dsh-ego', 'lib/index.js')} 的挂载`, entities: ['lib/index.js', 'index.js'] });
   seedMemory(db, { id: 'm2', text: `home 那份在 ${P('dsh-home', 'lib/index.js')}`, entities: [P('dsh-home', 'lib/index.js')] });
@@ -147,7 +147,7 @@ test('唯一仓证据：迁到完整路径实体，surface 新增/改指、count
   assert.deepEqual(egoEv.surfaces.updated, []);
 });
 
-test('歧义：一条记忆点到两个仓 → ambiguous，不迁，只留 needs_review', () => {
+test('歧义：一条记忆点到两个仓 → ambiguous，不迁，只留 needs_review', async () => {
   const db = freshDb();
   seedMemory(db, { id: 'm1', text: `两个仓都提到 ${P('dsh-ego', 'lib/index.js')} 和 ${P('dsh-display', 'lib/index.js')}` });
   // 同一实体上还有一条唯一证据，复核标记挂在它的账本上（实体一条 unique 都没有时整只跳过，见 CLI dry-run）。
@@ -172,7 +172,7 @@ test('歧义：一条记忆点到两个仓 → ambiguous，不迁，只留 needs
   assert.equal(db.prepare('SELECT count(*) c FROM memory_entity WHERE memory_id=? AND entity_id=?').get('m2', OLD_ID).c, 1);
 });
 
-test('source 只能用 CHECK 合法值：path_split 当场违例，migrate 能落', () => {
+test('source 只能用 CHECK 合法值：path_split 当场违例，migrate 能落', async () => {
   const db = freshDb();
   seedMemory(db, { id: 'm1', text: P('dsh-ego', 'lib/index.js') });
   const { plan } = planFor(db);
@@ -185,7 +185,7 @@ test('source 只能用 CHECK 合法值：path_split 当场违例，migrate 能�
   assert.equal(row.source, 'migrate');
 });
 
-test('undo 精确恢复：只搬本批关联；目标实体后来新增的关联不跟着回搬', () => {
+test('undo 精确恢复：只搬本批关联；目标实体后来新增的关联不跟着回搬', async () => {
   const db = freshDb();
   seedMemory(db, { id: 'm1', text: P('dsh-ego', 'lib/index.js'), role: 'about' });
   seedMemory(db, { id: 'm2', text: P('dsh-display', 'lib/index.js'), role: 'mentioned' });
@@ -234,7 +234,7 @@ test('undo 精确恢复：只搬本批关联；目标实体后来新增的关联
   assert.equal(db.prepare('SELECT count(*) c FROM entity_surface').get().c, before.surface);
 });
 
-test('目标实体已存在的组：不硬撞，走 review_only 账本，undo 能摘标记', () => {
+test('目标实体已存在的组：不硬撞，走 review_only 账本，undo 能摘标记', async () => {
   const db = freshDb();
   seedMemory(db, { id: 'm1', text: P('dsh-ego', 'lib/index.js') });
   // 预先建好同 norm 实体，模拟别的批次建过
