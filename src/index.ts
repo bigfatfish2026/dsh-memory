@@ -93,9 +93,13 @@ export interface MemoryConfig {
     maxCallsPerRound?: number;
     [key: string]: unknown;
   };
-  /** pg 镜像（2026-12-03，A 路线）：sqlite 唯一读路径，后台异步搬增量，默认关。 */
+  /** 存储后端开关：sqlite（默认）或 pg（Kysely 纯异步后端）。 */
+  storage?: {
+    backend?: 'sqlite' | 'pg';
+  };
+  /** pg 连接与镜像（2026-12-03，A 路线）：默认 sqlite 读路径，后台异步搬增量。 */
   pg?: {
-    /** 存储后端：sqlite（默认）或 pg；pg 模式下列表里的 enabled（镜像）不再启动。 */
+    /** 旧别名：存储后端 sqlite（默认）或 pg；新配置请写 storage.backend。 */
     backend?: 'sqlite' | 'pg';
     enabled?: boolean;
     host?: string;
@@ -166,6 +170,13 @@ export const Config: Schema<MemoryConfig> = Schema.object({
   // ── 存储与检索 ──
   apiUrl: Schema.string().default(''),
   storePath: Schema.string().default(paths.memoryRoot()),
+  // ── 存储后端（2026-12-03 第 8 步）──
+  /** 默认 sqlite，行为与加开关前一致；pg 走 Kysely 纯异步后端，连接参数复用下面的 pg 段。 */
+  storage: Schema
+    .object({
+      backend: Schema.union(['sqlite', 'pg']).default('sqlite'),
+    })
+    .default({ backend: 'sqlite' }),
   topK: Schema.number().step(1).min(1).default(5),
   minScore: Schema.number().default(0.45),
   relativeGap: Schema.number().default(0.1),
@@ -185,7 +196,7 @@ export const Config: Schema<MemoryConfig> = Schema.object({
    */
   pg: Schema
     .object({
-      /** 存储后端：sqlite（默认）或 pg（2026-12-03，t-mx6yige1-mj9f）。 */
+      /** 旧别名：sqlite（默认）或 pg；新配置请写 storage.backend。 */
       backend: Schema.union(['sqlite', 'pg']).default('sqlite'),
       enabled: Schema.boolean().default(false),
       host: Schema.string().default(DEFAULT_PG_MIRROR.host),

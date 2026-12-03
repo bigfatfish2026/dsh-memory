@@ -19,7 +19,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureDir } from '../shared/fs.js';
 import { createKyselySqliteBackend, nodeSqliteDriver } from './kysely-sqlite.js';
-import { adaptSyncBackend } from './backend-async-bridge.js';
+import { createKyselyPgBackend } from './kysely-pg.js';
 import { createPgBackend } from './pg-backend.js';
 import { createPgMirror } from './pg-mirror.js';
 import { enqueueEntityExtract } from '../entity-queue.js';
@@ -118,7 +118,8 @@ function installDb(state: StoreState, openSync: () => DatabaseSync): void {
    * 以前事务体全同步，天然串行；改 await 之后必须自己排队。
    */
   async function writeTx<T>(label: string, fn: () => Promise<T> | T): Promise<T> {
-    connect();
+    // 不再先 connect()：pg 没有同步连接；sqlite 的连接在 createStoreState 已开好，
+    // 事务由 backend.transaction 自己保证连接可用。
     const run = async (): Promise<T> => {
       try {
         const out = await state.backend.transaction(async () => fn());
@@ -205,20 +206,26 @@ function installRuntime(state: StoreState): void {
 export function createStoreState(cfg: StoreConfig): StoreState {
   const state = createInitialState(cfg) as StoreState;
   const pgCfg = cfg.pg;
-  const usePg = pgCfg?.backend === 'pg';
+  // 存储后端开关：storage.backend 为准，pg.backend 是兼容旧配置的别名；默认 sqlite。
+  // 两个键都给时 storage.backend 优先；值由 Config 的 Schema 收窄成 'sqlite' | 'pg'。
+  const backendKind = cfg.storage?.backend ?? pgCfg?.backend ?? 'sqlite';
+  const usePg = backendKind === 'pg';
   if (usePg) {
-    const pg = createPgBackend({
+    const connection = {
       host: pgCfg?.host as string | undefined,
       port: pgCfg?.port as number | undefined,
       database: pgCfg?.database as string | undefined,
       user: pgCfg?.user as string | undefined,
       schema: pgCfg?.schema as string | undefined,
       passwordFile: pgCfg?.passwordFile as string | undefined,
-      timeoutMs: pgCfg?.timeoutMs as number | undefined,
-    });
-    // pg 后端还是同步门面：内核借用异步桥，连接仍由它懒开
-    state.backend = adaptSyncBackend(pg);
-    installDb(state, () => pg.connect());
+    };
+    // 主路径是 Kysely 的纯异步后端；state.backend 的所有仓储方法都走它。
+    state.backend = createKyselyPgBackend(connection) as unknown as StoreState['backend'];
+    // 同步壳只给还没迁完的同步模块（粗实体、whois、少数队列入口）用：它们手里要
+    // DatabaseSync 形状的 prepare/exec。壳和异步后端连同一个 schema，但事务各自独立；
+    // 新增写路径要么走 state.backend，要么尽快把对应同步模块迁过来，别在壳里写业务事务。
+    const syncPg = createPgBackend({ ...connection, timeoutMs: pgCfg?.timeoutMs as number | undefined });
+    installDb(state, () => syncPg.connect());
   } else {
     // 同一条 node:sqlite 连接供两用：Kysely 的异步仓储 + 向量层/同步模块。事务不会分家。
     const db = new DatabaseSync(state.dbPath, { allowExtension: true });

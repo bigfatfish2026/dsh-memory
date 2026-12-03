@@ -269,11 +269,18 @@ export interface StoreConfig {
   /** co-player 重算的跑团库路径（S8）：空 = 按 storePath 同级推。 */
   sbiDbPath?: string;
   /**
-   * pg 镜像（2026-12-03，A 路线）：sqlite 仍是唯一事实源与读路径，
-   * 后台把增量异步同步到 pg。enabled 默认 false，关着时一个连接都不建。
+   * 存储后端开关：sqlite（默认）或 pg（Kysely 纯异步后端，2026-12-03 第 8 步）。
+   * pg.backend 是兼容旧配置的别名，两个都给时 storage.backend 优先。
+   */
+  storage?: {
+    backend?: 'sqlite' | 'pg';
+  };
+  /**
+   * pg 连接与镜像（2026-12-03，A 路线）：sqlite 仍是默认事实源；
+   * 镜像 enabled 默认 false，关着时一个连接都不建。pg 后端模式也用这一段的连接参数。
    */
   pg?: {
-    /** 存储后端：sqlite（默认）或 pg（worker 同步桥，2026-12-03）。 */
+    /** 旧别名：存储后端 sqlite（默认）或 pg；新配置请写 storage.backend。 */
     backend?: 'sqlite' | 'pg';
     enabled?: boolean;
     host?: string;
