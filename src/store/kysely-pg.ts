@@ -52,7 +52,8 @@
  *      这些都是方言分支，集中写在 `tbl/jsonText/jsonNumber/jsonValid/groupConcatDistinct/
  *      greatestZero` 这组 helper 里，仓储方法只调用它们。
  *  10. 事务：pg 没有 BEGIN IMMEDIATE，写事务/只读事务都走 Kysely transaction
- *      （READ COMMITTED）；事务期间仓储方法落到同一个 trx 连接（activeClient）。
+ *      （READ COMMITTED）；事务期间仓储方法按异步调用链落到同一个 trx 连接（AsyncLocalStorage），
+ *      并发批互不干扰；事务里再开 transaction 走 SAVEPOINT，不另借连接。
  *
  * 已知限制：
  *   - vectors.dim / vectors.rows 是同步 getter，只能给缓存值：connect() 时从 meta 读 dim、
@@ -61,6 +62,7 @@
  *     （pg 侧 pending_ops 没有 sqlite 的 CHECK(kind IN ...)，新 kind 直接可写）。
  */
 import fs from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import pg from 'pg';
 import { Kysely, PostgresDialect, sql } from 'kysely';
 import type { Generated, Transaction } from 'kysely';
@@ -422,8 +424,15 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
   const ownsPool = !options.pool;
   let pool: pg.Pool | null = options.pool ?? null;
   let db: Kysely<PgDb> | null = null;
-  /** 事务期间让仓储方法落到同一个事务连接上，事务外的调用仍走主实例。 */
-  let activeClient: Client | null = null;
+  /**
+   * 事务期间让仓储方法落到同一个事务连接上，事务外的调用仍走主实例。
+   * 必须按异步调用链隔离：实体队列并发 4~8 批，各自开 transaction，
+   * 共用一个模块级变量会互相顶掉（A 的 SAVEPOINT 落到 B 的连接上，
+   * 2026-12-03 报 savepoint "entity_row" does not exist / current transaction is aborted）。
+   */
+  const txStore = new AsyncLocalStorage<Transaction<PgDb>>();
+  /** 嵌套事务的 savepoint 名要唯一，避免与外层/并发批的 savepoint 撞名。 */
+  let nestedTxSeq = 0;
   let vecDim = Number(options.dim) || 0;
   let vecRows = 0;
 
@@ -461,7 +470,7 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
   }
 
   function client(): Client {
-    return activeClient ?? getDb();
+    return txStore.getStore() ?? getDb();
   }
 
   function tableRef(name: string) {
@@ -501,9 +510,19 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
 
   /**
    * 自增主键：pg 侧 28 表没有 sequence，插入前自己算（与 pg-runtime.ts 的 nextId 同口径）。
-   * 走 client()，事务内能看见同事务刚插的行；多写者并发要靠外层写事务串行。
+   * 走 client()，事务内能看见同事务刚插的行。
+   *
+   * 并发写事务（实体队列 4~8 批）各自 SELECT MAX+1 会算出同一个 id：第二笔 INSERT
+   * 撞主键、ON CONFLICT DO NOTHING 把整行吞掉，调用方 findByNorm 拿不到行就炸
+   * （2026-12-03 20 条并写实测 6 条 “Cannot read properties of undefined (reading 'id')”）。
+   * 事务内先用事务级 advisory lock 把同一张表的「MAX+1 + INSERT」串起来，
+   * 锁随 COMMIT/ROLLBACK 自动释放；事务外保持原口径（单条语句之间本来也没有原子性保证）。
    */
   async function nextId(table: string): Promise<number> {
+    const tx = txStore.getStore();
+    if (tx) {
+      await sql`select pg_advisory_xact_lock(hashtextextended(${`dsh-memory:nextId:${table}`}, 0))`.execute(tx);
+    }
     const out = await sql<{ n: unknown }>`select coalesce(max("id"), 0) + 1 as n from ${tableRef(table)}`.execute(client());
     return Number(out.rows[0]?.n ?? 1) || 1;
   }
@@ -527,7 +546,6 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
   }
 
   async function close(): Promise<void> {
-    activeClient = null;
     if (db) {
       // Kysely 的 PostgresDriver.destroy() 会 end 池（含外部注入的池）。
       try { await db.destroy(); } catch { /* 已经关了 */ }
@@ -571,35 +589,50 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
 
   async function exec(text: string): Promise<void> {
     const raw = String(text);
+    const tx = txStore.getStore();
     // 事务外：DDL 常带多条语句；Kysely 的扩展协议一次只认一条，多语句要走 pool.query 的简单协议。
-    if (!activeClient) {
+    if (!tx) {
       await getPool().query(raw);
       return;
     }
     // 事务内：exec 也是 BackendAsync 的原语，withAsyncSavepoint 靠它发 SAVEPOINT/RELEASE/
-    // ROLLBACK TO。这些语句只在事务块里有效，必须落在 trx 同一条连接上；走 pool.query
+    // ROLLBACK TO。这些语句只在事务块里有效，必须落在本异步调用链的 trx 连接上；走 pool.query
     // 会借用另一条连接，pg 报 “SAVEPOINT can only be used in transaction blocks”
     // （2026-12-03 实体队列 13 行全失败）。逐条执行，多语句也收。
     for (const part of raw.split(';').map((s) => s.trim()).filter(Boolean)) {
-      await sql.raw(part).execute(activeClient);
+      await sql.raw(part).execute(tx);
+    }
+  }
+
+  /**
+   * 事务里再开一层：同一连接上用 SAVEPOINT，内层失败只回滚到保存点，外层连接不留在 aborted。
+   * 名字带自增序号，嵌套/并发批都不会撞名。
+   */
+  async function nestedTransaction<T>(trx: Transaction<PgDb>, fn: (trx: AsyncTransaction<PgDb>) => Promise<T>): Promise<T> {
+    const sp = `nested_tx_${++nestedTxSeq}`;
+    await sql.raw(`SAVEPOINT ${sp}`).execute(trx);
+    try {
+      const out = await fn(trx as unknown as AsyncTransaction<PgDb>);
+      await sql.raw(`RELEASE SAVEPOINT ${sp}`).execute(trx);
+      return out;
+    } catch (error) {
+      // ROLLBACK TO 之后连接恢复可用；RELEASE 把保存点自己收掉，不留给外层。
+      try { await sql.raw(`ROLLBACK TO SAVEPOINT ${sp}`).execute(trx); } catch { /* 保存点自己没了由外层兜底 */ }
+      try { await sql.raw(`RELEASE SAVEPOINT ${sp}`).execute(trx); } catch { /* 同上 */ }
+      throw error;
     }
   }
 
   /**
    * 写事务：Kysely 的 transaction()（pg 的 READ COMMITTED）。
    * pg 没有 BEGIN IMMEDIATE；写冲突由行锁 + 唯一约束兜底，重试留给上层。
+   * 已在事务里（同一异步调用链）就改开 SAVEPOINT，不再从池里借第二条连接。
    */
   async function transaction<T>(fn: (trx: AsyncTransaction<PgDb>) => Promise<T>): Promise<T> {
+    const outer = txStore.getStore();
+    if (outer) return nestedTransaction(outer, fn);
     const instance = getDb();
-    return instance.transaction().execute(async (trx) => {
-      const previous = activeClient;
-      activeClient = trx;
-      try {
-        return await fn(trx);
-      } finally {
-        activeClient = previous;
-      }
-    });
+    return instance.transaction().execute((trx) => txStore.run(trx, () => fn(trx)));
   }
 
   /** 只读事务：pg 侧与写事务同一条路（READ COMMITTED），语义差异见文件头。 */
