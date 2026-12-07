@@ -125,3 +125,17 @@ grep -n "attempts+1\|attempts=5\|dead" "$DSH_MEMORY_LOG_DIR/memory_sleep.log" | 
 核对「这轮到底写没写 state」先 grep 日志里 `[sleep] state 文件=` 那行拿准路径，再看
 `[sleep] slot 已标记` 和 `[sleep] state 落地` 两行；别去库目录里同名的那份旧 state 上翻——
 2026-11-16 05:00 那轮跑完被误判成「没写 state」，就是翻到了 ~/fatfish/memory 里的旧文件。
+
+## 存储与库表
+
+下表原样搬自 `README.md` 的「存储」节，README 只留指针；以后改库表只改这里。
+
+| 组 | 表 | 用途 |
+| --- | --- | --- |
+| 正文 | `memories` | 一条一行，带 `status` / `type` / `ts` / `validFrom` / `supersedes` / `rowSeq` |
+| 向量 | `vec_items` / `vec_map` | sqlite-vec 向量与 rowid ↔ 记忆 id 的映射 |
+| 元信息 | `meta` | 迁移、向量维度、实体层版本 |
+| 账本 | `ingest_files` / `pending_ops` / `discards` | 文件级 ack、待办与判死、丢弃留底 |
+| 队列 | `curate_queue` / `curate_run` | 实体抽取待办、每轮运行账 |
+| 实体 | `entities` / `memory_entity` / `entity_surface` / `entity_merge` | 实体、挂载、别名、合并凭据 |
+| 关系 | `memory_link` | 记忆之间的边 |

@@ -182,15 +182,7 @@ flowchart LR
 
 一个文件 `memory.db`，正文、向量、账本、实体层都在里面。
 
-| 组 | 表 | 用途 |
-| --- | --- | --- |
-| 正文 | `memories` | 一条一行，带 `status` / `type` / `ts` / `validFrom` / `supersedes` / `rowSeq` |
-| 向量 | `vec_items` / `vec_map` | sqlite-vec 向量与 rowid ↔ 记忆 id 的映射 |
-| 元信息 | `meta` | 迁移、向量维度、实体层版本 |
-| 账本 | `ingest_files` / `pending_ops` / `discards` | 文件级 ack、待办与判死、丢弃留底 |
-| 队列 | `curate_queue` / `curate_run` | 实体抽取待办、每轮运行账 |
-| 实体 | `entities` / `memory_entity` / `entity_surface` / `entity_merge` | 实体、挂载、别名、合并凭据 |
-| 关系 | `memory_link` | 记忆之间的边 |
+库表清单见 AGENTS.md 的「存储与库表」一节。
 
 别的插件或脚本要读记忆，只走 `src/public.ts` 的 `createMemoryReader()`，别直接连库。睡觉前会在线备份一份到 `backupDir`，走 SQLite backup API。
 
@@ -256,3 +248,7 @@ SQLite 访问分两层收在 `src/store/backend.ts`（契约）与 `src/store/sq
 的列名与 SQL，统一标 **sqlite-only**，不承诺跟着未来后端切换。`scripts/lib/db.mjs` 的
 `openDb()` 已改由 sqlite 后端打开连接，但返回值仍是裸 `DatabaseSync`，脚本自己的 SQL 不动。
 换库时优先改 `src/**/*.ts`；这些脚本按需单独迁移，不在运行时链路上。
+
+## License
+
+MIT © bigfatfish2026

@@ -21,6 +21,8 @@
  * 未来后端切换；要换库时优先改运行时 src/，这些脚本按 README「scripts」一节的口径处理。
  */
 import { createSqliteBackend } from '../../lib/store/sqlite-backend.js';
+import { createPgBackend } from '../../lib/store/pg-backend.js';
+import { DEFAULT_PG_MIRROR } from '../../lib/store/pg-mirror.js';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -79,4 +81,66 @@ export function openDb(p = null, opts = {}) {
     allowExtension: Boolean(opts.allowExtension),
     pragmas: false,
   }).connect();
+}
+
+const SQL_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * 按存储后端开库（2026-12-03，t-mx7jduly-g1nv）：事实源已切 pg，维护脚本不能再默认 sqlite。
+ *
+ *   openMemoryBackend({ backend: 'sqlite' })  旧行为，等价 openDb(resolveDbPath())
+ *   openMemoryBackend({ backend: 'pg' })      createPgBackend().connect()，拿到 DatabaseSync 形状的同步壳
+ *
+ * 返回 { kind, location, db, columnNames(table), integrity(), close() }：
+ * 把「后端差异」收在这一处，脚本里的 SQL 仍按 sqlite 的 ? 占位符写
+ * （pg 同步壳自己换 $n，见 src/store/pg-backend.ts:95-109）。
+ * 连接参数默认复用 pg-mirror 的 DEFAULT_PG_MIRROR（与 profile 的 memory.pg 段同值）。
+ */
+export function openMemoryBackend(options = {}) {
+  const kind = String(options.backend ?? 'sqlite').trim().toLowerCase();
+  if (kind === 'pg') {
+    const pgOptions = options.pg ?? {};
+    const schema = String(pgOptions.schema ?? DEFAULT_PG_MIRROR.schema);
+    const backend = createPgBackend({
+      host: pgOptions.host ?? DEFAULT_PG_MIRROR.host,
+      port: pgOptions.port ?? DEFAULT_PG_MIRROR.port,
+      database: pgOptions.database ?? DEFAULT_PG_MIRROR.database,
+      user: pgOptions.user ?? DEFAULT_PG_MIRROR.user,
+      schema,
+      passwordFile: pgOptions.passwordFile ?? DEFAULT_PG_MIRROR.passwordFile,
+      timeoutMs: pgOptions.timeoutMs,
+    });
+    const db = backend.connect();
+    return {
+      kind: 'pg',
+      location: backend.location,
+      db,
+      /** pg 连接不带 search_path（pg-worker 建 Client 时没设），SQL 里的表名一律过这里。 */
+      table: (table) => {
+        if (!SQL_IDENT.test(String(table)) || !SQL_IDENT.test(schema)) throw new Error(`非法表名：${table}`);
+        return `"${schema}"."${table}"`;
+      },
+      columnNames: (table) => backend.columnNames(table),
+      integrity: () => backend.integrityCheck(),
+      close: () => backend.close(),
+    };
+  }
+  if (kind !== 'sqlite') throw new Error(`未知存储后端：${kind}（只认 sqlite / pg）`);
+  const dbPath = resolveDbPath(options.dbPath ?? null);
+  const db = openDb(dbPath);
+  return {
+    kind: 'sqlite',
+    location: dbPath,
+    db,
+    table: (table) => {
+      if (!SQL_IDENT.test(String(table))) throw new Error(`非法表名：${table}`);
+      return table;
+    },
+    columnNames: (table) => {
+      if (!SQL_IDENT.test(String(table))) throw new Error(`非法表名：${table}`);
+      return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => String(c.name));
+    },
+    integrity: () => String(db.prepare('PRAGMA integrity_check').get()?.integrity_check || ''),
+    close: () => db.close(),
+  };
 }

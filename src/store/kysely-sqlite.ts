@@ -602,8 +602,8 @@ export function createKyselySqliteBackend(options: CreateKyselySqliteOptions = {
     if (typeof source.backup === 'function') {
       await source.backup(dstPath);
     } else {
-      // TODO: 没有 .backup 的驱动退路要用 VACUUM INTO，Kysely 无构造器，留到换驱动时处理。
-      throw new Error('backupTo: 当前 better-sqlite3 驱动不支持 .backup()');
+      // 没有 .backup 的驱动：VACUUM INTO 写一致快照（SQLite 3.27+），路径里的单引号双写。
+      rawStmt(source, `VACUUM INTO '${String(dstPath).replace(/'/g, "''")}'`).run([]);
     }
     try {
       const Database = require('better-sqlite3') as SqliteCtor;
