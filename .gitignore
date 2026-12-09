@@ -10,3 +10,7 @@ state/
 logs/
 .env
 data/entity-lexicon.json
+
+# 开源就绪（AGENTS.md 公开仓库审查第 4 条）
+lib/
+dist/
