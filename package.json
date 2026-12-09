@@ -56,5 +56,9 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/bigfatfish2026/dsh-memory.git"
+  },
+  "homepage": "https://github.com/bigfatfish2026/dsh-memory#readme",
+  "bugs": {
+    "url": "https://github.com/bigfatfish2026/dsh-memory/issues"
   }
 }
