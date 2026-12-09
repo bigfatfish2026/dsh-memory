@@ -58,7 +58,7 @@ function oldAmbiguousOf(basis) {
 
 const args = parseArgs(process.argv.slice(2));
 const prod = args.db || String(process.env.DSH_MEMORY_DB || '').trim()
-  || '~/fatfish/memory/memory.db';
+  || path.join(os.homedir(), 'fatfish/memory/memory.db');
 if (!fs.existsSync(prod)) {
   console.error(`库不存在：${prod}（用 --db 指定，或设 DSH_MEMORY_DB）`);
   process.exit(2);

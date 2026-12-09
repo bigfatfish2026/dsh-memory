@@ -30,7 +30,7 @@ function arg(name, fallback = '') {
   return i >= 0 ? String(args[i + 1] || '') : fallback;
 }
 const DB = path.resolve(arg('--db', DEFAULT_DB_PATH));
-const PRE = path.resolve(arg('--pre', '~/fatfish/memory/backup/memory-before-person-s3-2026-11-28T08-02-55.db'));
+const PRE = path.resolve(arg('--pre', path.join(os.homedir(), 'fatfish/memory/backup/memory-before-person-s3-2026-11-28T08-02-55.db')));
 const RUN = arg('--run', 's3_mx04hsm1');
 const OUT = arg('--out', '');
 const JSON_OUT = args.includes('--json');

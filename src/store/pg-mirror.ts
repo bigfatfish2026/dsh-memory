@@ -21,6 +21,8 @@
  * 默认 60 分钟）按整表主键集合比对，缺的补、多的删。
  */
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import pg from 'pg';
 import type { Pool, PoolClient } from 'pg';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
@@ -44,7 +46,7 @@ export const DEFAULT_PG_MIRROR = {
   database: 'dsh',
   user: 'postgres',
   schema: 'memory',
-  passwordFile: '~/pg.env',
+  passwordFile: path.join(os.homedir(), 'pg.env'),
   intervalMs: 10000,
   batchSize: 2000,
   reconcileMinutes: 60,

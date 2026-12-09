@@ -13,8 +13,8 @@ import { createPgBackend } from '../lib/store/pg-backend.js';
 import { createSqliteBackend } from '../lib/store/sqlite-backend.js';
 import { readPasswordFile } from '../lib/store/pg-mirror.js';
 
-const MEMORY_DB = process.env.DSH_MEMORY_DB || '~/fatfish/memory/memory.db';
-const PASSWORD_FILE = '~/pg.env';
+const MEMORY_DB = process.env.DSH_MEMORY_DB || path.join(os.homedir(), 'fatfish/memory/memory.db');
+const PASSWORD_FILE = path.join(os.homedir(), 'pg.env');
 const COLS = ['id', 'text', 'tags', 'source', 'ts', 'type', 'entities', 'validFrom', 'supersedes', 'updatedAt', 'status', 'reason', 'supersededBy', 'validTo', 'confidence', 'scope', 'extra', 'present', 'rowSeq'];
 
 function pgReady() {

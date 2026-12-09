@@ -26,6 +26,7 @@
  * passwordFile 里的 POSTGRES_PASSWORD（值不打印）。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
 import pg from 'pg';
@@ -40,7 +41,7 @@ const opt = (name, fallback) => {
   return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
 };
 const keep = args.includes('--keep');
-const mainDb = opt('--sqlite', '~/fatfish/memory/memory.db');
+const mainDb = opt('--sqlite', path.join(os.homedir(), 'fatfish/memory/memory.db'));
 const schema = opt('--schema', 'memory_kysely_test');
 const VEC_LIMIT = 2000;
 const DIM = 1024;

@@ -29,6 +29,7 @@
  * 密码值不打印、不进日志/报告。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
 import pg from 'pg';
@@ -55,7 +56,7 @@ class UsageError extends Error {}
 function parseArgs(argv) {
   const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
   const options = {
-    sqlite: '~/fatfish/memory/memory.db',
+    sqlite: path.join(os.homedir(), 'fatfish/memory/memory.db'),
     snapshot: `/tmp/dsh-memory-pg-migrate-${stamp}/memory.db`,
     schema: DEFAULT_PG_MIRROR.schema,
     passwordFile: DEFAULT_PG_MIRROR.passwordFile,

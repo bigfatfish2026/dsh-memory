@@ -40,7 +40,7 @@ function toolMsg(id, text) {
 function recallText(tag, lines = 60) {
   const out = [`· ${tag} 第 1 条：和树莓派无关的日常记录`];
   for (let i = 2; i < lines; i += 1) out.push(`· ${tag} 第 ${i} 条：普通的会话碎片，没有关键信息`);
-  out.push(`· ${tag} 关键：树莓派装不上 dsh-qqbot 的依赖，路径 ~/fatfish/plugins/dsh-memory/package.json，2026-11-23 实测 45 度`);
+  out.push(`· ${tag} 关键：树莓派装不上 dsh-qqbot 的依赖，路径 /srv/app/dsh-memory/package.json，2026-11-23 实测 45 度`);
   return out.join('\n');
 }
 
@@ -173,7 +173,7 @@ test('pickRelevantLines：实体/路径/否定结论优先，保持原顺序', a
     '普通一行',
     '树莓派温度 45 度，风扇正常',
     '无关的闲聊',
-    '~/fatfish/plugins/dsh-memory/src/sleep/model-calls.ts:88 工具循环',
+    '/srv/app/dsh-memory/src/sleep/model-calls.ts:88 工具循环',
     '装不上 npm 包 node-sqlite',
   ].join('\n');
   const picked = pickRelevantLines(text, ['树莓派'], 200, 3);

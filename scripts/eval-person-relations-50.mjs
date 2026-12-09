@@ -15,6 +15,7 @@
  *   node scripts/eval-person-relations-50.mjs [--db ...] [--md ...] [--json]
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,7 +25,7 @@ import { normalizeEntity } from '../lib/shared/entity-normalize.js';
 import { normalizeEventQuote, quoteSubjectResolvable } from '../lib/person-affect.js';
 import { resolvePerson } from '../lib/person-resolve.js';
 
-const DEFAULT_MD = '~/fatfish/docs/person-relations-eval-2026-11-29.md';
+const DEFAULT_MD = path.join(os.homedir(), 'fatfish/docs/person-relations-eval-2026-11-29.md');
 const norm = (s) => normalizeEntity(String(s)).norm;
 
 function parseArgs(argv) {

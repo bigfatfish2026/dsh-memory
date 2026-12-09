@@ -162,7 +162,7 @@ test('split_process：本轮/这次 + 用不了/不可用/失败 命中', async 
 
 test('splitSignalsOf：同一段可命中多条，按段下标排序', async () => {
   const signals = splitSignalsOf([
-    { text: '正常的一段，讲的是 dsh-memory 的 storePath 落在 ~/fatfish/memory。' },
+    { text: '正常的一段，讲的是 dsh-memory 的 storePath 落在 /srv/dsh-memory/memory。' },
     { text: '结论是「引号没闭合（还缺一个括号，直接上线。' },
     { text: '这个仓库的 src 只放 .ts 源码，lib 是构建产物。' },
   ]);
@@ -228,7 +228,7 @@ test('split() 开 signalsStrict：重问一次仍不合格就退拆，日志写�
 // ── ④ text-lint 分级：warn 只记、reject 照旧 ───────────────────
 
 test('text-lint：分句首单字指代只记（warn），不阻断', async () => {
-  const result = lintMemoryText('用户把 dsh-memory 的 storePath 设成 ~/fatfish/memory/memory.db，它现在能读到 3216 条记忆。');
+  const result = lintMemoryText('用户把 dsh-memory 的 storePath 设成 /srv/dsh-memory/memory/memory.db，它现在能读到 3216 条记忆。');
   assert.equal(result.ok, true, 'warn 级不许让 ok=false');
   const warn = result.violations.find((v) => v.code === 'bare_reference_clause');
   assert.ok(warn, '分句首「它」要记一条 bare_reference_clause');
@@ -237,7 +237,7 @@ test('text-lint：分句首单字指代只记（warn），不阻断', async () =
 });
 
 test('text-lint：整条首字的单字指代仍是 reject', async () => {
-  const result = lintMemoryText('它把 dsh-memory 的 storePath 设成 ~/fatfish/memory/memory.db，用户确认过。');
+  const result = lintMemoryText('它把 dsh-memory 的 storePath 设成 /srv/dsh-memory/memory/memory.db，用户确认过。');
   assert.equal(result.ok, false);
   assert.equal(result.violations.some((v) => v.code === 'bare_reference' && v.severity === undefined), true);
 });
@@ -247,7 +247,7 @@ test('text-lint：BARE_REFERENCES 补齐五个新词，短语仍按 reject 判',
     assert.equal(BARE_REFERENCES.includes(word), true, `词表缺 ${word}`);
   }
   const cases = [
-    '该目录在 ~/fatfish/memory 下，放着 memory.db 和 backup 两份东西。',
+    '该目录在 /srv/dsh-memory/memory 下，放着 memory.db 和 backup 两份东西。',
     '本文件是 dsh-memory 的维护说明，改代码之前先读一遍再动手。',
     '这个仓库的 src 目录只放 .ts 源码，lib 是构建产物不许手改。',
   ];

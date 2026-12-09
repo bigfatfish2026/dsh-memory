@@ -13,6 +13,8 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import pg from 'pg';
 import test from 'node:test';
 import { createKyselyPgBackend } from '../lib/store/kysely-pg.js';
@@ -23,7 +25,7 @@ import { insertMemoryEntity, upsertEntity } from '../lib/entity-gate.js';
 import { enqueueSplitItem } from '../lib/split-queue.js';
 import { recordInvalidOps } from '../lib/agents/merge.js';
 
-const PASSWORD_FILE = '~/pg.env';
+const PASSWORD_FILE = path.join(os.homedir(), 'pg.env');
 const password = fs.existsSync(PASSWORD_FILE) ? readPasswordFile(PASSWORD_FILE) : null;
 const hasPg = Boolean(password);
 const SCHEMA = `memory_test_tx_${process.pid}`;
