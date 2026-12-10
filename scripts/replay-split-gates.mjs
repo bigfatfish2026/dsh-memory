@@ -21,7 +21,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openDb } from './lib/db.mjs';
+import { materializeReplica } from './lib/snapshot.mjs';
 import { verifySplitCoverage } from '../lib/pipeline-split.js';
 
 const PROD = (process.argv[2] || process.env.DSH_MEMORY_DB || '').trim();
@@ -32,14 +33,12 @@ if (!PROD) {
 const LIMIT = { no_source: 25, all_parts_deduped: 12, zero_parts: 12 };
 const SCAN_DONE = 2600;
 
+/** 副本来源：PROD 是现存 sqlite 文件就拷，memory.db 已删（pg 事实源）就从 pg 导快照。 */
 function exportReplica() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-replay-'));
   const target = path.join(dir, 'memory.db');
-  fs.copyFileSync(PROD, target);
-  for (const suffix of ['-wal', '-shm']) {
-    if (fs.existsSync(`${PROD}${suffix}`)) fs.copyFileSync(`${PROD}${suffix}`, `${target}${suffix}`);
-  }
-  return { dir, target };
+  const source = materializeReplica(PROD, target);
+  return { dir, target, source };
 }
 
 const trim = (value) => String(value ?? '').trim();
@@ -54,7 +53,7 @@ function parsePayload(row) {
 
 function main() {
   const { dir, target } = exportReplica();
-  const db = new DatabaseSync(target);
+  const db = openDb(target);
   const out = { prod: PROD, replica: target };
 
   const memories = db.prepare('SELECT id, text, status, source, supersededBy FROM memories').all();

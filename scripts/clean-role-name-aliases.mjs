@@ -17,13 +17,13 @@
  * 预览只是另一次只读执行，不再把预览时的 id 列表拿去删。删掉的行在同事务里写进备份 JSON。
  *
  * 用法：
- *   node scripts/clean-role-name-aliases.mjs --db ~/fatfish/memory/memory.db            # 干跑
- *   node scripts/clean-role-name-aliases.mjs --db ... --apply                                    # 备份 + 单事务删除
+ *   node scripts/clean-role-name-aliases.mjs                    # 干跑；默认库按 DSH_MEMORY_BACKEND / auto 选后端
+ *   node scripts/clean-role-name-aliases.mjs --db ... --apply   # 备份 + 单事务删除（显式库文件 → 副本语义走 sqlite）
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { openDb, resolveDbPath } from './lib/db.mjs';
 
 /** 候选谓词：SELECT 与 DELETE 共用，避免两处口径漂移。 */
 const CANDIDATE_WHERE = `
@@ -44,8 +44,9 @@ SELECT pn.id, pn.entity_id, pn.scope, pn.norm, pn.display, pn.kind, pn.confidenc
 const CANDIDATE_DELETE = `DELETE FROM person_names
  WHERE id IN (SELECT pn.id FROM person_names pn JOIN entities e ON e.id = pn.entity_id WHERE ${CANDIDATE_WHERE})`;
 
+/** 开库走 src/db 封装层：默认库交给 factory（事实源 pg），显式路径按副本语义走 sqlite。 */
 function open(dbPath, readOnly = false) {
-  return new DatabaseSync(dbPath, { readOnly });
+  return openDb(dbPath || null, { readOnly });
 }
 
 function totalNames(db) {
@@ -133,7 +134,8 @@ async function main() {
     return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : dflt;
   };
   const apply = args.includes('--apply');
-  const dbPath = argOf('db', path.resolve(import.meta.dirname, '../../../memory/memory.db'));
+  // 默认库交给 factory（事实源 pg）；显式 --db 是非默认路径，auto 会按副本语义走 sqlite。
+  const dbPath = argOf('db', resolveDbPath());
   const out = cleanRoleNameAliases(dbPath, { apply });
   if (apply && out.integrity !== 'ok') process.exitCode = 1;
 }

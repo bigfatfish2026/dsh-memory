@@ -6,12 +6,11 @@
  * 或补跑用。口径与 src/person-metrics.ts 完全一致，不另写一份 SQL。
  *
  * 用法：
- *   node scripts/person-metrics.mjs                       # 默认库 memory/memory.db
- *   node scripts/person-metrics.mjs --db /path/memory.db
+ *   node scripts/person-metrics.mjs                       # 默认库：按 DSH_MEMORY_BACKEND / auto 选后端（事实源 pg）
+ *   node scripts/person-metrics.mjs --db /path/memory.db  # 显式库文件 → 按副本语义走 sqlite
  *   node scripts/person-metrics.mjs --file /tmp/x.log --json
  */
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openDb } from './lib/db.mjs';
 import { computePersonMetrics, formatPersonMetrics, personMetricsFile, writePersonMetrics } from '../lib/person-metrics.js';
 
 const args = process.argv.slice(2);
@@ -19,10 +18,11 @@ const argOf = (name, dflt = '') => {
   const i = args.indexOf(`--${name}`);
   return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : dflt;
 };
-const dbPath = argOf('db', path.resolve(import.meta.dirname, '../../../memory/memory.db'));
+// 默认库交给 factory（事实源 pg）；显式 --db 是非默认路径，auto 会按副本语义走 sqlite。
+const dbPath = argOf('db', '');
 const file = argOf('file', personMetricsFile());
 
-const db = new DatabaseSync(dbPath, { readOnly: true });
+const db = openDb(dbPath || null, { readOnly: true });
 const metrics = computePersonMetrics(db);
 db.close();
 const written = writePersonMetrics(metrics, file);

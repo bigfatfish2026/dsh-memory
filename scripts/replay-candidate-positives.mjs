@@ -33,8 +33,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_DB_PATH } from './lib/db.mjs';
+import { DEFAULT_DB_PATH, openDb } from './lib/db.mjs';
 import { selectCandidates, pickCandidates } from '../lib/sleep/env.js';
 import { foldForMatch } from '../lib/shared/entity-normalize.js';
 
@@ -57,8 +56,9 @@ const POOL_FROM = FROM;
 const POOL_TO = arg('--pool-to', '2026-11-22T23:59:59');
 const DAY = 86400000;
 
+/** 开库走 src/db 适配器：--db 指定副本 → sqlite，默认路径跟事实源走 pg。 */
 function openReadonly(file) {
-  return new DatabaseSync(file, { readOnly: true, allowExtension: true });
+  return openDb(file || null, { readOnly: true, allowExtension: true });
 }
 
 function safeJson(v, fallback) {

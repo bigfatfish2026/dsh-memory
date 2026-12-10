@@ -16,10 +16,15 @@
  * 用 DEFAULT_DB_PATH，不要用 resolveDbPath()——环境变量可以把它指到别处。
  *
  * 2026-12-02（t-mx5l0t0n-o5si）：开库改走 src/store/sqlite-backend.ts 的 sqlite 后端，
- * 脚本仍拿到裸 DatabaseSync（自己的 SQL 不动）。scripts/ 下除 scripts/lib/ 外全部是
- * sqlite-only 的一次性维护/回放脚本：它们直接写着 memory.db 的列名与 SQL，不承诺跟着
- * 未来后端切换；要换库时优先改运行时 src/，这些脚本按 README「scripts」一节的口径处理。
+ * 脚本仍拿到裸 DatabaseSync（自己的 SQL 不动）。
+ *
+ * 2026-12-10（t-mxhbvp9q-4p9l）：openDb 改走 src/db/ 封装层，后端按 opts.backend /
+ * DSH_MEMORY_BACKEND / auto 选（auto = pg.env 可读且能连 127.0.0.1:5433/dsh 就走 pg，
+ * 否则回退 sqlite）。返回 Db 形状（prepare/exec/close/transaction/isTransaction，
+ * statement 带 get/all/run/iterate），43 个调用点一行不改。方言差异全在
+ * src/db/sql-translate.ts + pragma.ts + compat.ts，见 plans 的批次 0 方言表。
  */
+import { openDb as openDbOf, locationOf } from '../../lib/db/factory.js';
 import { createSqliteBackend } from '../../lib/store/sqlite-backend.js';
 import { createPgBackend } from '../../lib/store/pg-backend.js';
 import { DEFAULT_PG_MIRROR } from '../../lib/store/pg-mirror.js';
@@ -27,6 +32,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export { withTransaction as withTx } from '../../lib/shared/tx.js';
+export { locationOf };
 
 const trimmed = (value) => String(value ?? '').trim();
 
@@ -73,14 +79,13 @@ export function resolveDbPath(p = null) {
   return fromEnv || DEFAULT_DB_PATH;
 }
 
-/** 开库：opts 原样透传（readOnly / allowExtension / timeout）。 */
+/**
+ * 开库：opts 原样透传（readOnly / allowExtension / timeout / backend / pg）。
+ * 后端选路在 src/db/factory.ts：auto 探测 pg，失败回退 sqlite；sqlite 文件不存在
+ * 直接抛「记忆库不存在」，不建空库。
+ */
 export function openDb(p = null, opts = {}) {
-  return createSqliteBackend({
-    dbPath: resolveDbPath(p),
-    readOnly: Boolean(opts.readOnly),
-    allowExtension: Boolean(opts.allowExtension),
-    pragmas: false,
-  }).connect();
+  return openDbOf(p, opts);
 }
 
 const SQL_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;

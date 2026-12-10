@@ -7,7 +7,8 @@
  *      不是 cp 文件）导出一致性快照到 /tmp；后面所有读都只读这份快照。
  *   2. 按 pg-mirror.ts 的 MIRROR_TABLES（28 张表）TRUNCATE CASCADE 主库业务表。
  *   3. 单事务逐表全量灌入：vector 列按 pgvector 文本写（$n::vector），
- *      vec0 虚表与辅助表的 BLOB 原样写 bytea；pg text 不收 NUL，遇到就地剔除并记账。
+ *      vec0 虚表与辅助表的 BLOB 原样写 bytea；pg text 不收 NUL，遇到换成空格并记账
+ *      （保 JS 码点长度；sqlite length() 在 NUL 处截断，不能拿它当长度口径）。
  *   4. 提交前对账：28 表行数、向量条数与抽样向量、memories / pending_ops（含
  *      kind='merge_batch'）/ entities 等关键表首尾抽样逐列比、vec 辅助表字节比。
  *      有任何差异就 ROLLBACK 并以退出码 1 报失败，不留下半套数据。
@@ -148,6 +149,8 @@ if (fs.existsSync(options.snapshot)) {
   }
 }
 {
+  // 一次性迁移脚本，保留 raw DatabaseSync：源库必须是 sqlite 文件（node:sqlite backup API 一致快照），
+  // 迁移完成后本脚本只在「从老 sqlite 备份重灌 pg」时用，不走 memory 适配器。
   const source = new DatabaseSync(options.sqlite, { readOnly: true });
   await sqliteBackup(source, options.snapshot);
   source.close();
@@ -155,6 +158,7 @@ if (fs.existsSync(options.snapshot)) {
 const snapSize = fs.statSync(options.snapshot).size;
 log(`[snapshot] ${options.snapshot} （${(snapSize / 1024 / 1024).toFixed(1)} MB，sqlite backup API）`);
 
+// 同上：快照也是 sqlite 文件，后面要 loadExtension（vec0）读向量，只有 raw DatabaseSync 认。
 const sqlite = new DatabaseSync(options.snapshot, { readOnly: true, allowExtension: true });
 sqlite.exec('PRAGMA busy_timeout = 5000;');
 if (!fs.existsSync(VEC_EXT)) fail(`找不到 vec0 扩展：${VEC_EXT}`);
@@ -240,7 +244,10 @@ function normalizeSqliteValue(value, udt, where) {
   if (typeof value === 'string' && value.includes('\u0000')) {
     const n = (value.match(/\u0000/g) || []).length;
     report.normalized[where] = (report.normalized[where] || 0) + n;
-    return value.replace(/\u0000/g, '');
+    // pg 的 text 不收 U+0000。换成一个空格而不是删掉，保长度：JS 码点数（chars）不变。
+    // 口径（2026-12-10 实测 m_mwy2je9z_d7hl）：sqlite length() 在第一个 NUL 处截断报 98，
+    // 真实长度 JS 码点 195；删掉两个 NUL 是 193（差 2），换成空格是 195，与 sqlite 侧 JS 口径一致。
+    return value.replace(/\u0000/g, ' ');
   }
   if (udt === 'text' && typeof value === 'number') return String(value);
   return value;
@@ -532,7 +539,7 @@ try {
     log(`[reconcile] 28 表行数一致：sqlite=${totalSqlite} pg=${totalPg}，差异 0`);
     log(`[reconcile] 向量 ${report.vectors.pg.vec_items} 条（vec_map ${report.vectors.pg.vec_map}），抽样 ${vecChecked.length} 条余弦/逐元素一致`);
     const normalized = Object.entries(report.normalized);
-    if (normalized.length) log(`[normalize] pg text 不收 NUL，已剔除：${normalized.map(([key, n]) => `${key}×${n}`).join('，')}`);
+    if (normalized.length) log(`[normalize] pg text 不收 NUL，已换成空格保长度：${normalized.map(([key, n]) => `${key}×${n}`).join('，')}`);
     log(`[report] ${REPORT_PATH}`);
   }
 } catch (error) {

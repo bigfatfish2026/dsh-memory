@@ -20,8 +20,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_DB_PATH } from './lib/db.mjs';
+import { openDb, DEFAULT_DB_PATH } from './lib/db.mjs';
+import { materializeReplica } from './lib/snapshot.mjs';
 import { undoEntityMerge } from '../lib/entity-tidy.js';
 
 const args = process.argv.slice(2);
@@ -35,20 +35,27 @@ const RUN = arg('--run', 's3_mx04hsm1');
 const OUT = arg('--out', '');
 const JSON_OUT = args.includes('--json');
 
-/** 连 -wal/-shm 一起复制：WAL 里没 checkpoint 的页也要带上。 */
-function copyDb(src) {
+/**
+ * 造一份临时副本：src 是现存 sqlite 文件就照旧拷（连 -wal/-shm，WAL 里没 checkpoint 的页也要带上）；
+ * memory.db 已删（pg 事实源）就从 pg 导快照。pre 备份是历史 sqlite 文件，总走拷贝。
+ */
+function copyDb(src, { fallbackPg = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-undo-rehearsal-'));
-  const dst = path.join(dir, path.basename(src));
-  fs.copyFileSync(src, dst);
-  for (const suffix of ['-wal', '-shm']) {
-    if (fs.existsSync(`${src}${suffix}`)) fs.copyFileSync(`${src}${suffix}`, `${dst}${suffix}`);
+  const dst = path.join(dir, path.basename(src) || 'memory.db');
+  if (fallbackPg) {
+    materializeReplica(src, dst);
+  } else {
+    fs.copyFileSync(src, dst);
+    for (const suffix of ['-wal', '-shm']) {
+      if (fs.existsSync(`${src}${suffix}`)) fs.copyFileSync(`${src}${suffix}`, `${dst}${suffix}`);
+    }
   }
   return { dir, file: dst };
 }
 
-const work = copyDb(DB);
+const work = copyDb(DB, { fallbackPg: true });
 const preCopy = copyDb(PRE);
-const db = new DatabaseSync(work.file);
+const db = openDb(work.file);
 db.exec('PRAGMA busy_timeout = 5000;');
 db.exec(`ATTACH DATABASE '${preCopy.file.replace(/'/g, "''")}' AS pre`);
 

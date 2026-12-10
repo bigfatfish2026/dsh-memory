@@ -26,10 +26,10 @@
  * passwordFile 里的 POSTGRES_PASSWORD（值不打印）。
  */
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync, backup as sqliteBackup } from 'node:sqlite';
 import pg from 'pg';
+import { openDb, resolveDbPath } from './lib/db.mjs';
+import { materializeReplica } from './lib/snapshot.mjs';
 import { createKyselySqliteBackend, nodeSqliteDriver } from '../lib/store/kysely-sqlite.js';
 import { createKyselyPgBackend } from '../lib/store/kysely-pg.js';
 import { DEFAULT_PG_MIRROR, MIRROR_TABLES, readPasswordFile } from '../lib/store/pg-mirror.js';
@@ -41,7 +41,7 @@ const opt = (name, fallback) => {
   return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
 };
 const keep = args.includes('--keep');
-const mainDb = opt('--sqlite', path.join(os.homedir(), 'fatfish/memory/memory.db'));
+const mainDb = opt('--sqlite', resolveDbPath());
 const schema = opt('--schema', 'memory_kysely_test');
 const VEC_LIMIT = 2000;
 const DIM = 1024;
@@ -81,19 +81,17 @@ const round = (value, digits = 3) => {
 
 /* ────────────────────────── 1. sqlite 副本 ────────────────────────── */
 
+// 副本来源：--sqlite 指到现存 sqlite 库就照旧拷；memory.db 已删（pg 事实源）就从 pg 导快照。
 const tmp = fs.mkdtempSync('/tmp/dsh-kysely-pg-');
 const copyPath = path.join(tmp, 'memory.db');
-{
-  const source = new DatabaseSync(mainDb, { readOnly: true });
-  await sqliteBackup(source, copyPath);
-  source.close();
-}
-const sqliteDb = new DatabaseSync(copyPath, { allowExtension: true });
+const replica = materializeReplica(mainDb, copyPath, { vectors: true });
+const sqliteDb = openDb(copyPath, { allowExtension: true });
 sqliteDb.exec('PRAGMA busy_timeout = 5000;');
-sqliteDb.loadExtension(path.join(repo, 'node_modules/sqlite-vec-linux-arm64/vec0.so'));
+const vecExt = path.join(repo, 'node_modules/sqlite-vec-linux-arm64/vec0.so');
+if (typeof sqliteDb.loadExtension === 'function' && fs.existsSync(vecExt)) sqliteDb.loadExtension(vecExt);
 const sqlite = createKyselySqliteBackend({ dbPath: copyPath, driver: nodeSqliteDriver(sqliteDb) });
 await sqlite.connect();
-log(`[setup] sqlite 副本 ${copyPath} (${(fs.statSync(copyPath).size / 1024 / 1024).toFixed(0)} MB)`);
+log(`[setup] sqlite 副本 ${copyPath} (${(fs.statSync(copyPath).size / 1024 / 1024).toFixed(0)} MB，来源 ${replica.from})`);
 
 /* ────────────────────────── 2. pg 测试 schema ────────────────────────── */
 

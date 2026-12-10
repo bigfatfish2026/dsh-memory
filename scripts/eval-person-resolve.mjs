@@ -10,12 +10,13 @@
  * 判定：entityId 与 path 都对才算过；准确率 < 0.95 或「鱼鱼 ↔ Jellyfish」混淆 > 0 即退出码 1。
  *
  * 用法：
- *   node scripts/eval-person-resolve.mjs --db ~/fatfish/memory/memory.db
+ *   node scripts/eval-person-resolve.mjs                      # 默认库：按 DSH_MEMORY_BACKEND / auto 选后端（事实源 pg）
+ *   node scripts/eval-person-resolve.mjs --db ~/fatfish/memory/memory.db  # 显式库文件 → 副本语义走 sqlite
  *   node scripts/eval-person-resolve.mjs --samples <file> --json
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openDb } from './lib/db.mjs';
 import { personResolverOf } from '../lib/person-resolve.js';
 
 const args = process.argv.slice(2);
@@ -24,7 +25,8 @@ const argOf = (name, dflt = '') => {
   return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : dflt;
 };
 const asJson = args.includes('--json');
-const dbPath = argOf('db', path.resolve(import.meta.dirname, '../../../memory/memory.db'));
+// 默认库交给 factory（事实源 pg）；显式 --db 是非默认路径，auto 会按副本语义走 sqlite。
+const dbPath = argOf('db', '');
 const samplePath = argOf('samples', path.resolve(import.meta.dirname, '../../../memory/person-eval-2026-11.jsonl'));
 
 const YUYU = 99;
@@ -41,7 +43,7 @@ const rows = fs.readFileSync(samplePath, 'utf8')
     }
   });
 
-const db = new DatabaseSync(dbPath, { readOnly: true });
+const db = openDb(dbPath || null, { readOnly: true });
 const resolver = personResolverOf(db);
 const results = [];
 const byKind = new Map();
@@ -49,7 +51,7 @@ const confusions = { expectYuyuGotJelly: 0, expectJellyGotYuyu: 0 };
 for (const row of rows) {
   const input = row.input || {};
   const expect = row.expect || {};
-  const got = resolver.resolve(input.name, input.scope, input.hints || {});
+  const got = await resolver.resolve(input.name, input.scope, input.hints || {});
   const ok = got.entityId === expect.entityId && got.path === expect.path;
   const kind = String(row.kind || 'unknown');
   const slot = byKind.get(kind) || { total: 0, pass: 0 };

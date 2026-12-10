@@ -19,8 +19,7 @@
  * 只读保证：sqlite 连接 READONLY；askMergeOps 传 db:null（不落 pending_ops / discards）；
  * 不打开 store，不做任何写操作。
  */
-import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_DB_PATH } from './lib/db.mjs';
+import { DEFAULT_DB_PATH, openDb } from './lib/db.mjs';
 import { merge as askMergeOps } from '../lib/agents/merge.js';
 import { createRehearseLlm } from './rehearse-pipeline.mjs';
 import {
@@ -53,10 +52,10 @@ const NEIGHBORS = (() => {
 /** 每个口径重复跑几次（只在 --ask 下生效）。模型非确定：单跑一次归因不了差异，要拿重复臂量噪声。 */
 const REPEAT = Math.max(1, Math.floor(Number(arg('--repeat', '1')) || 1));
 
-/** 只读打开；找不到库就直说，别静默返回空表。 */
-function openDb(file) {
+/** 只读打开（src/db 适配器：--db 副本走 sqlite，默认路径跟事实源走 pg）；找不到库就直说。 */
+function openSnapshot(file) {
   try {
-    return new DatabaseSync(file, { readOnly: true });
+    return openDb(file || null, { readOnly: true });
   } catch (error) {
     throw new Error(`打不开库 ${file}（只读）：${String(error?.message || error)}`);
   }
@@ -182,7 +181,7 @@ function buildCache(members, ops) {
 }
 
 async function main() {
-  const db = openDb(DB);
+  const db = openSnapshot(DB);
   try {
     const batches = loadBatches(db).filter((b) => b.ids.length >= 2);
     if (!batches.length) throw new Error('pending_ops 里没有 merge_batch 账');

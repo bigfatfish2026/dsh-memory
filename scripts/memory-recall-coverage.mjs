@@ -35,8 +35,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_DB_PATH } from './lib/db.mjs';
+import { DEFAULT_DB_PATH, openDb } from './lib/db.mjs';
 import { selectCandidates, pickCandidates } from '../lib/sleep/env.js';
 import { foldForMatch } from '../lib/shared/entity-normalize.js';
 import { cosine } from '../lib/batch-planner.js';
@@ -64,8 +63,12 @@ const SINCE = arg('--since', '');
 const A2_THRESHOLD = 0.5;
 const BULK_SAME_MS = 3;
 
+/**
+ * 开库走 src/db 适配器：--db 指定副本文件 → sqlite；默认路径跟事实源走 pg。
+ * loadExtension 只有 sqlite 分支认（pg 侧是空实现，见 src/db/types.ts）。
+ */
 function openReadonly(file) {
-  return new DatabaseSync(file, { readOnly: true, allowExtension: true });
+  return openDb(file || null, { readOnly: true, allowExtension: true });
 }
 function safeJson(v, fb) {
   try { const g = JSON.parse(String(v ?? '')); return Array.isArray(g) ? g : fb; } catch { return fb; }
@@ -104,7 +107,7 @@ function loadVectors(dbFile, ids) {
   const vecOf = new Map();
   try {
     const ext = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../node_modules/sqlite-vec-linux-arm64/vec0.so');
-    if (fs.existsSync(ext)) db.loadExtension(ext);
+    if (typeof db.loadExtension === 'function' && fs.existsSync(ext)) db.loadExtension(ext);
     const rows = db.prepare('SELECT m.id AS id, i.embedding AS vector FROM vec_map v JOIN vec_items i ON i.rowid = v.rowid JOIN memories m ON m.id = v.id').all();
     for (const r of rows) {
       if (!ids.has(String(r.id))) continue;

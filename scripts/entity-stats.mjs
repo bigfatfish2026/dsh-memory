@@ -5,7 +5,7 @@
  * JSON 元素对账、integrity、库大小。
  */
 import fs from 'node:fs';
-import { openDb, resolveDbPath } from './lib/db.mjs';
+import { openDb, resolveDbPath, locationOf } from './lib/db.mjs';
 import { normalizeEntity, foldForMatch } from '../lib/shared/entity-normalize.js';
 
 const DB = process.argv.includes('--db')
@@ -91,8 +91,8 @@ const issueElems = q('SELECT count(*) c FROM entity_issue').c;
 const exclByReason = Object.fromEntries(db.prepare('SELECT reason, count(*) c FROM entity_excluded GROUP BY reason').all().map((x) => [x.reason, x.c]));
 
 const out = {
-  db: DB,
-  dbSizeBytes: fs.statSync(DB).size,
+  db: db.kind === 'pg' ? locationOf(db) : DB,
+  dbSizeBytes: db.kind === 'pg' ? null : fs.statSync(DB).size,
   integrity: db.prepare('PRAGMA integrity_check').get()['integrity_check'],
   tables: counts,
   activeTotal, activeHasEntity,
@@ -106,7 +106,7 @@ const out = {
   issueByReason, issueRows: issueElems,
   excludedByReason: exclByReason,
   entitiesByEtype: Object.fromEntries(db.prepare('SELECT etype, count(*) c FROM entities GROUP BY etype ORDER BY c DESC').all().map((x) => [x.etype, x.c])),
-  entityStatus: Object.fromEntries(db.prepare('SELECT status, count(*) c FROM entities GROUP BY status').all().map((x) => [x.status, x.c])),
+  entityStatus: Object.fromEntries(db.prepare('SELECT status, count(*) c FROM entities GROUP BY status ORDER BY status').all().map((x) => [x.status, x.c])),
 };
 console.log(JSON.stringify(out, null, 2));
 db.close();

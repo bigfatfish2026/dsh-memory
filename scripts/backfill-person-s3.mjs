@@ -217,6 +217,8 @@ function backup(dbPath, db) {
   if (ckpt && Number(ckpt.busy) > 0) throw new Error(`备份前 checkpoint 未完成：busy=${ckpt.busy}`);
   db.exec(`VACUUM INTO '${dst.replace(/'/g, "''")}'`);
   const expectRows = Number(db.prepare('SELECT count(*) AS n FROM entities').get()?.n || 0);
+  // 保留 raw DatabaseSync：这里的 dst 是 VACUUM INTO 产出的 sqlite 备份文件（不是事实源），
+  // 校验副本只能按 sqlite 开。pg 分支没有 VACUUM INTO（适配器跳过），备份语义见批次 3b。
   const check = new DatabaseSync(dst, { readOnly: true });
   try {
     const integ = String(check.prepare('PRAGMA integrity_check').get()?.integrity_check ?? '');
@@ -274,6 +276,7 @@ function scanSpeakers(kbPath) {
   const out = { pairs: [], chunks: 0, withSpeaker: 0, error: '' };
   if (!kbPath) { out.error = '未指定 kb 路径'; return out; }
   if (!fs.existsSync(kbPath)) { out.error = `kb 不存在：${kbPath}`; return out; }
+  // 保留 raw DatabaseSync：kbPath 是 SBI 知识库（独立 sqlite 事实源），不经 memory 的 pg 适配器。
   const kb = new DatabaseSync(kbPath, { readOnly: true });
   try {
     if (!kb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'").get()) {

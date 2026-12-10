@@ -28,8 +28,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_DB_PATH } from './lib/db.mjs';
+import { DEFAULT_DB_PATH, openDb } from './lib/db.mjs';
 import {
   selectCandidates, pickCandidates, candidateCapOf, DEFAULT_MEMORY_CANDIDATE_CAP, MEMORY_CANDIDATE_CAP,
   MEMORY_BACKSTOP_RATIO,
@@ -56,10 +55,12 @@ const SCORE_ONLY = args.includes('--score-only');
 const OLD_SCORE = args.includes('--old-score');
 const DAY = 86400000;
 
+/**
+ * 开库走 src/db 适配器：--db 指定副本 → sqlite，默认路径跟事实源走 pg。
+ * allowExtension 必须在开库时给（与 src/store/state.ts:98 同口径），否则后面 loadExtension 会被拒。
+ */
 function openReadonly(file) {
-  // allowExtension 必须在开库时给（与 src/store/state.ts:98 同口径），否则后面 loadExtension 会被拒
-  const db = new DatabaseSync(file, { readOnly: true, allowExtension: true });
-  return db;
+  return openDb(file || null, { readOnly: true, allowExtension: true });
 }
 
 function loadActive(file) {
@@ -103,7 +104,7 @@ function loadVectorsFromDb(db, file, ids) {
   try {
     const ext = path.resolve(path.dirname(new URL(import.meta.url).pathname),
       '../node_modules/sqlite-vec-linux-arm64/vec0.so');
-    if (fs.existsSync(ext)) db.loadExtension(ext);
+    if (typeof db.loadExtension === 'function' && fs.existsSync(ext)) db.loadExtension(ext);
     const info = db.prepare('SELECT * FROM vec_items_info').all();
     const dimRow = info.find((r) => /dim/i.test(String(r.key ?? '')));
     const rows = db.prepare(

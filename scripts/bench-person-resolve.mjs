@@ -17,8 +17,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
-import { resolveDbPath } from './lib/db.mjs';
+import { openDb, resolveDbPath } from './lib/db.mjs';
+import { materializeReplica } from './lib/snapshot.mjs';
 import { PersonResolver, resolvePerson } from '../lib/person-resolve.js';
 
 function pct(sorted, p) {
@@ -37,15 +37,17 @@ function stats(list) {
   };
 }
 
-function time(fn) {
+/** PersonResolver 的 loadIndex / resolve 都是 async（src/person-resolve.ts:185/:388），必须 await。 */
+async function time(fn) {
   const t0 = process.hrtime.bigint();
-  const out = fn();
+  const out = await fn();
   const ms = Number(process.hrtime.bigint() - t0) / 1e6;
   return { ms, out };
 }
 
+/** 开库走 src/db 适配器：--db 指定副本 → sqlite，默认路径跟事实源走 pg。 */
 function open(dbPath) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
+  const db = openDb(dbPath || null, { readOnly: true });
   db.exec('PRAGMA busy_timeout = 5000;');
   return db;
 }
@@ -59,36 +61,36 @@ function nameSamples(db, n) {
   return names.length ? names : [{ name: 'Jellyfish也是鱼', scope: 'global' }];
 }
 
-function bench(db, names, rounds) {
+async function bench(db, names, rounds) {
   const resolver = new PersonResolver(db);
-  const cold = time(() => resolver.loadIndex({ force: true })).ms;
+  const cold = (await time(() => resolver.loadIndex({ force: true }))).ms;
   // 热路径：版本查询 + 命中缓存
   const hot = [];
   for (let r = 0; r < rounds; r += 1) {
-    for (const s of names) hot.push(time(() => resolver.resolve(s.name, s.scope)).ms);
+    for (const s of names) hot.push((await time(() => resolver.resolve(s.name, s.scope))).ms);
   }
   // 一批抽取的形态：8 条记忆 × 每人 4 个候选 = 32 次
   const batch = [];
   for (let b = 0; b < rounds; b += 1) {
-    batch.push(time(() => {
+    batch.push((await time(async () => {
       for (let i = 0; i < 8; i += 1) {
-        for (const s of names.slice(0, 4)) resolver.resolve(s.name, s.scope);
+        for (const s of names.slice(0, 4)) await resolver.resolve(s.name, s.scope);
       }
-    }).ms);
+    })).ms);
   }
   return { cold, hot: stats(hot), batch: stats(batch) };
 }
 
 /** 在临时副本上量「写一行名字 → 下次 resolve 重载索引」的成本。 */
-function benchInvalidation(dbPath, rounds = 20) {
+async function benchInvalidation(dbPath, rounds = 20) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pr-bench-'));
   const copy = path.join(dir, 'memory.db');
-  fs.copyFileSync(dbPath, copy);
-  for (const suffix of ['-wal', '-shm']) if (fs.existsSync(`${dbPath}${suffix}`)) fs.copyFileSync(`${dbPath}${suffix}`, `${copy}${suffix}`);
-  const db = new DatabaseSync(copy);
+  // 失效测试要可写副本：dbPath 是现存 sqlite 文件就拷，memory.db 已删就从 pg 导快照。
+  materializeReplica(dbPath, copy);
+  const db = openDb(copy);
   db.exec('PRAGMA busy_timeout = 5000;');
   const resolver = new PersonResolver(db);
-  resolver.loadIndex({ force: true });
+  await resolver.loadIndex({ force: true });
   const times = [];
   const victim = db.prepare("SELECT id, display FROM person_names WHERE entity_id IS NOT NULL LIMIT 1").get();
   const display = String(victim?.display || 'bench-name');
@@ -98,7 +100,7 @@ function benchInvalidation(dbPath, rounds = 20) {
         `INSERT INTO person_names(entity_id, scope, norm, display, kind, evidence, confidence, first_seen, last_seen)
          VALUES(?, 's:bench', ?, ?, 'alias', 'bench', 0.5, '', '')`,
       ).run(Number(victim?.id || 1), `bench-${i}`, `${display}${i}`);
-      times.push(time(() => resolver.resolve(display, 'global')).ms);
+      times.push((await time(() => resolver.resolve(display, 'global'))).ms);
     }
   } finally {
     try {
@@ -109,16 +111,16 @@ function benchInvalidation(dbPath, rounds = 20) {
   return stats(times);
 }
 
-function probe(dbPath) {
+async function probe(dbPath) {
   const db = open(dbPath);
   try {
     const out = [];
     for (const name of ['Jellyfish也是鱼', '鱼鱼', '凯瑟琳-库珀']) {
-      const r = resolvePerson(db, name, 'global');
+      const r = await resolvePerson(db, name, 'global');
       const resolver = new PersonResolver(db);
-      const profile = r.entityId !== null ? resolver.profile(r.entityId) : null;
-      const ids = resolver.entityIdsForQuery(name);
-      const memIds = resolver.memoryIdsOf(ids);
+      const profile = r.entityId !== null ? await resolver.profile(r.entityId) : null;
+      const ids = await resolver.entityIdsForQuery(name);
+      const memIds = await resolver.memoryIdsOf(ids);
       out.push({
         query: name,
         path: r.path,
@@ -162,18 +164,18 @@ export async function main() {
     const names = nameSamples(db, 4);
     console.log(`库：${dbPath}`);
     console.log(`样本：${names.map((s) => `${s.name}@${s.scope}`).join(' / ')}`);
-    res = bench(db, names, rounds);
+    res = await bench(db, names, rounds);
     console.log(`冷加载索引：${res.cold.toFixed(2)}ms`);
     console.log(`热路径 resolve（${res.hot.n} 次）：p50=${res.hot.p50.toFixed(3)}ms p95=${res.hot.p95.toFixed(3)}ms max=${res.hot.max.toFixed(3)}ms avg=${res.hot.avg}ms`);
     console.log(`一批抽取 32 次 resolve（${res.batch.n} 批）：p50=${res.batch.p50.toFixed(3)}ms p95=${res.batch.p95.toFixed(3)}ms max=${res.batch.max.toFixed(3)}ms`);
   } finally {
     db.close();
   }
-  const inv = benchInvalidation(dbPath, rounds);
+  const inv = await benchInvalidation(dbPath, rounds);
   console.log(`缓存失效（每次写一行名字后第一次 resolve）：p50=${inv.p50.toFixed(3)}ms p95=${inv.p95.toFixed(3)}ms max=${inv.max.toFixed(3)}ms`);
   console.log(`判定：热路径 p95 ${res.hot.p95 < 10 ? '<' : '>='} 10ms；一批 32 次 p95 ${res.batch.p95 < 10 ? '<' : '>='} 10ms`);
   if (argv.includes('--probe')) {
-    for (const p of probe(dbPath)) {
+    for (const p of await probe(dbPath)) {
       console.log('---');
       console.log(`query=${p.query} path=${p.path} entityId=${p.entityId} display=${p.display}`);
       console.log(`  名字 ${p.names.length} 个：${p.names.join(' / ')}`);

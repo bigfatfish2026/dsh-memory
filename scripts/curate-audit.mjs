@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openDb, resolveDbPath, resolveLogFile, resolveMemoryFile } from './lib/db.mjs';
+import { openDb, resolveDbPath, resolveLogFile, resolveMemoryFile, locationOf } from './lib/db.mjs';
 
 const argv = process.argv.slice(2);
 const argOf = (k, d) => (argv.includes(k) ? argv[argv.indexOf(k) + 1] : d);
@@ -60,8 +60,8 @@ const report = {
   meta: {
     ticket: 't-mwf5pnxf-286w',
     generatedAt: new Date().toISOString(),
-    db: DB,
-    dbMode: 'sqlite readOnly',
+    db: null,
+    dbMode: '',
     doc: 'docs/dsh-memory-entity-rework-2026.md §12',
   },
   docDiff: [],
@@ -79,24 +79,26 @@ function log(...a) { console.error('[audit]', ...a); }
 
 // ---------------------------------------------------------------- 打开只读库
 const db = openDb(DB, { readOnly: true, allowExtension: true });
-log('opened', DB);
+report.meta.db = db.kind === 'pg' ? locationOf(db) : DB;
+report.meta.dbMode = db.kind === 'pg' ? 'pg' : 'sqlite readOnly';
+log('opened', report.meta.db);
 
-const all = db.prepare('SELECT id,text,type,source,ts,confidence,supersededBy,entities,status FROM memories').all();
+const all = db.prepare('SELECT id,text,type,source,ts,confidence,supersededBy,entities,status FROM memories ORDER BY id').all();
 const byId = new Map(all.map((m) => [m.id, m]));
 const isActive = (m) => m.status === null || m.status === '';
 const active = all.filter(isActive);
 log('memories', all.length, 'active', active.length);
 
-const entRows = db.prepare('SELECT memory_id, entity_id, role, attrs FROM memory_entity').all();
+const entRows = db.prepare('SELECT memory_id, entity_id, role, attrs FROM memory_entity ORDER BY memory_id, entity_id, role').all();
 const entsOf = new Map();
 for (const r of entRows) {
   if (!entsOf.has(r.memory_id)) entsOf.set(r.memory_id, []);
   entsOf.get(r.memory_id).push(r);
 }
 const entCount = db.prepare('SELECT count(*) n FROM entities').get().n;
-const entName = new Map(db.prepare('SELECT id, display FROM entities').all().map((r) => [Number(r.id), r.display]));
+const entName = new Map(db.prepare('SELECT id, display FROM entities ORDER BY id').all().map((r) => [Number(r.id), r.display]));
 
-const links = db.prepare('SELECT src, dst, rel, attr_key FROM memory_link').all();
+const links = db.prepare('SELECT src, dst, rel, attr_key FROM memory_link ORDER BY src, dst, rel').all();
 const refIn = new Map();      // dst 被引用边数
 const refOut = new Map();     // src 发出的边数
 const supersededByLink = new Set();
@@ -137,7 +139,7 @@ const maxSim = new Map(); // id -> {sim, with}
 if (DO_VECTORS) {
   try {
     db.loadExtension(VEC_SO);
-    const rows = db.prepare('SELECT m.id AS id, v.embedding AS emb FROM vec_items v JOIN vec_map m ON m.rowid = v.rowid').all();
+    const rows = db.prepare('SELECT m.id AS id, v.embedding AS emb FROM vec_items v JOIN vec_map m ON m.rowid = v.rowid ORDER BY m.rowid').all();
     const dim = 1024;
     const ids = [];
     const vecs = [];

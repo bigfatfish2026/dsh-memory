@@ -269,6 +269,7 @@ function seedPcPlayer(db, mapping, resolver, stats, speakers) {
 export function scanSpeakerPairs(kbPath) {
   if (!kbPath) return { ok: false, reason: '未指定 kb 路径', pairs: [], chunks: 0, chunksWithSpeaker: 0 };
   if (!fs.existsSync(kbPath)) return { ok: false, reason: `kb 不存在：${kbPath}`, pairs: [], chunks: 0, chunksWithSpeaker: 0 };
+  // 保留 raw DatabaseSync：kbPath 是 SBI 知识库（独立 sqlite 事实源），只读扫 chunks，不迁 pg。
   const kb = new DatabaseSync(kbPath, { readOnly: true });
   try {
     if (!tableExists(kb, 'chunks')) return { ok: false, reason: `kb 缺 chunks 表：${kbPath}`, pairs: [], chunks: 0, chunksWithSpeaker: 0 };

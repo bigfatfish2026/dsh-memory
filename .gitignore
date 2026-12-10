@@ -12,5 +12,6 @@ logs/
 data/entity-lexicon.json
 
 # 开源就绪（AGENTS.md 公开仓库审查第 4 条）
-lib/
+# 只忽略仓库根的构建产物；不写前导斜杠会把 scripts/lib/ 一起吞掉（2026-12-10 批次 3）。
+/lib/
 dist/

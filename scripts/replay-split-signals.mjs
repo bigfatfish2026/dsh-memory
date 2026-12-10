@@ -16,7 +16,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openDb } from './lib/db.mjs';
+import { materializeReplica } from './lib/snapshot.mjs';
 import { splitSignalsOf } from '../lib/agents/split.js';
 
 const PROD = (process.argv[2] || process.env.DSH_MEMORY_DB || '').trim();
@@ -30,14 +31,12 @@ const SCAN = Math.max(WANT * 8, 800);
 
 const CODES = ['split_delimiter', 'split_deictic', 'split_premise', 'split_process'];
 
+/** 副本来源：PROD 是现存 sqlite 文件就拷，memory.db 已删（pg 事实源）就从 pg 导快照。 */
 function exportReplica() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-signals-'));
   const target = path.join(dir, 'memory.db');
-  fs.copyFileSync(PROD, target);
-  for (const suffix of ['-wal', '-shm']) {
-    if (fs.existsSync(`${PROD}${suffix}`)) fs.copyFileSync(`${PROD}${suffix}`, `${target}${suffix}`);
-  }
-  return { dir, target };
+  const source = materializeReplica(PROD, target);
+  return { dir, target, source };
 }
 
 function parsePayload(value) {
@@ -79,7 +78,7 @@ function partsBySentence(text) {
 
 function main() {
   const replica = exportReplica();
-  const db = new DatabaseSync(replica.target, { readOnly: true });
+  const db = openDb(replica.target, { readOnly: true });
   const lines = [];
   const say = (line) => {
     lines.push(line);

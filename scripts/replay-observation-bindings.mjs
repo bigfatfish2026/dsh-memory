@@ -22,7 +22,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openDb, resolveDbPath } from './lib/db.mjs';
+import { materializeReplica } from './lib/snapshot.mjs';
 import { evidenceBindingOf } from '../lib/sleep/observation-sources.js';
 import { entityKeysOf } from '../lib/store/observe-notify.js';
 import { entityList } from '../lib/store/types.js';
@@ -40,15 +41,15 @@ function parseArgs(argv) {
   return out;
 }
 
-/** 拷贝一份副本再打开：不碰生产库，也不受 WAL 里半截事务影响。 */
+/**
+ * 造一份只读副本再打开：不碰生产库，也不受 WAL 里半截事务影响。
+ * prod 是现存 sqlite 文件就照旧拷；memory.db 已删（pg 事实源）就从 pg 导一份快照。
+ */
 function openReplica(prod) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-observe-replay-'));
   const target = path.join(dir, 'memory.db');
-  fs.copyFileSync(prod, target);
-  for (const suffix of ['-wal', '-shm']) {
-    if (fs.existsSync(`${prod}${suffix}`)) fs.copyFileSync(`${prod}${suffix}`, `${target}${suffix}`);
-  }
-  return { dir, db: new DatabaseSync(target, { readOnly: true }) };
+  const source = materializeReplica(prod, target);
+  return { dir, db: openDb(target, { readOnly: true }), source };
 }
 
 /** 旧口径的歧义：只有词太短、片段太短两种。 */
@@ -57,12 +58,8 @@ function oldAmbiguousOf(basis) {
 }
 
 const args = parseArgs(process.argv.slice(2));
-const prod = args.db || String(process.env.DSH_MEMORY_DB || '').trim()
-  || path.join(os.homedir(), 'fatfish/memory/memory.db');
-if (!fs.existsSync(prod)) {
-  console.error(`库不存在：${prod}（用 --db 指定，或设 DSH_MEMORY_DB）`);
-  process.exit(2);
-}
+// 默认库按 resolveDbPath()（DSH_MEMORY_DB → cwd/memory/memory.db）；文件不在就从 pg 导快照。
+const prod = args.db || resolveDbPath();
 
 const { dir, db } = openReplica(prod);
 try {
