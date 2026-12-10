@@ -45,7 +45,7 @@
 - SleepState（`lib/sleep-state.js`）：持有 stateFile、内存 state、owner、slots、organizeCache、mergeBatchCache；方法 `load/save(patch)/heartbeat/takeOver(owner)/markSlot(key)/cacheGet/cacheSet`；`setupSleep` 创建，`readState/writeState` 保留导出给测试。
 - CooldownState（`lib/cooldown-state.js`）：冷却已删（`consolidate.js:515`），收的是节流与按会话 token 基线：`lastAttemptAt/lastSuccessAt/lastTokens{}/lastTokensAt/pendingTokens/estimateTriggerAt/estimateDone` + `inFlight`；方法 `normalize/shouldTrigger/begin/finish/persist`；`setupConsolidate` 创建。
 - fingerprint.js（`lib/fingerprint.js`）：持有 hash 原语与 normalize；方法 `batch(members)`、`splitKey({sourceId,text})`、`dedupeKey(kind,payload)`、`cacheKey`。替换 `sleep.js:74`、`split-queue.js:23`、`merge.js:896`、`ingest-index.js:509` 四处各写。
-- ActiveSnapshot：一轮只取一次 active 列表 + byId + vecOf + version，传给 planner 与 handler；替换 §1.2 列的五个调用点。
+- ActiveSnapshot：一轮只取一次 active 列表 + byId + vecOf + version，传给 planner 与 handler；替换 sleep.js:3184/3242/3298/3533、split-pass.js:237 五处调用点。
 - kind handler 表（`lib/kind-handlers.js`）：`Map<kind,handler>`，`setupSleep` 注册 merge_batch/merge_op/dedupe_check/split_item/ingest_file，entity-worker 注册 entity_extract；迁移期查不到就回退旧 switch。
 
 ## 6 legacy 退场
