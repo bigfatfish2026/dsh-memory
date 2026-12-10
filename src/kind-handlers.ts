@@ -45,6 +45,9 @@ export const KIND_DEFS: readonly KindDef[] = Object.freeze([
   { kind: 'person_metrics', channel: 'compact', pool: 'compact', maxAttempts: 5 },
   // S8 派生边：co-player 周级全量重算（person_plays + sbi speaker 对），纯本地、只读 sbi。
   { kind: 'co_player_recalc', channel: 'compact', pool: 'compact', maxAttempts: 5 },
+  // S8 派生边：person_affect 周级整表刷（设计稿 §9.5「别增量，规则一改增量就全错」）。
+  // 与 co-player 同档；会问模型（每人一批双判），但仍归 compact 池串行消费。
+  { kind: 'recalc_affect', channel: 'compact', pool: 'compact', maxAttempts: 5 },
   // entity_extract 单独一张表、单独一个 10 分钟 tick 池
   { kind: 'entity_extract', channel: 'entity', pool: 'entity', maxAttempts: 3 },
 ]);

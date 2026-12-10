@@ -21,6 +21,8 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { AFFECT_DDL, RELATION_DDL, RELATION_KINDS } from '../scripts/apply-person-schema.mjs';
 import { normalizeEntity } from '../lib/shared/entity-normalize.js';
+import { createPool } from '../lib/sleep/pool.js';
+import { enqueue } from '../lib/ingest-index.js';
 import {
   recalcAffect, readAffect, resolveFishEntity, scoreEvents, decayWeight,
   AFFECT_ALGO_VERSION, AFFECT_EVENT_WEIGHTS,
@@ -52,7 +54,13 @@ CREATE TABLE memory_entity (memory_id TEXT NOT NULL, entity_id INTEGER NOT NULL,
   ts TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', attrs TEXT NOT NULL DEFAULT '{}',
   version INTEGER NOT NULL DEFAULT 0, prev_memory_id TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (memory_id, entity_id, role)) WITHOUT ROWID;
-CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);`;
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE ingest_files (path TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending');
+CREATE TABLE pending_ops (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+  channel TEXT NOT NULL DEFAULT '', dedupe_key TEXT NOT NULL, payload_json TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0, next_try_at INTEGER NOT NULL, last_error TEXT,
+  status TEXT NOT NULL DEFAULT 'pending', created_ts INTEGER NOT NULL, updated_ts INTEGER NOT NULL,
+  UNIQUE(kind, dedupe_key));`;
 
 function makeDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-affect-'));
@@ -343,5 +351,39 @@ test('引句指名了 actor、但用复数代词指第三方：对象不是鱼�
   const out = await run(db, fakeLlm(labels({ m_pron2: 'criticize' }), () => 'Anri 用「你俩在非洲区浪费了多久」点破'));
   assert.equal(out.pronounSkipped, 1, '复数指代的对象是阿丽莎/吉诺，不是鱼鱼');
   assert.equal(readAffect(db, 102, 99), null);
+  db.close();
+});
+
+test('周级入口：recalc_affect 入队后由 compact 池消费，op 收口 done', async () => {
+  const db = makeDb();
+  addMemory(db, 'm_crit', 'Julia 数落了鱼鱼一顿', { persons: [1] });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-affect-pool-'));
+  const logs = [];
+  const llm = fakeLlm(labels({ m_crit: 'criticize' }));
+  const pool = createPool({
+    ctx: { get: (name) => (name === 'llm' ? llm : undefined) },
+    store: { db: () => db, typeOf: () => 'world', gateStats: () => ({ llm: 0 }) },
+    cfg: { sessionsRoot: path.join(dir, 'sessions'), storePath: dir, splitMaxChars: 200, provider: 'fake', model: 'fake' },
+    stateStore: { load: () => ({}) },
+    log: (line) => logs.push(String(line)),
+    ledger: { pendingDb: () => db, candidateListFor: () => [] },
+    agentOps: { applyAgentOps: async () => ({}) },
+    replay: { replayPendingOps: async () => ({}) },
+    actions: { revocationPass: async () => ({ scanned: 0, archived: [], skipped: [], orphan: [] }) },
+    scheduler: { putMergeResult: () => ({}) },
+    activeSnap: () => ({ list: [], byId: new Map(), vecOf: new Map() }),
+    budgetOf: () => ({ window: 0, reserve: 0, budget: 0 }),
+    batchPlannerOf: () => ({ plan: () => ({ batches: [], picked: [], cached: 0, funnel: {} }) }),
+    ingest: { shortErr: (e) => String((e && e.message) || e) },
+  });
+  await enqueue(db, 'recalc_affect', 'recalc_affect:2026-W49', { week: '2026-W49' });
+  const compact = pool.startCompactPool({ dryRun: false, db });
+  compact.pool.start();
+  await compact.pool.drain();
+  const row = db.prepare("SELECT status FROM pending_ops WHERE kind='recalc_affect'").get();
+  assert.equal(String(row.status), 'done', 'affect 周级活由 compact 池收口 done');
+  assert.equal(compact.stats.affect?.persons, 1, '池真调了 recalcAffect（算出 1 个人）');
+  assert.ok(readAffect(db, 1, 99), '库里有 person_affect 行');
+  assert.ok(logs.some((l) => l.includes('[affect] 汇总')), '有汇总日志');
   db.close();
 });

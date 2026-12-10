@@ -10,6 +10,8 @@ import type { PendingResolveResult } from '../person-maintain.js';
 import { computePersonMetrics, formatPersonMetrics, writePersonMetrics, weekKeyOf } from '../person-metrics.js';
 import { recalcCoPlayer } from '../person-co-player.js';
 import type { CoPlayerRecalcResult } from '../person-co-player.js';
+import { recalcAffect } from '../person-affect.js';
+import type { RecalcAffectResult } from '../person-affect.js';
 import { createChannelPool, runListPool } from '../pool.js';
 import { kindsOfPool } from '../kind-handlers.js';
 import { merge as askMergeOps, validateOps, invalidReasonsBrief, feedbackFromAllOpsInvalid } from '../agents/merge.js';
@@ -124,6 +126,8 @@ export interface CompactStats {
   metricsFile?: string;
   /** S8：co-player 全量重算的账。 */
   coPlayer?: CoPlayerRecalcResult;
+  /** S8：person_affect 整表刷的账。 */
+  affect?: RecalcAffectResult;
 }
 
 /** planPoolQueues 的计数。 */
@@ -142,6 +146,8 @@ export interface PlanCounts {
   metrics?: number;
   /** S8：本轮入队的 co-player 周级重算（1 条）。 */
   coPlayer?: number;
+  /** S8：本轮入队的 person_affect 周级整表刷（1 条）。 */
+  affect?: number;
   funnel?: unknown;
 }
 
@@ -290,6 +296,27 @@ function startCompactPool({ dryRun, db, target = null, writeLock = null }: { dry
         } catch (error) {
           const reason = shortErr(error);
           log(cfg, `[co-player] 重算失败 op=${op.id}：${reason}`);
+          local = 1;
+          if (!dryRun) await markOp((store.backend ?? store.db()), op.id, 'pending', reason, { log: (line: string) => log(cfg, line) });
+        }
+      } else if (op.kind === 'recalc_affect') {
+        // S8：person_affect 周级整表刷（设计稿 §9.5：别增量，规则一改增量就全错）。
+        // 会问模型（每人一批、同批双判），但照样串行落地；失败口径跟 co-player 一样放回 pending。
+        try {
+          const affect = await recalcAffect({
+            db,
+            dryRun,
+            llm: llmOf(ctx, { site: 'affect:pool', log: (line: string) => log(cfg, line), cfg }),
+            provider: cfg.provider,
+            model: cfg.model,
+            log: (line: string) => log(cfg, line),
+          });
+          stats.affect = affect;
+          local = Math.max(1, affect.persons);
+          if (!dryRun) await markOp((store.backend ?? store.db()), op.id, 'done', null, { log: (line: string) => log(cfg, line) });
+        } catch (error) {
+          const reason = shortErr(error);
+          log(cfg, `[affect] 重算失败 op=${op.id}：${reason}`);
           local = 1;
           if (!dryRun) await markOp((store.backend ?? store.db()), op.id, 'pending', reason, { log: (line: string) => log(cfg, line) });
         }
@@ -448,6 +475,12 @@ async function planPoolQueues(input: BackendTarget, { dryRun, lastSleepAt }: { d
     dryRun, reviveDead: true, reviveKeys: ['week'], log: (line: string) => log(cfg, line),
   });
   out.coPlayer = 1;
+  // S8：affect 跟 co-player 同一档（设计稿 §9.5「recalc_affect 周级整表刷，别增量」）。
+  // 放在 co-player 之后、同一轮规划里，ISO 周 dedupe key 保证一周只入队一次。
+  await enqueue(target, 'recalc_affect', `recalc_affect:${week}`, { week }, {
+    dryRun, reviveDead: true, reviveKeys: ['week'], log: (line: string) => log(cfg, line),
+  });
+  out.affect = 1;
   return out;
 }
 
