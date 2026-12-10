@@ -176,16 +176,23 @@ function pipelineModeOf(): string {
  * 口径写实：这些活本身不问模型，但写库会过写入闸（writeGate=true 时闸里会问），
  * 所以计数分 llm_calls（闸里的调用）与 local_ops（本地动作），不再写「0 次 LLM，纯规则清扫」。
  */
-function startCompactPool({ dryRun, db, writeLock = null }: { dryRun: boolean; db: DatabaseSync; writeLock?: WriteLock | null }): { pool: ReturnType<typeof createChannelPool>; stats: CompactStats } {
+function startCompactPool({ dryRun, db, target = null, writeLock = null }: { dryRun: boolean; db: DatabaseSync; target?: BackendTarget | null; writeLock?: WriteLock | null }): { pool: ReturnType<typeof createChannelPool>; stats: CompactStats } {
   const stats: CompactStats = { llm: 0, local: 0, ops: 0, revoked: 0, failed: 0, archived: [], replay: {} };
+  // 领活/回收/剩余一律走业务后端（与 ingest/curate 同一口径），db 只留给下面需要同步连接的整理函数。
+  // 0c07002 把 claimChannelOps 的入参统一成 BackendTarget 后，这里还在传同步壳：pg 下
+  // backendTarget(壳) 会临时套一个 sqlite 适配器，探表靠 sqlite_master/PRAGMA 模拟，任何一次
+  // 探表异常都被 tableExists 吞成 false → pendingOpsOps.ready()=false → Ledger.claim 静默返回 []
+  // （既没有「领活失败」也没有「领 N 条」）。2026-12-04 起 compact 每轮 op 0 就是这条路径。
+  // 没给 target 的老调用方（单文件测试）退回 db，行为跟以前一致。
+  const queueTarget = target ?? db;
   const pool = createChannelPool({
     channel: 'compact',
     concurrency: 1,
     writeLock,
     log: (line: string) => log(cfg, line),
-    claim: (n: number, exclude: number[]) => claimChannelOps(db, 'compact', n, { leaseMs: LEASE_MS, kinds: kindsOfPool('compact'), exclude }) as unknown as PoolRowLike[],
-    reap: () => reapChannelOps(db, { leaseMs: LEASE_MS, channel: 'compact' }),
-    remaining: async () => (await channelStats(db, 'compact')).pending,
+    claim: (n: number, exclude: number[]) => claimChannelOps(queueTarget, 'compact', n, { leaseMs: LEASE_MS, kinds: kindsOfPool('compact'), exclude }) as unknown as PoolRowLike[],
+    reap: () => reapChannelOps(queueTarget, { leaseMs: LEASE_MS, channel: 'compact' }),
+    remaining: async () => (await channelStats(queueTarget, 'compact')).pending,
     prepare: (op: PoolRowLike) => ({ op }),
     commit: async (op: PoolRowLike) => {
       const t0 = Date.now();

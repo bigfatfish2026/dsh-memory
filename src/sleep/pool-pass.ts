@@ -331,7 +331,8 @@ pooledSleepPass = async function pooledSleepPass({ dryRun = false, sinceHours = 
       }
     })();
 
-    const compact = startCompactPool({ dryRun, db, writeLock });
+    // compact 的队列入口跟 ingest/curate 一样走 target（异步后端）；db（同步壳）只给整理函数用。
+    const compact = startCompactPool({ dryRun, db, target, writeLock });
 
     ingestPool.start();
     mergePool.start();
