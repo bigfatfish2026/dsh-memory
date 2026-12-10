@@ -4,19 +4,6 @@
 
 ## 1 现状诊断
 
-### 1.1 导致慢/导致错（先修）
-
-- 三级漏斗一条没做：`planPoolQueues` 只做「图聚类 → 整批最大余弦 ≥ `clusterQuestionMin`(0.78) → 按 token 切子批」（`lib/sleep.js:3183-3230`），子批用 `batchMaxCos` 冒充批内相似度（`sleep.js:123`），批内两两最小余弦、实体/标签/时间相容、字面指纹三层全空。候选生成还有四份实现：`cluster.js:63`、`sleep.js:1661`、`similar-graph.js:131`、`split-pass.js:237-242`。
-- 队列裂两套账本：`curate_queue` 只装 `entity_extract`（`entity-queue.js:15-16`，state `ready/leased/done/skipped/dead`，attempts 领取时 +1，`MAX_ATTEMPTS=3`）；`pending_ops` 装 `ingest_file/merge_batch/merge_op/dedupe_check/split_item`（`ingest-index.js:45-49`，status `pending/running/done/dead`，attempts 失败时 +1，`MAX_ATTEMPTS=5`）。claim 两套（`entity-queue.js:109` vs `ingest-index.js:104`），收尾两套（`markDone/markSkipped/failOne` vs `markOp`），阈值两套，日志两套。
-- compact 通道是空壳：`KINDS_OF_CHANNEL.compact=[]`（`ingest-index.js:48`），`channelOfKind` 永不返回 compact（`:51-57`），`channelStats('compact')` 直接早退 `total:0`（`:145`）；但 `pooledSleepPass` 仍拿它算 `hasWork`（`sleep.js:3376-3378`）；`runCompactChannel` 是手写 await、不是池（`sleep.js:3139-3157`），注释说含「organizeCache 轮转」（`3137`）而函数体没有。
-- legacy 约 1500 行并存：`legacySleepPass`(`sleep.js:3594-3739`) + `organizePass`(`1706`) + `organizePassAgent`(`2443-2775`) + `ingestByTranscript`(`2777`) + `ingestByFilePass`(`2921-3128`) + `applyActions`(`1173-1385`) 只有 legacy 入口可达。默认值还两处不一致：`index.js:295` schema default `'pool'`，`sleep.js:3132` 缺键按 legacy。
-- AGENTS.md 四处违规集中在 entity_extract 链：实体事务一个 try 包整批、一条脏数据整批回滚（`entity-worker.js:192-251`，收尾事务 `:293-319` 同）；`items=[]` 静默继续、不记 attempts（`:175`），links 空返回同样（`:283`）；只有批级日志（`:179/:249/:317`），没有 `[entity-queue] done id=… attempts=…` 逐条行；setup 期存 `ctx.llm`（`index.js:418` `store.attachLlm(ctx.llm)`，持有方 `store.js:1362-1365`），重载后是 inactive context。
-
-### 1.2 只是难看（但拖慢后续改造）
-
-- 26 个超百行函数，代表：`setupSleep`(`sleep.js:768` 起)、`organizePassAgent`(`2443-2775`)、`consumeEntityBatch`(`137-333`)、`applyActions`(`1173-1385`)、`ingestByFilePass`(`2921-3128`)。
-- 常量散落（grep 实测）：64 六处（`concurrency.js:25/28`、`pool.js:19`、`split-pass.js:256`、`pipeline-split.js:32`、`entity-worker.js:375`、`index.js:281`）；180000 三处（`entity-queue.js:18`、`index.js:68/95`，`index.js:134` 的 `triggerTokens` 同数字不同义）；600000 四处（`index.js:59/92/149/439`）；`BATCH=8` 两处（`entity-queue.js:24`、`index.js:439` 手写 8）；200 十一处（`text-limit.js:20`、`split-pass.js:233`、`sleep.js:2114/2634/2735/3216/3301/3481`、`store.js:1444/1467/1493`）。
-- ActiveSnapshot 缺失：一轮内 `listAll().filter(active)` 被重复全表映射（`sleep.js:3184/3242/3298/3533`、`split-pass.js:237`），4020 条 × N 次。
 
 ## 2 阶段划分（每阶段可独立上线、独立回滚）
 
