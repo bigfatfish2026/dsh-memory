@@ -1,5 +1,6 @@
 /**
- * 记忆存储层入口：正文在 memory.db 的 memories 表，向量在 vec_items / vec_map（sqlite-vec），
+ * 记忆存储层入口：正文在 memories 表，向量在 vec_items / vec_map；
+ * sqlite 下这两张落在 memory.db（sqlite-vec），storage.backend=pg 时落在 pg schema。
  * 远端 BGE-M3 做嵌入。2026-11-05 起 jsonl 退出运行时：读只读 memories 表，写只走 SQL。
  *
  * 借鉴 Hindsight（arXiv:2512.12818）的四网络划分，给每条记忆加结构化信封：

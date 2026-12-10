@@ -176,15 +176,19 @@ export class MemoryStore {
     await logVectorGaps(this.#state);
   }
 
-  /** sleep.js 转档用：透传 memvec 的在线备份，别在外面裸拷 WAL 活库 */
+  /**
+   * sleep.js 转档用：透传 memvec 的在线备份，别在外面裸拷 WAL 活库。
+   * pg 下没有 memory.db 文件，产物是 pg 导出的 sqlite 快照（src/store/pg-snapshot.ts）。
+   */
   async backupTo(dstPath: string): Promise<void> {
     await this.#ready;
     const { cfg } = this.#state;
+    const label = this.#state.backend.kind === 'pg' ? 'pg 快照' : 'memory.db';
     try {
       await this.#state.backend.vectors.backupTo(dstPath);
-      logStore(cfg, 'INFO', 'memory.db 备份完成', dstPath);
+      logStore(cfg, 'INFO', `${label} 备份完成`, dstPath);
     } catch (error) {
-      logStore(cfg, 'ERROR', 'memory.db 备份失败', `${dstPath}：${String((error && (error as { message?: unknown }).message) || error)}`);
+      logStore(cfg, 'ERROR', `${label} 备份失败`, `${dstPath}：${String((error && (error as { message?: unknown }).message) || error)}`);
       throw error;
     }
   }

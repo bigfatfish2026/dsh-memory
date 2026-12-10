@@ -2,21 +2,26 @@
  * dsh-memory 的只读公共接口。
  *
  * 别的插件/脚本要读记忆，一律走这里，不许再直接读 memories.jsonl / vectors.bin。
- * 本模块只碰 SQLite（memory.db），不出现 jsonl 路径；缺 memories 表时抛明确错误，
+ * 默认跟事实源走（storage.backend=pg 就是 pg，sqlite 才打开 memory.db）；显式给了
+ * 非默认库路径（--db /tmp/copy.db）仍按 sqlite 副本读。缺 memories 表时抛明确错误，
  * 不静默返回空数组。
  *
  * 用法：
  *   import { createMemoryReader } from '<plugin>/lib/public.js';
- *   const reader = createMemoryReader();               // 默认真库
+ *   const reader = createMemoryReader();               // 跟随事实源（pg / sqlite）
  *   const rows = reader.list({ status: 'active' });
  *   const one = reader.get('m_xxx');
  *   const vec = reader.allWithVectors({ includeMissing: false });
  *   reader.migrated();                                  // true/false
  *
- * 库默认路径可用 opts.dbPath / opts.db 或环境变量 DSH_MEMORY_DB 覆盖（测试指向副本）。
+ * 库默认路径可用 opts.dbPath / opts.db 或环境变量 DSH_MEMORY_DB 覆盖（测试指向副本）；
+ * opts.backend 可显式钉 'sqlite' / 'pg'，不填 = auto（与 src/db/factory.ts 同口径）。
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { isExplicitSqlitePath, pgOptionsOf } from './db/factory.js';
+import type { PgConnectOptions } from './db/types.js';
+import { createPgBackend } from './store/pg-backend.js';
 import { createSqliteBackend } from './store/sqlite-backend.js';
 import type { DatabaseBackend } from './store/backend.js';
 import * as paths from './shared/paths.js';
@@ -27,6 +32,10 @@ export const DEFAULT_DB_PATH = paths.dbPath();
 export interface MemoryReaderOptions {
   dbPath?: string;
   db?: string;
+  /** 存储后端：不填 auto（显式副本路径→sqlite；否则 pg 可用就走 pg）。 */
+  backend?: 'sqlite' | 'pg' | 'auto';
+  /** pg 连接覆盖（测试 / 临时 schema），缺省复用 DEFAULT_PG_MIRROR。 */
+  pg?: PgConnectOptions;
 }
 
 /** list() 的过滤条件。 */
@@ -109,8 +118,11 @@ export class MemoryNotMigratedError extends MemoryReaderError {
 
   constructor(dbPath: string) {
     super(
-      `库 ${dbPath} 里没有 memories 表：这个库还没迁移，先跑 `
-      + 'plugins/dsh-memory/scripts/migrate-jsonl-to-sqlite.mjs。只读接口不读 jsonl。',
+      dbPath.startsWith('pg://')
+        ? `库 ${dbPath} 里没有 memories 表：pg schema 还没建表或没迁移，先跑 `
+          + 'plugins/dsh-memory/scripts/migrate-sqlite-to-pg.mjs。只读接口不读 jsonl。'
+        : `库 ${dbPath} 里没有 memories 表：这个库还没迁移，先跑 `
+          + 'plugins/dsh-memory/scripts/migrate-jsonl-to-sqlite.mjs。只读接口不读 jsonl。',
       'ENOTMIGRATED',
     );
     this.name = 'MemoryNotMigratedError';
@@ -182,19 +194,46 @@ const SELECT_FIELDS = 'id, text, tags, source, ts, type, entities, validFrom, su
   + 'updatedAt, status, reason, supersededBy, validTo, confidence, extra, rowSeq';
 
 export function createMemoryReader(options: MemoryReaderOptions = {}): MemoryReader {
-  const dbPath = path.resolve(options.dbPath || options.db || process.env.DSH_MEMORY_DB || DEFAULT_DB_PATH);
+  const explicitPath = options.dbPath || options.db || process.env.DSH_MEMORY_DB || '';
+  const sqlitePath = path.resolve(explicitPath || DEFAULT_DB_PATH);
   let backend: DatabaseBackend | null = null;
+  /** 实际打开的库位置：sqlite 是文件路径，pg 是 pg://host:port/db#schema。 */
+  let location = sqlitePath;
+
+  function openPg(): DatabaseBackend {
+    const pg = createPgBackend(pgOptionsOf({ pg: options.pg }));
+    pg.connect();
+    return pg;
+  }
 
   function open(): DatabaseBackend {
     if (backend) return backend;
-    if (!fs.existsSync(dbPath)) {
-      throw new MemoryReaderError(`记忆库不存在：${dbPath}`, 'ENOENT');
+    // 选路口径与 src/db/factory.ts 的 openDb 一致：
+    //   显式给了非默认库路径 = 读那份 sqlite 副本（auto 不探 pg）；
+    //   否则 auto 先探 pg（~/pg.env 有密码且连得上），探不到再回 sqlite。
+    const wanted = options.backend ?? 'auto';
+    const tryPg = wanted === 'pg' || (wanted === 'auto' && !isExplicitSqlitePath(explicitPath));
+    if (tryPg) {
+      try {
+        backend = openPg();
+        location = backend.location;
+        return backend;
+      } catch (error) {
+        if (wanted === 'pg') {
+          throw new MemoryReaderError(`打不开记忆库（pg）：${(error as Error).message}`, 'EOPEN');
+        }
+        // auto：pg 不可用就落回 sqlite；库文件不在时下面照旧抛 ENOENT
+      }
+    }
+    if (!fs.existsSync(sqlitePath)) {
+      throw new MemoryReaderError(`记忆库不存在：${sqlitePath}`, 'ENOENT');
     }
     try {
-      backend = createSqliteBackend({ dbPath, readOnly: true, allowExtension: true });
+      backend = createSqliteBackend({ dbPath: sqlitePath, readOnly: true, allowExtension: true });
       backend.connect();
+      location = sqlitePath;
     } catch (error) {
-      throw new MemoryReaderError(`打不开记忆库 ${dbPath}（只读）：${(error as Error).message}`, 'EOPEN');
+      throw new MemoryReaderError(`打不开记忆库 ${sqlitePath}（只读）：${(error as Error).message}`, 'EOPEN');
     }
     return backend;
   }
@@ -209,13 +248,14 @@ export function createMemoryReader(options: MemoryReaderOptions = {}): MemoryRea
   }
 
   function ensureMigrated() {
-    if (!hasMemories()) throw new MemoryNotMigratedError(dbPath);
+    if (!hasMemories()) throw new MemoryNotMigratedError(location);
   }
 
   const COLUMNS = SELECT_FIELDS.split(',').map((c) => c.trim());
 
   return {
-    dbPath,
+    /** 实际打开的库位置；open 之前是 sqlite 回退路径，open 之后是真实位置（pg://…）。 */
+    get dbPath() { return location; },
 
     /** 表在不在、迁移没迁移。库文件不存在直接抛，缺表返回 false。 */
     migrated(): boolean {
@@ -282,7 +322,7 @@ export function createMemoryReader(options: MemoryReaderOptions = {}): MemoryRea
         for (const row of read.memories.listFiltered({ columns: COLUMNS })) add(row, 'no-vector', null);
         return mapped;
       }
-      throw new MemoryReaderError(`库 ${dbPath} 里没有 vec_map（没有向量表），拿不到向量`, 'ENOVEC');
+      throw new MemoryReaderError(`库 ${location} 里没有 vec_map（没有向量表），拿不到向量`, 'ENOVEC');
     },
 
     close(): void {

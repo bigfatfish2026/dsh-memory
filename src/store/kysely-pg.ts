@@ -44,7 +44,7 @@
  *   7. 元数据 / DDL：pg 没有 sqlite_master，tableExists / columnNames 走
  *      information_schema；exec() 事务外走 pool.query 的简单协议（多语句 DDL 只有简单协议收），
  *      事务内逐条落到 trx 连接（SAVEPOINT/RELEASE 只在事务块里有效）。
- *      backupTo 没有等价物，写 JSON 标记占位（与旧 pg-backend 同口径）。
+ *      backupTo 没有等价物：导一份 sqlite 快照（src/store/pg-snapshot.ts，批次 3b）。
  *   8. LIMIT/OFFSET：Kysely 的 .limit() 在 pg 编成 `limit $n`，语义与 sqlite 一致；
  *      各方法里已经做过 Number / 下限处理，这里不再另包。
  *   9. SQLite 专有函数：group_concat→string_agg、max(a,b)→GREATEST、
@@ -61,7 +61,6 @@
  *   - tidy.* 与 sqlite 版同形（异步 TidyStmt），ensurePendingKinds 按 pg 口径只确认表在
  *     （pg 侧 pending_ops 没有 sqlite 的 CHECK(kind IN ...)，新 kind 直接可写）。
  */
-import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import pg from 'pg';
 import { Kysely, PostgresDialect, sql } from 'kysely';
@@ -77,6 +76,7 @@ import type { PersonRestoreStmts, TidyStmt, TidyStmts } from '../entity-tidy.js'
 import type { SqlValue } from './backend.js';
 import type { LedgerCounts, LedgerId, LedgerRow } from '../ledger.js';
 import { DEFAULT_PG_MIRROR, readPasswordFile } from './pg-mirror.js';
+import { writePgSnapshot } from './pg-snapshot.js';
 
 // pg 的 int8（OID 20）默认读成字符串；与 pg-worker.ts 同口径，统一转 number。
 // 这是 pg 模块的全局类型解析表：镜像链（pg-mirror）本来也靠 Number() 收敛，不受影响。
@@ -654,8 +654,10 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
   }
 
   async function backupTo(dstPath: string): Promise<void> {
-    // pg 没有 sqlite 在线备份那一套；写 JSON 标记占住路径（与旧 pg-backend 同口径）。
-    fs.writeFileSync(dstPath, JSON.stringify({ backend: 'pg', location, at: new Date().toISOString() }));
+    // pg 没有 sqlite 在线备份 API：导一份 sqlite 快照（含正文 + vec0 向量），
+    // 产物与切 pg 前的 -memory.db 同口径，能直接拿 sqlite 打开恢复。
+    // 2026-12-10 批次 3b：原来写 {backend:'pg'} JSON 占位，产物不可恢复。
+    await writePgSnapshot(dstPath);
   }
 
   // ---------------------------------------------------------------- meta

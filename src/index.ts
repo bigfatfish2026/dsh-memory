@@ -9,7 +9,8 @@
  *   src/split-pass.ts  把超长条目拆成原子条目（memory_split）
  *   src/prefill.ts     每轮自动回忆注入（system-prompt/assemble 钩子）
  *
- * 存储全在 memory.db：memories 表（正文）+ sqlite-vec（向量），嵌入走远端 BGE-M3。
+ * 存储默认 sqlite（memory.db：memories 表 + sqlite-vec 向量），storage.backend=pg 时走 pg；
+ * 嵌入走远端 BGE-M3。
  * 2026-11-05 起 memories.jsonl 退出运行时，只在库里还没迁移时当一次性导入源。
  */
 import fs from 'node:fs';
@@ -739,8 +740,10 @@ function packageVersion(): string {
   }
 }
 
-/** 存储后端：memory.db 在就是 sqlite（2026-11-05 起唯一运行时），否则仍按旧 jsonl 库报。 */
+/** 存储后端：按配置的 storage.backend（旧别名 pg.backend）报；只有裸配置没给时才看库文件。 */
 function storeBackend(cfg: MemoryConfig | null | undefined): string {
+  const configured = cfg?.storage?.backend ?? cfg?.pg?.backend;
+  if (configured === 'pg' || configured === 'sqlite') return configured;
   try {
     return fs.existsSync(path.join(String(cfg?.storePath || ''), 'memory.db')) ? 'sqlite' : 'jsonl';
   } catch {

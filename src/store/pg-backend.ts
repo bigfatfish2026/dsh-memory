@@ -12,10 +12,10 @@
  * `pg 后端未实现：<repo>.<method>`，守卫类（hasXxx）按 false 处理，让对应功能显式关闭
  * 而不是半跑。
  */
-import fs from 'node:fs';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { createPgBridge, PgBridge } from './pg-bridge.js';
 import { DEFAULT_PG_MIRROR, readPasswordFile } from './pg-mirror.js';
+import { writePgSnapshot } from './pg-snapshot.js';
 import type {
   DatabaseBackend, DiscardRepository, EntityRepository, LinkRepository, MemoryRepository, MetaRepository,
   PersonRepository, QueueRepository, TidyRepository, VectorRepository,
@@ -261,9 +261,10 @@ export function createPgBackend(options: CreatePgBackendOptions = {}): DatabaseB
   }
 
   async function backupTo(dstPath: string): Promise<void> {
-    // 第一版缺口：pg 没有 sqlite 在线备份那一套；写一个 JSON 标记占住路径，
-    // 让上层知道备份链路走了（内容不是可恢复的 memory.db）。
-    fs.writeFileSync(dstPath, JSON.stringify({ backend: 'pg', location, at: new Date().toISOString() }));
+    // pg 没有 sqlite 在线备份 API：导一份 sqlite 快照（含正文 + vec0 向量），
+    // 产物与切 pg 前的 -memory.db 同口径，能直接拿 sqlite 打开恢复。
+    // 2026-12-10 批次 3b：原来写 {backend:'pg'} JSON 占位，产物不可恢复。
+    await writePgSnapshot(dstPath);
   }
 
   /* ────────────────────────────── meta ────────────────────────────── */
@@ -756,9 +757,122 @@ export function createPgBackend(options: CreatePgBackendOptions = {}): DatabaseB
 
   /* ────────────────────────────── 其余仓储：第一版桩 ────────────────────────────── */
 
+  // 人物读侧（2026-12-10，批 1）：person-metrics / eval-person-resolve 走 openDb 切到 pg 后
+  // 要读 person_* 三表 + entity_surface，原来这里只有三个守卫方法，跑起来报
+  // 「pg 后端未实现：people.metrics / people.nameRows」。SQL 照 sqlite-backend.ts 的同名方法
+  // 镜像，只把 json_extract 换成 pg 的 jsonb 运算符；写侧（recordName 等）还没搬，保持桩。
   const people = stubRepo<PersonRepository>('people', {
-    indexVersion: () => (tableExists('person_names') ? 'pg' : null),
-    mergePairs: () => [],
+    indexVersion() {
+      try {
+        const row = one(
+          `SELECT
+             (SELECT value FROM ${tbl('meta')} WHERE key='person_schema_version') AS schema_version,
+             (SELECT value FROM ${tbl('meta')} WHERE key='entity_surface_epoch') AS epoch,
+             (SELECT count(*) FROM ${tbl('person_identifiers')}) AS ni,
+             (SELECT coalesce(max(id), 0) FROM ${tbl('person_identifiers')}) AS mi,
+             (SELECT count(*) FROM ${tbl('person_names')}) AS nn,
+             (SELECT coalesce(max(id), 0) FROM ${tbl('person_names')}) AS mn,
+             (SELECT count(*) FROM ${tbl('person_plays')}) AS np,
+             (SELECT coalesce(max(id), 0) FROM ${tbl('person_plays')}) AS mp`,
+        );
+        if (!row) return null;
+        return [
+          String(row.schema_version ?? ''), String(row.epoch ?? ''),
+          Number(row.ni), Number(row.mi), Number(row.nn), Number(row.mn), Number(row.np), Number(row.mp),
+        ].join('|');
+      } catch {
+        return null;
+      }
+    },
+    mergePairs() {
+      try {
+        return all(`SELECT src_entity, dst_entity FROM ${tbl('entity_merge')} WHERE undone_at=''`)
+          .map((r) => ({ src: Number(r.src_entity), dst: Number(r.dst_entity) }));
+      } catch {
+        return [];
+      }
+    },
+    entityStatus(id) {
+      try {
+        const row = one(`SELECT status FROM ${tbl('entities')} WHERE id=$1`, [Number(id)]);
+        return row ? String(row.status ?? '') : null;
+      } catch {
+        return null;
+      }
+    },
+    entityBrief(id) {
+      return one(`SELECT id, norm, display, etype, status FROM ${tbl('entities')} WHERE id=$1`, [Number(id)]);
+    },
+    nameRows() {
+      return all(
+        `SELECT pn.id, pn.entity_id, pn.scope, pn.norm, pn.display, pn.kind, pn.evidence, pn.confidence,
+                e.display AS entity_display, e.status AS entity_status
+           FROM ${tbl('person_names')} pn
+           LEFT JOIN ${tbl('entities')} e ON e.id = pn.entity_id`,
+      );
+    },
+    identifierRows() {
+      return all(
+        `SELECT pi.entity_id, pi.namespace, pi.scope, pi.key, pi.source, pi.confidence, e.status AS entity_status
+           FROM ${tbl('person_identifiers')} pi
+           LEFT JOIN ${tbl('entities')} e ON e.id = pi.entity_id`,
+      );
+    },
+    playRows() {
+      return all(
+        `SELECT p.entity_id, p.camp_id, p.role_norm, p.role_disp, p.source, p.confidence, e.status AS entity_status
+           FROM ${tbl('person_plays')} p LEFT JOIN ${tbl('entities')} e ON e.id = p.entity_id ORDER BY p.id`,
+      );
+    },
+    surfaceRowsWithStatus() {
+      try {
+        return all(
+          `SELECT s.surface, s.norm, s.entity_id, e.status AS entity_status
+             FROM ${tbl('entity_surface')} s LEFT JOIN ${tbl('entities')} e ON e.id = s.entity_id
+            WHERE s.entity_id <> 0`,
+        );
+      } catch {
+        return [];
+      }
+    },
+    memoryIdsOfEntities(ids) {
+      const list = [...new Set(ids.map(Number).filter(Number.isFinite))];
+      if (!list.length) return [];
+      try {
+        const marks = list.map((_, i) => `$${i + 1}`).join(',');
+        return all(`SELECT DISTINCT memory_id FROM ${tbl('memory_entity')} WHERE entity_id IN (${marks})`, list)
+          .map((r) => String(r.memory_id ?? '')).filter(Boolean);
+      } catch {
+        return [];
+      }
+    },
+    memCounts(ids) {
+      const list = [...new Set(ids.map(Number).filter(Number.isFinite))];
+      const out = new Map<number, number>();
+      if (!list.length) return out;
+      try {
+        const marks = list.map((_, i) => `$${i + 1}`).join(',');
+        const rows = all(
+          `SELECT entity_id, count(*) AS n FROM ${tbl('memory_entity')}
+            WHERE entity_id IN (${marks}) GROUP BY entity_id`, list);
+        for (const r of rows) out.set(Number(r.entity_id), Number(r.n ?? 0));
+      } catch { /* 没 memory_entity 表就是 0 */ }
+      return out;
+    },
+    metrics() {
+      const count = (sql: string): number => { try { return countOf(one(sql)); } catch { return 0; } };
+      return {
+        ambiguous: count(`SELECT count(*) AS n FROM ${tbl('memory_entity')} WHERE attrs::jsonb ->> 'resolve' = 'ambiguous'`),
+        needsConfirm: count(`SELECT count(*) AS n FROM ${tbl('memory_entity')}
+                              WHERE attrs::jsonb ->> 'resolve' = 'hit_name'
+                                AND (attrs::jsonb ->> 'resolve_confidence')::double precision <= 0.5`),
+        personIssue: count(`SELECT count(*) AS n FROM ${tbl('entity_issue')} WHERE reason IN ('person_unresolved', 'person_ambiguous')`),
+        resolved: count(`SELECT count(*) AS n FROM ${tbl('memory_entity')} me JOIN ${tbl('entities')} e ON e.id = me.entity_id
+                          WHERE e.etype = 'person' AND me.attrs IS JSON AND me.attrs::jsonb ->> 'resolve' IS NOT NULL`),
+        pendingNames: count(`SELECT count(*) AS n FROM ${tbl('person_names')} WHERE entity_id IS NULL`),
+        persons: count(`SELECT count(*) AS n FROM ${tbl('entities')} WHERE etype = 'person' AND status = 'active'`),
+      };
+    },
     affectTableExists: () => tableExists('person_affect'),
   });
 

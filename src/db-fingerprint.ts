@@ -1,10 +1,11 @@
 /**
  * 真库"有没有被写"的逻辑指纹（2026-11-05 t-fix-first-run）。
  *
- * 为什么不看文件 sha：真库是 WAL 模式，qqbot 常驻读，新写全先落 memory.db-wal，
- * 主文件可以一动不动；反过来 TRUNCATE checkpoint 抢不到锁，拷出来的 sha 也不代表
- * "这一刻没人写"。所以只认逻辑数字：READONLY 连接里开一个读事务，一次取完
- * memories 行数 / vec_map 行数 / max(rowSeq) / ingest_files / pending_ops / discards 行数。
+ * 为什么不看文件 sha：sqlite 库是 WAL 模式（新写先落 memory.db-wal，主文件可以一动不动；
+ * TRUNCATE checkpoint 抢不到锁，拷出来的 sha 也不代表「这一刻没人写」），而事实源切 pg 之后
+ * 根本没有库文件可哈希。两种后端都只认逻辑数字：READONLY 连接里开一个读事务，一次取完
+ * memories 行数 / vec_map 行数 / max(rowSeq) / ingest_files / pending_ops / discards 行数
+ * （pg 用同一组 SQL，脚本传 sqlite 快照时也走这里）。
  *
  * 注意：数字变了不一定是我们写的——常驻 qqbot 也在写同一个库。diff 要把变了哪几个
  * 字段打出来，操作者自己判断是谁的手笔。
@@ -88,6 +89,7 @@ export function diffFingerprint(before: LogicalFingerprint, after: LogicalFinger
 
 /**
  * 文件层面的参考信息（主库 / -wal / -shm 的大小和 mtime），只打印、不判定。
+ * sqlite 专有：pg 下没有这三个文件，取不到就是 null。
  * @param file
  */
 export function fileInfo(file: string): FileInfo {

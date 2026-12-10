@@ -34,6 +34,16 @@ test('默认配置报 false 与默认阈值', async () => {
   assert.match(line, / v=\d+\.\d+\.\d+/);
 });
 
+test('storage.backend=pg 时 store=pg（按配置报，不再恒 jsonl）', async () => {
+  const { line } = snapshotFrom(Config({ storage: { backend: 'pg' } }));
+  assert.match(line, /store=pg\b/);
+});
+
+test('storage.backend=sqlite 时 store=sqlite（库文件不在也不退回 jsonl）', async () => {
+  const { line } = snapshotFrom(Config({ storage: { backend: 'sqlite' } }));
+  assert.match(line, /store=sqlite\b/);
+});
+
 test('pipeline 整块缺失时也不抛，按默认值报', async () => {
   const line = pipelineSnapshotLine({ storePath: '/nonexistent-memory-dir' }, { version: '9.9.9', store: 'jsonl' });
   assert.equal(

@@ -34,7 +34,11 @@ export function logFile(name: string): string {
   return path.join(logDir(), name);
 }
 
-/** 默认库文件：DSH_MEMORY_DB 优先，其次 $DSH_MEMORY_ROOT/memory.db。 */
+/**
+ * sqlite 回退路径：DSH_MEMORY_DB 优先，其次 $DSH_MEMORY_ROOT/memory.db。
+ * storage.backend=pg 时它不是事实源位置（pg 在 127.0.0.1:5433，见 src/db/factory.ts）：
+ * 调用点要先按后端分流，别拿它 fs.existsSync 判「库在不在」——pg 下这个文件本来就不存在。
+ */
 export function dbPath(): string {
   return trimmed(process.env.DSH_MEMORY_DB) || memoryFile('memory.db');
 }

@@ -84,6 +84,8 @@ export interface SplitStore {
   /** 假 store 没有批量组接口时的逐条退路。 */
   update?: (id: string, patch?: Record<string, unknown>) => Promise<unknown>;
   backupTo?: (file: string) => Promise<unknown>;
+  /** 后端种类：pg 下快照走库导出（sqlite 文件），假 store 省掉时按 sqlite。 */
+  backend?: { kind?: 'sqlite' | 'pg' };
 }
 
 /** 阶段三的组键：源列固定写 'split'（历史口径与查询都靠它），组键只能放 extra.splitGroup。 */
@@ -657,18 +659,20 @@ export async function runSplitPass({
       );
       details.push({ id: source.id, action: 'split', items: savedIds.length, into: savedIds.join(',') });
 
-      // 每 20 条拍一次快照
+      // 每 20 条拍一次快照；pg 下备份不再写 JSON 占位，由 store.backupTo 落 sqlite 快照
       if (split % 20 === 0) {
         try {
           const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
           const dir = cfg.backupDir || paths.memoryFile('backup');
           ensureDir(dir);
+          const pg = store.backend?.kind === 'pg';
+          const name = pg ? `${stamp}-split-memory.pg.db` : `${stamp}-split-memory.db`;
           const jsonl = path.join(cfg.storePath!, 'memories.jsonl');
           if (fs.existsSync(jsonl)) fs.copyFileSync(jsonl, path.join(dir, `${stamp}-split-memories.jsonl`));
           if (typeof store?.backupTo === 'function') {
-            await store.backupTo(path.join(dir, `${stamp}-split-memory.db`));
+            await store.backupTo(path.join(dir, name));
           }
-          appendLog(logFile, `已拍快照 ${stamp}（拆到第 ${split} 条）`);
+          appendLog(logFile, `已拍快照 ${stamp}（backend=${pg ? 'pg' : 'sqlite'} file=${name} 拆到第 ${split} 条）`);
         } catch {
           /* 快照失败不挡主流程 */
         }

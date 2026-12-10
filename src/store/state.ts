@@ -55,6 +55,8 @@ async function embedRemote(apiUrl: string, texts: string[], timeoutMs: number): 
 
 function createInitialState(cfg: StoreConfig): StoreStateBase {
   const dir: string = cfg.storePath as string;
+  // sqlite 分支的库文件路径（pg 下不打开它，真位置看 state.backend.location）；
+  // 只有 schema.ts 的迁移副本 / 日志这类 sqlite 专有路径读它，别再当「事实源就在这」用。
   const dbPath = path.join(dir, 'memory.db');
   // 只作为「库里还没迁移时」的导入源存在，运行时不读不写
   const jsonlSource = path.join(dir, 'memories.jsonl');

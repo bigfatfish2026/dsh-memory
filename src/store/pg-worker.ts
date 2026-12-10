@@ -18,7 +18,12 @@ const data = new Uint8Array(sab, 32);
 const CAP = data.byteLength;
 
 // int8 在 pg 读回字符串，sqlite 侧是 number；这里统一成 number，调用方不用关心后端。
-pg.types.setTypeParser(20, (value: string) => Number(value));
+// 超过 2^53 的整数转 number 会静默失真（9007199254740993 → …992），超界保留字符串原样：
+// 调用方要精确比较时按字符串比，要算术时自己转 BigInt（当前数据最大 rowSeq 26383、ts 1.7e12，不触发）。
+pg.types.setTypeParser(20, (value: string) => {
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : value;
+});
 
 let client: pg.Client | null = null;
 let closing = false;

@@ -37,6 +37,9 @@ export interface CreateSqliteBackendOptions {
 
 const BACKENDS = new WeakMap<DatabaseSync, DatabaseBackend>();
 
+/** src/db 适配器壳上挂真后端的键；Symbol.for 免得 src/db 与这里互相 import。 */
+export const BACKEND_KEY = Symbol.for('dsh.memory.backend');
+
 function findVecExtension(): string {
   const candidates = [
     path.join(import.meta.dirname, '../../node_modules/sqlite-vec-linux-arm64/vec0.so'),
@@ -1754,9 +1757,19 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
 
 /** 裸连接 / 后端都能用：测试传 DatabaseSync 时按连接缓存一个后端。 */
 export function backendOf(target: DatabaseSync | DatabaseBackend): DatabaseBackend {
-  // sqlite 后端与 pg 后端都带 transaction/memories；裸 DatabaseSync 两者都没有。
+  // sqlite 后端与 pg 后端都带 transaction/memories/tableExists；裸 DatabaseSync 都没有。
+  // src/db 的适配器是 DatabaseSync 形状的壳（有 transaction 但没有 tableExists），
+  // 它把真正的后端挂在 `backend` 上，这里优先认那一个，别把壳当后端用。
+  // src/db 的适配器壳把真后端挂在 BACKEND_KEY 上（Symbol，非枚举，不参与 duck typing）。
+  // 不能用普通属性名 backend：StoreState 也有 backend 字段，backendTarget() 会误判成异步后端。
+  const inner = (target as unknown as Record<symbol, DatabaseBackend | undefined>)[BACKEND_KEY];
+  if (inner && (inner.kind === 'sqlite' || inner.kind === 'pg') && typeof inner.tableExists === 'function') {
+    return inner;
+  }
   const maybe = target as DatabaseBackend;
-  if ((maybe?.kind === 'sqlite' || maybe?.kind === 'pg') && typeof maybe.transaction === 'function') {
+  if ((maybe?.kind === 'sqlite' || maybe?.kind === 'pg')
+    && typeof maybe.transaction === 'function'
+    && typeof maybe.tableExists === 'function') {
     return maybe;
   }
   const db = target as DatabaseSync;

@@ -13,8 +13,9 @@ import { META_ROWS_BASIS, readMetaRows, syncMetaRowCount } from './rows.js';
 import type { StoreState } from './types.js';
 
 /**
- * 迁移前的整组副本：memory.db + -wal + -shm，名字带分钟戳。
+ * sqlite 分支的迁移前整组副本：memory.db + -wal + -shm，名字带分钟戳。
  * 迁移失败时库不动（迁移脚本单事务回滚），这份副本是第二道保险。
+ * pg 下不跑这条链（表由后端自己建，memory.db 本来就不存在）。
  */
 export async function premigrateBackup(state: StoreState): Promise<string> {
   const { dbPath, cfg } = state;
@@ -51,7 +52,7 @@ export async function ensureSchema(state: StoreState): Promise<boolean> {
   const { dbPath, jsonlSource, cfg } = state;
   if (await state.tableExists('memories')) return false;
   if (!fs.existsSync(jsonlSource)) {
-    const message = `memory.db 里没有 memories 表，也找不到导入源 ${jsonlSource}`;
+    const message = `memory.db 里没有 memories 表，也找不到导入源 ${jsonlSource}（sqlite 分支；pg 由后端自己建表）`;
     logStore(cfg, 'ERROR', '无法启动 store：库未迁移且无 jsonl 源', message);
     throw new Error(message);
   }
