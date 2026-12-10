@@ -1,5 +1,7 @@
 # 记忆正文落 SQLite：schema 与迁移说明
 
+> 口径时点：11-28 前 sqlite 时代（文中 memory.db / sqlite3 命令按当时写；2026-12-03 起事实源是 pg schema memory，库文件已删）。
+
 2026-11-05 起运行时只碰 SQLite：`lib/store.js` 从 `memories` 表 load / 写，`memories.jsonl`
 只在「库还没迁移」时当一次性导入源（`scripts/migrate-jsonl-to-sqlite.mjs`）。jsonl 不再被运行时代码读写。
 

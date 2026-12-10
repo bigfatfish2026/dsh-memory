@@ -16,7 +16,7 @@
  *   node scripts/apply-lexicon.mjs --dry-run            # 只看命中/跳过/未匹配，不写库
  *   node scripts/apply-lexicon.mjs                      # 真跑（务必先做整库备份）
  *   node scripts/apply-lexicon.mjs --force              # 连已有具体类型一起纠正
- *   node scripts/apply-lexicon.mjs --db /path/memory.db --lexicon /path/entity-lexicon.json --json
+ *   node scripts/apply-lexicon.mjs --db /path/to/sqlite-copy.db --lexicon /path/entity-lexicon.json --json
  */
 import fs from 'node:fs';
 import { openDb, resolveDbPath } from './lib/db.mjs';

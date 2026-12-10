@@ -39,7 +39,7 @@ const DEFAULT_MODEL = process.env.DSH_REHEARSE_MODEL || 'group/ds';
 function usage() {
   return `用法：node scripts/rehearse-pipeline.mjs --db <副本路径> --sessions <目录> --budget <N> [--since <日期>] [--limit-op <N>] [--json]
 
-  --db        副本 memory.db 路径（必须不是真库）
+  --db        副本库路径（sqlite 快照，必须不是真库）
   --sessions  会话目录，递归找 session*.jsonl(.zstd)
   --budget    本轮最多读几个会话文件（默认 5，按 mtime 从近到远）
   --since     lastSleepAt 水位，日期 YYYY-MM-DD 或 ISO 时间；默认读真库 sleep.state.json

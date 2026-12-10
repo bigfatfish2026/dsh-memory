@@ -28,7 +28,7 @@
  * 只读：sqlite READONLY；不打开 store，不写库。
  *
  * 用法：
- *   node scripts/replay-candidate-positives.mjs --db <memory.db> [--log <log>] [--k 80,120,200]
+ *   node scripts/replay-candidate-positives.mjs --db <sqlite 副本库> [--log <log>] [--k 80,120,200]
  *       [--from 2026-11-22T21:00:00] [--to 2026-11-22T21:50:00] [--sessions-root <dir>] [--json]
  */
 import fs from 'node:fs';

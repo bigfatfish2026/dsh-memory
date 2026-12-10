@@ -20,7 +20,7 @@
  * 用法：
  *   node scripts/check-kysely-pg.mjs            # 建库→导数据→跑回环→打印对照
  *   node scripts/check-kysely-pg.mjs --keep     # 保留 /tmp 副本与测试 schema 便于翻查
- *   node scripts/check-kysely-pg.mjs --schema my_test --sqlite /path/memory.db
+ *   node scripts/check-kysely-pg.mjs --schema my_test --sqlite /path/to/sqlite-copy.db
  *
  * 连接参数全部来自 src/store/pg-mirror.ts 的 DEFAULT_PG_MIRROR，密码只读
  * passwordFile 里的 POSTGRES_PASSWORD（值不打印）。

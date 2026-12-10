@@ -13,7 +13,7 @@
  *          打印「结论差异 X 条」。密钥只从环境变量 DSH_REHEARSE_API_KEY 取，绝不读凭据文件。
  *
  * 用法：
- *   node scripts/replay-item-review-962.mjs [--db <memory.db>] [--json]
+ *   node scripts/replay-item-review-962.mjs [--db <sqlite 副本库>] [--json]
  *   node scripts/replay-item-review-962.mjs --ask [--base-url http://127.0.0.1:3425/v1] [--model group/ds]
  *
  * 只读保证：sqlite 连接 READONLY；askMergeOps 传 db:null（不落 pending_ops / discards）；

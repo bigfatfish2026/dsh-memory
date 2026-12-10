@@ -11,7 +11,7 @@
  *    累计超过 --cap（默认 4000）的部分算「少送 token」。
  *
  * ② 真回放（A/B，调真模型，必须用副本库）：
- *    node scripts/replay-tool-budget.mjs --replay --sessions <目录> --db <副本/memory.db> \
+ *    node scripts/replay-tool-budget.mjs --replay --sessions <目录> --db <sqlite 副本库> \
  *      --limit 3 --since 2026-11-23T04:30:00Z
  *    同一批会话文件、同一份候选，跑两次 askModel：一次预算/定向查证全关（baseline），
  *    一次按默认配置开。逐文件比 未缓存输入 / 缓存读取 / 输出，以及解析出的
@@ -37,7 +37,7 @@ const DEFAULT_MODEL = process.env.DSH_REHEARSE_MODEL || 'group/ds';
 function usage() {
   return `用法：
   node scripts/replay-tool-budget.mjs --estimate [--log <日志>] [--since <ISO>] [--until <ISO>] [--cap 4000] [--json]
-  node scripts/replay-tool-budget.mjs --replay --sessions <目录> --db <副本/memory.db> [--limit 3] [--since <ISO>] [--baseline-repeats 2] [--concurrency 4] [--out <json>] [--json]
+  node scripts/replay-tool-budget.mjs --replay --sessions <目录> --db <sqlite 副本库> [--limit 3] [--since <ISO>] [--baseline-repeats 2] [--concurrency 4] [--out <json>] [--json]
 
   --estimate  离线估算（默认；不调模型）
   --replay    真回放 A/B（调真模型；--db 必须是副本库）

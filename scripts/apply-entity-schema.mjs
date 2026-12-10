@@ -14,7 +14,7 @@
  * memories 表一个字不动；旧 entities 列继续照原样用。
  * 幂等：全部 CREATE ... IF NOT EXISTS；重复跑不报错。
  *
- * 用法：node scripts/apply-entity-schema.mjs [--db /path/memory.db]
+ * 用法：node scripts/apply-entity-schema.mjs [--db /path/to/sqlite-copy.db]
  */
 import { openDb, resolveDbPath } from './lib/db.mjs';
 

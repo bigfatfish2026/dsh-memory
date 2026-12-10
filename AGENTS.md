@@ -121,19 +121,22 @@ grep -n "attempts+1\|attempts=5\|dead" "$DSH_MEMORY_LOG_DIR/memory_sleep.log" | 
 
 `sleep.state.json` / `backup/` / `logs/` 的默认路径来自 `paths.memoryRoot()` / `paths.logDir()`，
 也就是 `process.cwd()`（这台机器 unit 的 WorkingDirectory 是 ~，所以落在 ~/memory 和 ~/logs）；
-`memory.db` 来自 `storePath`（这台机器上是绝对路径 ~/fatfish/memory）。
+sqlite 回退时 `memory.db` 来自 `storePath`（这台机器上是绝对路径 ~/fatfish/memory）；
+2026-12-03 起事实源是 pg（`storage.backend=pg`，127.0.0.1:5433/dsh 的 `memory` schema），
+`storePath` 下已经没有库文件，别拿 `fs.existsSync(storePath/memory.db)` 判库在不在。
 核对「这轮到底写没写 state」先 grep 日志里 `[sleep] state 文件=` 那行拿准路径，再看
 `[sleep] slot 已标记` 和 `[sleep] state 落地` 两行；别去库目录里同名的那份旧 state 上翻——
 2026-11-16 05:00 那轮跑完被误判成「没写 state」，就是翻到了 ~/fatfish/memory 里的旧文件。
 
 ## 存储与库表
 
-下表原样搬自 `README.md` 的「存储」节，README 只留指针；以后改库表只改这里。
+事实源（2026-12-03 起）是 pg 数据库 `dsh` 的 `memory` schema；sqlite 只作回退/副本，
+两边表同名同构。下表原样搬自 `README.md` 的「存储」节，README 只留指针；以后改库表只改这里。
 
 | 组 | 表 | 用途 |
 | --- | --- | --- |
 | 正文 | `memories` | 一条一行，带 `status` / `type` / `ts` / `validFrom` / `supersedes` / `rowSeq` |
-| 向量 | `vec_items` / `vec_map` | sqlite-vec 向量与 rowid ↔ 记忆 id 的映射 |
+| 向量 | `vec_items` / `vec_map` | 向量与 rowid ↔ 记忆 id 的映射（pg 侧 pgvector，sqlite 回退侧 sqlite-vec） |
 | 元信息 | `meta` | 迁移、向量维度、实体层版本 |
 | 账本 | `ingest_files` / `pending_ops` / `discards` | 文件级 ack、待办与判死、丢弃留底 |
 | 队列 | `curate_queue` / `curate_run` | 实体抽取待办、每轮运行账 |

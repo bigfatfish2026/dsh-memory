@@ -16,7 +16,7 @@
  * 取代是一对多，一条总述被两条细分各自推翻很常见；去重只按 (src,dst,rel)。来源优先级交给
  * lib/memory-link.js 的 queue > curate > legacy，不再靠索引物理锁死。
  *
- * 用法：node scripts/apply-curate-schema.mjs [--db /path/to/memory.db] [--dry-run]
+ * 用法：node scripts/apply-curate-schema.mjs [--db /path/to/sqlite-copy.db] [--dry-run]
  */
 import fs from 'node:fs';
 import { openDb, resolveDbPath } from './lib/db.mjs';

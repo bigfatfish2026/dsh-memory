@@ -10,7 +10,7 @@
  * 已有行一个不碰，只补 meta 版本号。手动跑，不挂启动、不进 ensureSchema。
  *
  * 用法：
- *   node scripts/apply-observe-schema.mjs [--db /path/to/memory.db] [--dry-run]
+ *   node scripts/apply-observe-schema.mjs [--db /path/to/sqlite-copy.db] [--dry-run]
  *   不给 --db 时按 DSH_MEMORY_DB → $DSH_MEMORY_ROOT/memory.db → cwd/memory/memory.db 解析
  *   （与 scripts/lib/db.mjs 的 resolveDbPath 一致）。
  *

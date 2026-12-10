@@ -14,7 +14,7 @@
  * 输出逐条对照 + 汇总，并把「旧放行、新降级」的 id 单独列出来。
  *
  * 用法：
- *   node scripts/replay-observation-bindings.mjs [--db <memory.db>] [--ids id1,id2] [--keys vec_items,duplicate] [--json]
+ *   node scripts/replay-observation-bindings.mjs [--db <sqlite 副本库>] [--ids id1,id2] [--keys vec_items,duplicate] [--json]
  *   --keys 只影响 --ids 里那些不在现役 observation 边上的历史 id：拿这几个实体键逐个判，
  *   用来核对「当时被拒、现在该不该过」的落库失败现场（t6 的 7 条）。
  *   库路径缺省取 DSH_MEMORY_DB，再缺省 ~/fatfish/memory/memory.db。

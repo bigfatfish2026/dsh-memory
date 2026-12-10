@@ -18,7 +18,7 @@
  *   node scripts/apply-person-schema.mjs --dry-run   只打印 DDL 与现状，不写库
  *   node scripts/apply-person-schema.mjs --apply     真建（单事务）
  *   node scripts/apply-person-schema.mjs --verify    自检 + 四条 surface 不变式，不过退出码 1
- *   可选 --db /path/memory.db
+ *   可选 --db /path/to/sqlite-copy.db
  */
 import fs from 'node:fs';
 import path from 'node:path';

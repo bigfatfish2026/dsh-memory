@@ -11,7 +11,7 @@
  *
  * 用法：
  *   node scripts/eval-person-resolve.mjs                      # 默认库：按 DSH_MEMORY_BACKEND / auto 选后端（事实源 pg）
- *   node scripts/eval-person-resolve.mjs --db ~/fatfish/memory/memory.db  # 显式库文件 → 副本语义走 sqlite
+ *   node scripts/eval-person-resolve.mjs --db <sqlite 副本>  # 显式库文件 → 副本语义走 sqlite
  *   node scripts/eval-person-resolve.mjs --samples <file> --json
  */
 import fs from 'node:fs';

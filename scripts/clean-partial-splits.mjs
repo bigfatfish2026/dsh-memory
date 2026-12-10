@@ -28,7 +28,7 @@
  *   node scripts/clean-partial-splits.mjs                 # 默认只读 dry-run，只输出清单
  *   node scripts/clean-partial-splits.mjs --json          # 机器可读清单
  *   node scripts/clean-partial-splits.mjs --apply         # 单事务归档（reason='partial-split'）+ 先备份
- *   node scripts/clean-partial-splits.mjs --db /path/memory.db
+ *   node scripts/clean-partial-splits.mjs --db /path/to/sqlite-copy.db
  *   node scripts/clean-partial-splits.mjs --sample 20     # 每组最多列几条正文
  *
  * 归档不删行：向量、粗实体、观察登记在写入时已经落过，删行会留孤儿且不可追查。

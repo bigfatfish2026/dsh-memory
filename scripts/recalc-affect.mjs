@@ -5,22 +5,27 @@
  * 依据 docs/dsh-memory-person-index-2026.md §7.2（attitude 档）/ §8 S8 / §9.5（周级整表刷）。
  *
  * 跑法：
- *   node scripts/recalc-affect.mjs --dry-run                 只算不写（模型照调）
- *   node scripts/recalc-affect.mjs                           真跑（先 VACUUM INTO 备份到库同目录的 backup/）
+ *   node scripts/recalc-affect.mjs --dry-run                 只算不写（模型照调；默认连事实源，已是 pg）
+ *   node scripts/recalc-affect.mjs                           真跑（先备份到 memory/backup/）
  *   node scripts/recalc-affect.mjs --entity 102              只算一个人
  *   node scripts/recalc-affect.mjs --limit 20                最多算 20 个人（按 mem_count 降序）
  *   node scripts/recalc-affect.mjs --json                    结果以 JSON 打印
- *   可选 --db /path/memory.db、--model group/ds、--base-url http://127.0.0.1:3425/v1、--batch 50
+ *   可选 --db <sqlite 副本路径>、--model group/ds、--base-url http://127.0.0.1:3425/v1、--batch 50
  *
  * 模型：走 scripts/rehearse-pipeline.mjs 的 createRehearseLlm（与回放脚本同一条路），
  * 环境变量 DSH_REHEARSE_BASE_URL / DSH_REHEARSE_MODEL / DSH_REHEARSE_API_KEY，命令行优先。
- * 备份：WAL 活库用 VACUUM INTO 拿一致快照，不用裸拷 db/-wal/-shm；备份 md5 打在输出里。
+ * 开库：走 scripts/lib/db.mjs 的 openDb（src/db/factory.ts 选路）。默认跟着事实源走 pg；
+ *       --db 给的是非默认路径 = sqlite 副本语义（副本文件不存在就直接报错）。
+ * 备份：sqlite 用 VACUUM INTO 拿一致快照；pg 事实源用 exportPgSnapshot 导一份 sqlite 快照
+ *       （<stamp>-affect.pg.db，与 3b 的每日备份同口径）；备份 md5 打在输出里。
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { openDb, resolveDbPath } from './lib/db.mjs';
+import { openDb, resolveDbPath, locationOf } from './lib/db.mjs';
+import { exportPgSnapshot } from './lib/snapshot.mjs';
 import { createRehearseLlm } from './rehearse-pipeline.mjs';
 import { recalcAffect } from '../lib/person-affect.js';
 
@@ -67,7 +72,8 @@ function parseArgs(argv) {
 /** WAL 活库的一致快照 + md5；返回 { path, bytes, md5 }。 */
 function backupDb(db, dbPath) {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
-  // 备份放在「被改的那个库」旁边的 backup/：真库是 ~/fatfish/memory/memory.db
+  if (db.kind === 'pg') return backupPgDb(stamp);
+  // 备份放在「被改的那个库」旁边的 backup/：sqlite 分支是副本库同目录，pg 分支落 ~/fatfish/memory/backup/
   // → ~/fatfish/memory/backup/，不是 cwd/memory（cwd 是插件目录时会落错地方）。
   const dir = path.join(path.dirname(dbPath), 'backup');
   fs.mkdirSync(dir, { recursive: true });
@@ -79,6 +85,22 @@ function backupDb(db, dbPath) {
   const md5 = crypto.createHash('md5').update(buf).digest('hex');
   fs.writeFileSync(`${target}.md5`, `${md5}  ${path.basename(target)}\n`);
   return { path: target, bytes: buf.length, md5, source: dbPath };
+}
+
+/**
+ * pg 事实源没有库文件可 VACUUM：导一份 sqlite 快照（scripts/lib/snapshot.mjs，与批 3b 的
+ * 每日备份同口径，含 vec0 向量，能直接 sqlite 打开恢复）。
+ */
+function backupPgDb(stamp) {
+  const dir = path.join(os.homedir(), 'fatfish', 'memory', 'backup');
+  fs.mkdirSync(dir, { recursive: true });
+  let target = path.join(dir, `memory-before-affect-${stamp}-pg.db`);
+  for (let n = 1; fs.existsSync(target); n += 1) target = path.join(dir, `memory-before-affect-${stamp}-pg-${n}.db`);
+  const info = exportPgSnapshot(target, { vectors: true, log: (line) => console.log(line) });
+  const buf = fs.readFileSync(info.path);
+  const md5 = crypto.createHash('md5').update(buf).digest('hex');
+  fs.writeFileSync(`${info.path}.md5`, `${md5}  ${path.basename(info.path)}\n`);
+  return { path: info.path, bytes: buf.length, md5, source: `pg:${info.tables} 表 ${info.rows} 行` };
 }
 
 const pct = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(3)}`;
@@ -119,14 +141,16 @@ function printReport(r, backup) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) { console.log(USAGE); return; }
-  const dbPath = path.resolve(args.db || resolveDbPath());
-  if (!fs.existsSync(dbPath)) throw new Error(`库不存在：${dbPath}`);
+  // 默认路径跟着事实源走 pg（factory 的 auto）；--db 给非默认路径 = sqlite 副本语义。
+  const explicitDb = args.db ? path.resolve(args.db) : null;
+  const db = openDb(explicitDb);
+  const dbPath = db.kind === 'sqlite' ? resolveDbPath(explicitDb) : locationOf(db, '');
+  console.log(`库：${db.kind} ${dbPath}`);
 
   const model = args.model || process.env.DSH_REHEARSE_MODEL || 'group/ds';
   const baseUrl = args.baseUrl || process.env.DSH_REHEARSE_BASE_URL || 'http://127.0.0.1:3425/v1';
   const llm = createRehearseLlm({ baseUrl, model, apiKey: process.env.DSH_REHEARSE_API_KEY || '' });
 
-  const db = openDb(dbPath);
   db.exec('PRAGMA busy_timeout = 10000;');
   let backup = null;
   try {

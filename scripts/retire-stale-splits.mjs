@@ -28,7 +28,7 @@
  *   node scripts/retire-stale-splits.mjs --apply             # 单事务 + 备份
  *   node scripts/retire-stale-splits.mjs --verify            # 断言 apply 结果
  *   node scripts/retire-stale-splits.mjs --undo [--id <metaKey>]  # 逐条还原
- *   公共参数：--db /path/to/memory.db  --backup-dir <dir>  --sample 10  --seed <n>
+ *   公共参数：--db /path/to/sqlite-copy.db  --backup-dir <dir>  --sample 10  --seed <n>
  */
 import fs from 'node:fs';
 import path from 'node:path';

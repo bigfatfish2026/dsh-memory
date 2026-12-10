@@ -19,7 +19,7 @@
  * 默认 --dry-run，只算不写；确认后才 --apply。
  *
  * 用法：
- *   node scripts/migrate-entity-surface.mjs [--dry-run] [--apply] [--db /path/memory.db]
+ *   node scripts/migrate-entity-surface.mjs [--dry-run] [--apply] [--db /path/to/sqlite-copy.db]
  */
 import { openDb, resolveDbPath } from './lib/db.mjs';
 import { normalizeEntity } from '../lib/shared/entity-normalize.js';

@@ -30,7 +30,7 @@
  *   node scripts/apply-memory-scope.mjs --apply     备份 → 加列 → 回填（单事务）→ 自检
  *   node scripts/apply-memory-scope.mjs --verify    只自检（列/索引/取值分布/四条 surface 不变式）
  *   node scripts/apply-memory-scope.mjs --backfill-only  只回填，不加列
- *   可选 --db /path/memory.db
+ *   可选 --db /path/to/sqlite-copy.db
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';

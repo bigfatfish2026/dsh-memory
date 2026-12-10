@@ -7,7 +7,7 @@
  *
  * 用法：
  *   node scripts/person-metrics.mjs                       # 默认库：按 DSH_MEMORY_BACKEND / auto 选后端（事实源 pg）
- *   node scripts/person-metrics.mjs --db /path/memory.db  # 显式库文件 → 按副本语义走 sqlite
+ *   node scripts/person-metrics.mjs --db /path/to/sqlite-copy.db  # 显式库文件 → 按副本语义走 sqlite
  *   node scripts/person-metrics.mjs --file /tmp/x.log --json
  */
 import { openDb } from './lib/db.mjs';

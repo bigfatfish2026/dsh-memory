@@ -12,7 +12,7 @@
  * 不重启服务、不写生产库、不写库目录。
  *
  * 用法：
- *   node scripts/replay-undo-mounts.mjs [--db <memory.db>] [--pre <S3前备份>] [--run s3_mx04hsm1]
+ *   node scripts/replay-undo-mounts.mjs [--db <sqlite 副本库>] [--pre <S3前备份>] [--run s3_mx04hsm1]
  *     [--out <报告.md>] [--keep] [--json]
  *
  * 默认输出 /tmp/dsh-undo-rehearsal-<id>/rehearsal.md；--out 可另存一份到仓库 docs/。

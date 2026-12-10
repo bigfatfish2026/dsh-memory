@@ -30,7 +30,7 @@
  * 只读：sqlite READONLY，不打开 store、不写库。
  *
  * 用法：
- *   node scripts/memory-recall-coverage.mjs --db <memory.db> --log <memory_sleep.log>
+ *   node scripts/memory-recall-coverage.mjs --db <sqlite 副本库> --log <memory_sleep.log>
  *        [--k 40,60,80,100,120,160,200,300] [--json] [--dump-positives]
  */
 import fs from 'node:fs';

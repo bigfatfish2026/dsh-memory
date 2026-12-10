@@ -11,7 +11,7 @@
  * 失效测试不碰真库：把 memory.db 拷到临时目录，插一行 person_names 再测下一次 resolve。
  *
  * 用法：
- *   node scripts/bench-person-resolve.mjs [--db /path/memory.db] [--probe] [--n 200]
+ *   node scripts/bench-person-resolve.mjs [--db /path/to/sqlite-copy.db] [--probe] [--n 200]
  */
 import fs from 'node:fs';
 import os from 'node:os';

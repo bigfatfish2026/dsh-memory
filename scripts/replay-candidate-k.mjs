@@ -19,7 +19,7 @@
  *     实体直接命中的条目挤掉了。
  *
  * 用法（只读，不写库）：
- *   node scripts/replay-candidate-k.mjs [--db <memory.db>] [--k 80,120,200] [--json]
+ *   node scripts/replay-candidate-k.mjs [--db <sqlite 副本库>] [--k 80,120,200] [--json]
  *   node scripts/replay-candidate-k.mjs --transcript-file <txt>   # 用真实会话当实体命中源
  * 不给 transcript 时，按「库里每个实体都算命中」跑一遍，这是最坏情况：
  * 实体命中集最大、竞争最激烈，召回最容易掉。

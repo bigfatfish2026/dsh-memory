@@ -17,7 +17,7 @@
  *   node scripts/archive-oversized-merge-ops.mjs                 # dry-run（默认，只打印）
  *   node scripts/archive-oversized-merge-ops.mjs --apply         # 备份 + 单事务写库
  *   node scripts/archive-oversized-merge-ops.mjs --verify        # 断言 apply 结果
- *   公共参数：--backend <sqlite|pg>（默认 sqlite）  --db <memory.db>  --limit 30  --json  --no-backup
+ *   公共参数：--backend <sqlite|pg>（默认 sqlite）  --db <sqlite 副本库>  --limit 30  --json  --no-backup
  *   pg 参数：--schema <名字>  --password-file <路径>（默认复用 pg-mirror 的连接参数）
  *
  * 存储后端（2026-12-03，t-mx7jduly-g1nv）：事实源已切 pg（storage.backend=pg），

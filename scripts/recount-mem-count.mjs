@@ -9,7 +9,7 @@
  * 口径：mem_count = 该实体在 memory_entity 里的行数（不分 role/origin/status）。
  * 写库只在 --apply 时发生，且整批一个事务；不带 --apply（或 --dry-run）只读、只报。
  *
- * 用法：node scripts/recount-mem-count.mjs [--db /path/memory.db] [--apply|--dry-run] [--limit 20]
+ * 用法：node scripts/recount-mem-count.mjs [--db /path/to/sqlite-copy.db] [--apply|--dry-run] [--limit 20]
  */
 import { openDb, resolveDbPath } from './lib/db.mjs';
 

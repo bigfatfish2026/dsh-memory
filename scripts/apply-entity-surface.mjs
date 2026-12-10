@@ -17,7 +17,7 @@
  *   node scripts/apply-entity-surface.mjs --dry-run   只打印 SQL 与将建的表/行数，不写库
  *   node scripts/apply-entity-surface.mjs --apply     真建
  *   node scripts/apply-entity-surface.mjs --verify    跑三条不变式断言，不过就退出码 1
- * 可选 --db /path/memory.db
+ * 可选 --db /path/to/sqlite-copy.db
  */
 import { openDb, resolveDbPath } from './lib/db.mjs';
 import { verifySurface } from './lib/surface-invariants.mjs';

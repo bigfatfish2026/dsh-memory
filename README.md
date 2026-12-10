@@ -1,6 +1,6 @@
 # dsh-memory
 
-DSH 的长期记忆插件。会话里说的一句话，挑该记的写成 `memory.db` 里的一行；下次开口前按意思捞回来，上下文快满时和每天定时各整理一轮。
+DSH 的长期记忆插件。会话里说的一句话，挑该记的写成记忆库里的一行（事实源是 pg schema `memory`，sqlite 回退时才落 `memory.db`）；下次开口前按意思捞回来，上下文快满时和每天定时各整理一轮。
 
 ## 装进来
 
@@ -22,7 +22,7 @@ pnpm install --frozen-lockfile
         minScore: 0.45
 ```
 
-`storePath` 是目录，库文件 `memory.db` 落在里面，没有就新建。启动日志里能看到一句 `dsh-memory ready: N 条活跃记忆 @ <storePath>`，这句出现就算接上了。配置只在进程启动时读，改完要重启 dsh。
+`storePath` 是数据目录：pg 事实源下只放 `sleep.state.json` / `backup/`（库在 pg schema `memory`）；sqlite 回退时库文件 `memory.db` 也落在这里，没有就新建。启动日志里能看到一句 `dsh-memory ready: N 条活跃记忆 @ <storePath>`，这句出现就算接上了。配置只在进程启动时读，改完要重启 dsh。
 
 ## 它能做什么
 
@@ -98,7 +98,7 @@ sequenceDiagram
   participant L as 正文 lint
   participant R as 复核 agent
   participant G as 写入闸
-  participant D as memory.db
+  participant D as 记忆库
   A->>L: save(text, type, tags)
   L->>L: 五条规则打标记，只标不判死
   L->>R: 可疑条目交复核，keep / redo
@@ -145,7 +145,7 @@ sequenceDiagram
   participant Q as 队列账本
   participant P as 四路池
   participant M as 模型
-  participant D as memory.db
+  participant D as 记忆库
   S->>Q: 判档通过，规划只入队
   S->>D: 有活才备份
   par 四路并发
@@ -161,7 +161,7 @@ sequenceDiagram
   S->>Q: 四路跑空，收尾汇总
 ```
 
-调度器先读 `sleep.state.json` 判这一档该不该现在跑；贵时段拦下的过点补跑记成待补（`owedSlots`）。有活才备份 `memory.db`，收尾写回 `lastSleepAt` 和本轮汇总。
+调度器先读 `sleep.state.json` 判这一档该不该现在跑；贵时段拦下的过点补跑记成待补（`owedSlots`）。有活才备份（pg 导 sqlite 快照，sqlite 走在线备份），收尾写回 `lastSleepAt` 和本轮汇总。
 
 账本里一条活只有待领、在跑、完成、判死四种状态，所有通道共用：
 
@@ -180,7 +180,7 @@ flowchart LR
 
 ## 存储
 
-一个文件 `memory.db`，正文、向量、账本、实体层都在里面。
+事实源是 pg 的 `memory` schema（2026-12-03 起）：正文、向量、账本、实体层都在里面。sqlite 回退时是单个 `memory.db` 文件，现在只当副本/测试库用。
 
 库表清单见 AGENTS.md 的「存储与库表」一节。
 
@@ -192,7 +192,7 @@ flowchart LR
 
 | 键 | 默认 | 用途 |
 | --- | --- | --- |
-| `storePath` | `./memory`（`DSH_MEMORY_ROOT` 可覆盖） | `memory.db` 所在目录 |
+| `storePath` | `./memory`（`DSH_MEMORY_ROOT` 可覆盖） | sqlite 回退/副本库目录；pg 下只放 state 与备份 |
 | `topK` / `minScore` / `relativeGap` | 5 / 0.45 / 0.1 | 召回条数、语义入选线、与最高分的相对落差 |
 | `rrfK` / `rankWeightEntity` | 60 / 0.65 | RRF 常数与实体通道权重 |
 | `autoPrefill` | true | 每轮自动回忆注入开关，配套 `autoPrefillTopK` / `autoPrefillTimeoutMs` |
@@ -242,12 +242,11 @@ SQLite 访问分两层收在 `src/store/backend.ts`（契约）与 `src/store/sq
 - `vectorSearch` 收口 sqlite-vec 的 `vec_items`/`vec_map`，业务不直接 prepare vec0；
 - 全部读写同步；`backupTo` 是既有的异步边界，不进写路径。
 
-### scripts 与 sqlite-only
+### scripts 与开库适配层
 
-`scripts/` 下除 `scripts/lib/` 外都是一次性维护/回放/迁移脚本：它们直接写 `memory.db`
-的列名与 SQL，统一标 **sqlite-only**，不承诺跟着未来后端切换。`scripts/lib/db.mjs` 的
-`openDb()` 已改由 sqlite 后端打开连接，但返回值仍是裸 `DatabaseSync`，脚本自己的 SQL 不动。
-换库时优先改 `src/**/*.ts`；这些脚本按需单独迁移，不在运行时链路上。
+`scripts/` 下除 `scripts/lib/` 外都是一次性维护/回放/迁移脚本：`scripts/lib/db.mjs` 的 `openDb()` 走 `src/db/` 适配层（批次 0）：
+默认跟事实源走 pg；显式 `--db` 给非默认路径时按 sqlite 副本语义打开。脚本自己的 SQL 不用改，
+`?` 占位符、PRAGMA、sqlite_master 这些方言差异都在适配层处理。
 
 ## License
 

@@ -9,7 +9,7 @@
  *   node scripts/recalc-co-player.mjs                 只算不写（默认，安全）
  *   node scripts/recalc-co-player.mjs --apply         真跑（单事务；先 VACUUM INTO 备份）
  *   node scripts/recalc-co-player.mjs --json          结果以 JSON 打印
- *   可选 --db /path/memory.db、--sbi /path/sbi/kb/kb.db
+ *   可选 --db /path/to/sqlite-copy.db、--sbi /path/sbi/kb/kb.db
  *
  * sbi 库只读打开，一行不改。默认路径按记忆库同级推（DSH_SBI_DB 优先）。
  */

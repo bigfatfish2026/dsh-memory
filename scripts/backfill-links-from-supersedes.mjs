@@ -18,7 +18,7 @@
  *   - 悬空 dst（旧列有、memories 里没有）、自环、时间倒挂一律跳过并计数，不建悬空边；
  *   - 整段 BEGIN IMMEDIATE ... COMMIT；--dry-run 走只读连接，一条不写。
  *
- * 用法：node scripts/backfill-links-from-supersedes.mjs [--db /path/to/memory.db] [--dry-run]
+ * 用法：node scripts/backfill-links-from-supersedes.mjs [--db /path/to/sqlite-copy.db] [--dry-run]
  */
 import { openDb, resolveDbPath } from './lib/db.mjs';
 

@@ -1,5 +1,7 @@
 # S3 撤回演练（P0-1 / P0-2 修复后）
 
+> 口径时点：11-28 前 sqlite 时代（文中 memory.db / sqlite3 命令按当时写；2026-12-03 起事实源是 pg schema memory，库文件已删）。
+
 - 时间：2026-11-28T12:36:36.780Z
 - 生产库：~/fatfish/memory/memory.db
 - 合并前备份（对照）：~/fatfish/memory/backup/memory-before-person-s3-2026-11-28T08-02-55.db

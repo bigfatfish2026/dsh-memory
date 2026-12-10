@@ -8,7 +8,7 @@
  * 规则来源：docs/dsh-memory-entity-rework-2026.md §12.1 / §12.2 / §12.4。
  * 文档没写死的判定参数集中在文件顶部 SELF 标记处，报告里逐条列。
  *
- * 用法：node scripts/curate-audit.mjs [--db /path/to/memory.db] [--out /path/to/out.json] [--no-vectors]
+ * 用法：node scripts/curate-audit.mjs [--db /path/to/sqlite-copy.db] [--out /path/to/out.json] [--no-vectors]
  */
 import fs from 'node:fs';
 import path from 'node:path';
