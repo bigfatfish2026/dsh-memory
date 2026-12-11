@@ -694,8 +694,12 @@ export const Config: Schema<MemoryConfig> = Schema.object({
   splitStateFile: Schema.string().default(paths.memoryFile('split.state.json')),
   splitLogFile: Schema.string().default(paths.logFile('memory_split.log')),
   splitPreviewFile: Schema.string().default(paths.memoryFile('split-preview.md')),
-  /** 检索日志（JSONL）：每调一次 recall 一行，用来跟会话 jsonl 对齐查「该查没查」。超过 8MB 滚成 .1 */
+  /** 检索日志（JSONL）：每调一次 recall 一行，用来跟会话 jsonl 对齐查「该查没查」。超过 recallLogMaxBytes 滚成 .1 */
   recallLogFile: Schema.string().default(paths.logFile('memory_recall.log')),
+  /** 检索日志单份上限（字节），超了先滚 .1→.2→.3 再写；默认 5MB */
+  recallLogMaxBytes: Schema.number().step(1).min(1024).default(5 * 1024 * 1024),
+  /** 检索日志保留几份历史（.1/.2/.3），默认 3 */
+  recallLogKeep: Schema.number().step(1).min(1).default(3),
   /** 存储层自己的日志（迁移、load、写事务回滚、备份），格式同其它 memory_*.log */
   storeLogFile: Schema.string().default(paths.logFile('memory_store.log')),
 

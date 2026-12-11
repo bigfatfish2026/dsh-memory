@@ -74,14 +74,28 @@ for (const it of items) {
   );
 }
 
-// 滚动：把日志撑过 8MB，再调一次，应该滚成 .1，新文件只剩一行
-fs.writeFileSync(logFile, 'x'.repeat(8 * 1024 * 1024 + 1024));
-await store.recall('猪排', 1, { caller: 'prefill', session: null, origin: null });
-assert.ok(fs.existsSync(`${logFile}.1`), '超过 8MB 应该滚成 .1');
-const afterRotate = fs.readFileSync(logFile, 'utf8').split('\n').filter((l) => l.trim());
+// 滚动：给一份独立日志配小阈值（默认 5MB 太大，冒烟不写 5MB），
+// 每写一次都超阈值，连滚两次应该得到 .1/.2，本体只剩最新一行。
+const rotFile = path.join(tmp, 'rotate.log');
+const rotCfg = { ...cfg, recallLogFile: rotFile, recallLogMaxBytes: 4096, recallLogKeep: 3 };
+const rotStore = createStore(rotCfg);
+assert.ok(!fs.existsSync(rotFile), '轮转用例开始前文件不该存在');
+await rotStore.recall('猪排', 1, { caller: 'prefill', session: null, origin: null });
+fs.writeFileSync(rotFile, 'x'.repeat(8192));
+await rotStore.recall('轮转一号', 1, { caller: 'prefill', session: null, origin: null });
+assert.ok(fs.existsSync(`${rotFile}.1`), '超过阈值应该滚成 .1');
+fs.writeFileSync(rotFile, 'y'.repeat(8192));
+await rotStore.recall('轮转二号', 1, { caller: 'tool', session: null, origin: null });
+assert.ok(fs.existsSync(`${rotFile}.2`), '第二次超过阈值，旧的 .1 应该滚成 .2');
+const afterRotate = fs.readFileSync(rotFile, 'utf8').split('\n').filter((l) => l.trim());
 assert.strictEqual(afterRotate.length, 1, '滚动后新日志只有一行');
-assert.strictEqual(JSON.parse(afterRotate[0]).caller, 'prefill');
-console.log('OK 超过 8MB 滚成 .1，新文件重新开始');
+assert.strictEqual(JSON.parse(afterRotate[0]).caller, 'tool');
+assert.deepStrictEqual(
+  fs.readdirSync(tmp).filter((f) => f.startsWith('rotate.log.')).sort(),
+  ['rotate.log.1', 'rotate.log.2'],
+  '保留 3 份的口径下，滚两次只有 .1/.2，不该出现 .3',
+);
+console.log('OK 超阈值滚成 .1/.2，新文件重新开始');
 
 console.log(`OK 日志一行：${lines[0].slice(0, 300)}`);
 console.log(`OK 返回值 ${items.length} 条，字段未被污染`);

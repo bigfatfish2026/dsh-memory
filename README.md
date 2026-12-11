@@ -188,7 +188,7 @@ flowchart LR
 
 ## 配置
 
-参数全在 `src/index.ts` 的 `Config`：顶层 85 个键；`entityQueue`（13）/ `entityTidy`（1）/ `pipeline`（4）三个子对象展开后，合计 100 项（构建产物实测：`Object.keys(Config.dict)`）。实际部署值在 `cordis.patch.yml`。下表只列常用的 24 项（14 行，部分行合并了同族键），其余看 Config 与源码注释。
+参数全在 `src/index.ts` 的 `Config`：顶层 100 个键；`entityQueue`（13）/ `entityTidy`（1）/ `pipeline`（5）三个子对象展开后，合计 119 项（构建产物实测：`Object.keys(Config.dict)`）。实际部署值在 `cordis.patch.yml`。下表只列常用的 26 项（15 行，部分行合并了同族键），其余看 Config 与源码注释。
 
 | 键 | 默认 | 用途 |
 | --- | --- | --- |
@@ -206,6 +206,7 @@ flowchart LR
 | `entityQueue.consume` | false | 实体抽取队列消费开关，10 分钟一 tick |
 | `entityTidy.apply` | false | false 只报不合并，true 才自动合确定同义 |
 | `splitMaxChars` / `splitItemMaxChars` | 200 / 200 | 拆分门槛与拆出来的单条上限 |
+| `recallLogMaxBytes` / `recallLogKeep` | 5242880 / 3 | 检索日志单份上限（字节）与保留份数；超限滚 `.1`/`.2`/`.3` |
 
 实体名录：`data/entity-lexicon.example.json` 是示例，实际名录由使用者自行维护（放到 `data/entity-lexicon.json`，已 gitignore；也可用 `DSH_MEMORY_LEXICON` 指定路径）。
 
@@ -216,7 +217,7 @@ flowchart LR
 | 日志 | 看什么 |
 | --- | --- |
 | `memory_sleep.log` | 每轮睡觉的规划、通道、落地、判死 |
-| `memory_recall.log` | 每次检索一行 JSONL（session / origin / callId / hits / ms），对「该查没查」 |
+| `memory_recall.log` | 每次检索一行 JSONL（session / origin / callId / hits / ms），对「该查没查」；超 `recallLogMaxBytes`（默认 5MB）滚成 `.1`/`.2`/`.3`，留 3 份 |
 | `memory_store.log` | 迁移、写事务回滚、备份 |
 | `memory_entity.log` | 实体队列与抽取 |
 | `memory_split.log` | 拆分执行 |

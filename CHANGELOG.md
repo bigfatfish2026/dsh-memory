@@ -15,6 +15,7 @@
 
 ### 修复
 
+- **检索日志按大小轮转 3 份**（t-mxi8dwdu-2h46）：`memory_recall.log` 原来只在 8MB 时滚一份 `.1`，本机从 11-15 写到 12-10 的 5545 行 / 2.4MB 一直不滚，grep 要扫全量。现在 `src/store/log.ts` 的 `rotateIfNeeded()` 做链式轮转：超 `recallLogMaxBytes`（默认 5MB，配置项新加）就 `.1→.2→.3`、本体→`.1`，只留 `recallLogKeep`（默认 3）份，最老的先丢；滚完 append 重建本体，写失败照旧吞掉不影响召回。不用 logrotate：插件日志目录随 `DSH_MEMORY_LOG_DIR` 走，不看 root 的 `/etc/logrotate.d` 白名单，插件内滚到哪都能用。`test/recall-log-rotate.test.mjs` 5 条（链式改名、keep=1、阈值内不滚、非法配置退默认、真超限返回 true），`scripts/smoke-recall-log.mjs` 滚动段改成小阈值连滚两次断言 `.1/.2`。
 - **meta.rows 跟着真实行数走**（t-mwuaarcz-ere0）：以前只有 `migrate-jsonl-to-sqlite` / `rebuild_vectors` 两个一次性写者，值取的是**向量条数**，运行时写记忆从不更新——运行库 17855 条正文、meta.rows 还停在 4798（建库那天）。现在口径改成 `meta.rows = SELECT count(*) FROM memories`：`store/rows.ts` 的 `upsertRow` 在写事务里同步，并打 `meta.rows_basis='memories'`；`store/schema.ts` 的 `syncMetaRowsOnBoot` 启动时对账，陈旧打 `meta.rows 陈旧，已校准` WARN 并校准回真值。检索不依赖它（KNN 用 vec_map 现算），修的是审计与迁移校验口径。
 - **curate 解析失败不再算「成功」、同批同输入重试 1 次**（t-mwuaarcz-ere0）：池收尾的「成功」以前数的是 commit 正常返回（`pool.landed`），而 parse_fail 只把 op 放回 pending 就正常返回，12:30 那轮「59 成功」里混了 2 批 8 条失败批。现在 `ChannelPool` 单列 `failedOps`，收尾行拆成 `成功 / 失败(没落成) / 失败`，并另打一行 `[curate] 计数 成功 … 重试后成功 … 失败 … 失败批已回队待下一轮重排 …`；`merge()` 对空响应 / 撞墙 / 解析失败在**同批同输入**上原地重问 1 次（prompt 不变），成功后 `retries.<kind>+1` 记作「重试后成功」；两轮都失败落 `pending_ops`（attempts+1），日志 `[merge] FAIL batch=… n=… kind=… raw200=<模型返回前 200 字>`、`[curate] FAIL … 下轮会被重排段领到`。`call_fail` 不原地重试。
 - **测试**：874 条全绿（改前 866；新增 `test/meta-rows.test.mjs` 3 条、`test/curate-parse-fail.test.mjs` 3 条，另有若干处「不原地重试」旧断言随新策略更新）。

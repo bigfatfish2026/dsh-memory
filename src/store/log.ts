@@ -51,7 +51,10 @@ export function logStore(cfg: StoreConfig | null | undefined, level: string, mes
  * 带 session，能跟 ~/.dsh/sessions/*.jsonl 按会话对齐。
  * 只记正文前 60 字，绝不写整条记忆。
  */
-const RECALL_LOG_MAX_BYTES = 8 * 1024 * 1024;
+/** 单份上限：5MB。按 2026-12 实测 ~300–430 字节/行，约 1.2–1.7 万行滚一次。 */
+export const RECALL_LOG_MAX_BYTES = 5 * 1024 * 1024;
+/** 保留几份历史：.1/.2/.3，最老的先丢。 */
+export const RECALL_LOG_KEEP = 3;
 const RECALL_LOG_DEFAULT = paths.logFile('memory_recall.log');
 
 /** 前 60 字摘要：压掉换行，长的截断 */
@@ -60,17 +63,64 @@ export function brief(text: unknown, n: number = 60): string {
   return s.length > n ? `${s.slice(0, n)}…` : s;
 }
 
+/** 配置里的正数阈值：拿不到或不合法就退默认。 */
+function positiveNumber(value: unknown, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/** 保留份数：整数 1–9，默认 3。 */
+function keepCount(value: unknown): number {
+  const n = Math.floor(Number(value));
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, 9) : RECALL_LOG_KEEP;
+}
+
+/**
+ * 按大小轮转：本体超过 maxBytes 就滚成 .1，旧的 .1 滚成 .2 ……只留 keep 份，
+ * 最老的一份被新档覆盖。滚完由 appendFileSync 重新建本体。
+ * 返回是否真的滚了；文件不存在、没超限都返回 false。
+ * 单独导出是为了测试和冒烟脚本能直接钉轮转链，不用靠写满 5MB。
+ */
+export function rotateIfNeeded(file: string, maxBytes: number, keep: number = RECALL_LOG_KEEP): boolean {
+  let size: number;
+  try {
+    size = fs.statSync(file).size;
+  } catch {
+    return false; // 文件还不存在
+  }
+  if (size <= maxBytes) return false;
+  const copies = keepCount(keep);
+  try {
+    fs.rmSync(`${file}.${copies}`, { force: true }); // 最老一份让位
+  } catch {
+    /* 删不掉就靠 rename 覆盖 */
+  }
+  for (let i = copies - 1; i >= 1; i--) {
+    try {
+      fs.renameSync(`${file}.${i}`, `${file}.${i + 1}`);
+    } catch {
+      /* 该档还不存在，跳过 */
+    }
+  }
+  fs.renameSync(file, `${file}.1`);
+  return true;
+}
+
 /**
  * 写一行检索日志。整段包 try/catch：日志坏了也不许影响召回
  * （跟 sleep / split 的日志同一套「失败吞掉」做法）。
- * 超过 8MB 先滚成 .1（只留一份，覆盖旧档），文件不会无限长。
+ * 超过阈值（默认 5MB）先滚：.1→.2→.3，本体→.1，只留 3 份，文件不会无限长。
  */
 export function logRecall(cfg: StoreConfig | null | undefined, entry: RecallLogEntry): void {
   try {
     const file = (cfg && cfg.recallLogFile) || RECALL_LOG_DEFAULT;
     ensureDirFor(file);
     try {
-      if (fs.statSync(file).size > RECALL_LOG_MAX_BYTES) fs.renameSync(file, `${file}.1`);
+      rotateIfNeeded(
+        file,
+        positiveNumber(cfg?.recallLogMaxBytes, RECALL_LOG_MAX_BYTES),
+        keepCount(cfg?.recallLogKeep),
+      );
     } catch {
       /* 文件还不存在，或者滚动失败——直接往下写 */
     }

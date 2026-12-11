@@ -242,6 +242,10 @@ export interface StoreConfig {
   splitMaxChars?: number;
   storeLogFile?: string;
   recallLogFile?: string;
+  /** 检索日志单份上限（字节），超了按 .1/.2/.3 轮转；缺省 5MB。 */
+  recallLogMaxBytes?: number;
+  /** 检索日志保留几份历史，缺省 3。 */
+  recallLogKeep?: number;
   topK?: number;
   minScore?: number;
   relativeGap?: number;
