@@ -14,13 +14,12 @@
  */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { createPgBridge, PgBridge } from './pg-bridge.js';
-import { createPgPersonRepository } from './pg-people.js';
-import type { PgRuntime } from './pg-runtime.js';
+import { createPersonRepository, pgPersonDialect } from '../repository/person/index.js';
 import { DEFAULT_PG_MIRROR, readPasswordFile } from './pg-mirror.js';
 import { writePgSnapshot } from './pg-snapshot.js';
 import type {
   DatabaseBackend, DiscardRepository, EntityRepository, LinkRepository, MemoryRepository, MetaRepository,
-  QueueRepository, TidyRepository, VectorRepository,
+  PersonRepository, QueueRepository, TidyRepository, VectorRepository,
 } from './backend.js';
 import type { Row, VectorHit } from './types.js';
 
@@ -759,24 +758,20 @@ export function createPgBackend(options: CreatePgBackendOptions = {}): DatabaseB
 
   /* ────────────────────────────── 其余仓储 ────────────────────────────── */
 
-  // 人物仓储（2026-12-10，t-mxhhbd45-iv98 批次 4）：原来这里只有批 1 补的读侧几个方法，写侧
-  // （recordName / insertRelation / upsertAffect…）全是桩，脚本一跑 recalc-affect 就报
-  // 「pg 后端未实现：people.playRoleVersion」。src/store/pg-people.ts 已有一份与 sqlite-backend
-  // 逐条对应的完整实现（60 个方法），这里只补 PgRuntime 适配：? → $n、schema 限定表名、
-  // MAX(id)+1 取主键（pg 侧这些表没有 DEFAULT nextval，迁移后 sequence 不可靠）。
-  const peopleRt: PgRuntime = {
-    all: (sql: string, params: unknown[] = []) => all(dollarSql(sql), params),
-    one: (sql: string, params: unknown[] = []) => one(dollarSql(sql), params),
-    run: (sql: string, params: unknown[] = []) => run(dollarSql(sql), params),
+  // 人物仓储（2026-12-12，repository 层第一步）：SQL 全部在 src/repository/person/sql.ts，
+  // 这里只给 pg 端口——表名 schema 限定、? → $n（同步壳口径）、主键 MAX+1。
+  const people: PersonRepository = createPersonRepository({
+    dialect: pgPersonDialect(tbl),
+    all: (sql, params) => all(dollarSql(sql), params),
+    one: (sql, params) => one(dollarSql(sql), params),
+    run: (sql, params) => ({ changes: run(dollarSql(sql), params), lastInsertRowid: 0 }),
     tableExists,
     columnNames,
-    tbl,
-    nextId(name: string) {
+    nextId(name) {
       const row = one(`SELECT coalesce(max("id"), 0) + 1 AS "n" FROM ${tbl(name)}`);
       return Number(row?.n ?? 1);
     },
-  };
-  const people = createPgPersonRepository(peopleRt);
+  });
 
   const queues = stubRepo<QueueRepository>('queues', {
     hasObserveTaskTable: () => tableExists('observe_task'),
