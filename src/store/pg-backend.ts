@@ -15,6 +15,10 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { createPgBridge, PgBridge } from './pg-bridge.js';
 import { createPersonRepository, pgPersonDialect } from '../repository/person/index.js';
+import {
+  createLinkRepository, createMemoryRepository, pgMemoryDialect,
+  type MemorySyncPort,
+} from '../repository/memory/index.js';
 import { DEFAULT_PG_MIRROR, readPasswordFile } from './pg-mirror.js';
 import { writePgSnapshot } from './pg-snapshot.js';
 import type {
@@ -41,10 +45,6 @@ const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 function ident(name: string): string {
   if (!IDENT_RE.test(name)) throw new Error(`非法标识符：${name}`);
   return `"${name}"`;
-}
-
-function cols(list: string[]): string {
-  return list.map(ident).join(', ');
 }
 
 function countOf(value: unknown): number {
@@ -294,201 +294,22 @@ export function createPgBackend(options: CreatePgBackendOptions = {}): DatabaseB
     },
   };
 
-  /* ────────────────────────────── memories ────────────────────────────── */
+  /* ────────────────────────────── memories + links ────────────────────────────── */
 
-  const memories: MemoryRepository = {
-    columns() { return columnNames('memories'); },
-    hasColumn(name) { return this.columns().includes(name); },
-    loadAll(columns) {
-      return all(`SELECT ${cols(columns)} FROM ${tbl('memories')} ORDER BY "rowSeq", "id"`);
-    },
-    upsert(row, columns) {
-      const updates = columns.filter((c) => c !== 'id').map((c) => `${ident(c)} = excluded.${ident(c)}`).join(', ');
-      run(`INSERT INTO ${tbl('memories')} (${cols(columns)})
-           VALUES (${columns.map((_, i) => `$${i + 1}`).join(', ')})
-           ON CONFLICT ("id") DO UPDATE SET ${updates || '"id" = excluded."id"'}`, columns.map((c) => row[c] ?? null));
-    },
-    allocRowSeq() {
-      return Number(one(`SELECT COALESCE(MAX("rowSeq"),0) + 1 AS n FROM ${tbl('memories')}`)?.n) || 1;
-    },
-    rowSeqOf(id) {
-      const row = one(`SELECT "rowSeq" FROM ${tbl('memories')} WHERE "id" = $1`, [String(id)]);
-      return row ? Number(row.rowSeq) : null;
-    },
-    count() { return meta.memoryCount(); },
-    countActive() {
-      return countOf(one(`SELECT count(*) AS n FROM ${tbl('memories')} WHERE coalesce("status",'') IN ('','active')`));
-    },
-    findById(id, columns) {
-      return one(`SELECT ${cols(columns)} FROM ${tbl('memories')} WHERE "id" = $1`, [String(id)]);
-    },
-    findByIds(ids, columns) {
-      const list = ids.map(String);
-      if (!list.length) return [];
-      return all(`SELECT ${cols(columns)} FROM ${tbl('memories')} WHERE "id" = ANY($1::text[])`, [list]);
-    },
-    rowsByIds(ids) {
-      const list = ids.map(String);
-      if (!list.length) return [];
-      return all(`SELECT * FROM ${tbl('memories')} WHERE "id" = ANY($1::text[])`, [list]);
-    },
-    rowsBySource(source, columns) {
-      return all(`SELECT ${cols(columns)} FROM ${tbl('memories')} WHERE "source" = $1 ORDER BY "rowSeq"`, [String(source)]);
-    },
-    gateRows() {
-      return all(`SELECT "id","text","entities","ts","status" FROM ${tbl('memories')}`) as unknown as Array<{
-        id: string; text: string; entities: string | null; ts: string | null; status: string | null;
-      }>;
-    },
-    allIdText() {
-      return all(`SELECT "id","text" FROM ${tbl('memories')}`) as unknown as Array<{ id: string; text: string }>;
-    },
-    allIdTextStatus() {
-      return all(`SELECT "id","text","status" FROM ${tbl('memories')}`) as unknown as Array<{ id: string; text: string; status: string | null }>;
-    },
-    textById(id) {
-      const row = one(`SELECT "text" FROM ${tbl('memories')} WHERE "id" = $1`, [String(id)]);
-      return row ? String(row.text ?? '') : null;
-    },
-    statusById(id) {
-      const row = one(`SELECT "status" FROM ${tbl('memories')} WHERE "id" = $1`, [String(id)]);
-      return row ? String(row.status ?? '') : null;
-    },
-    setStatus(id, status, reason, updatedAt) {
-      return run(`UPDATE ${tbl('memories')} SET "status"=$1, "reason"=$2, "updatedAt"=$3 WHERE "id"=$4`,
-        [status, reason, updatedAt, String(id)]);
-    },
-    setStatusIf(id, expected, status, reason, updatedAt) {
-      return run(`UPDATE ${tbl('memories')} SET "status"=$1, "reason"=$2, "updatedAt"=$3 WHERE "id"=$4 AND "status"=$5`,
-        [status, reason, updatedAt, String(id), expected]);
-    },
-    writeReview(record) {
-      const extra = record.extra && Object.keys(record.extra).length ? JSON.stringify(record.extra) : null;
-      run(`UPDATE ${tbl('memories')} SET "status"=$1, "reason"=$2, "updatedAt"=$3, "extra"=$4 WHERE "id"=$5`,
-        [String(record.status || 'active'), String(record.reason || ''), String(record.updatedAt || ''), extra, String(record.id)]);
-    },
-    reviewObservation(id, input) {
-      return run(`UPDATE ${tbl('memories')} SET "status"=$1, "reason"=$2, "validTo"=$3, "updatedAt"=$4, "extra"=$5
-                  WHERE "id"=$6 AND lower("status") = 'pending_review'`,
-      [input.status, input.reason, input.validTo, input.updatedAt,
-        input.extra && Object.keys(input.extra).length ? JSON.stringify(input.extra) : null, String(id)]);
-    },
-    rowsByTypeStatus(type, statuses) {
-      const list = statuses.map((s) => s.toLowerCase());
-      if (!list.length) return [];
-      return all(`SELECT * FROM ${tbl('memories')} WHERE "type" = $1 AND lower("status") = ANY($2::text[])`, [String(type), list]);
-    },
-    activeIdsOf(ids) {
-      const list = ids.map(String);
-      if (!list.length) return [];
-      return all(`SELECT "id","status" FROM ${tbl('memories')} WHERE "id" = ANY($1::text[])`, [list])
-        .filter((row) => String(row.status || 'active').toLowerCase() === 'active')
-        .map((row) => String(row.id));
-    },
-    listFiltered({ status = null, type = null, limit = null, columns }) {
-      const where: string[] = [];
-      const args: unknown[] = [];
-      if (status !== null && status !== undefined && status !== '') {
-        where.push(`COALESCE(NULLIF("status", ''), 'active') = $${args.length + 1}`);
-        args.push(String(status));
-      }
-      if (type !== null && type !== undefined && type !== '') {
-        where.push(`"type" = $${args.length + 1}`);
-        args.push(String(type));
-      }
-      let sql = `SELECT ${cols(columns)} FROM ${tbl('memories')}`;
-      if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
-      sql += ' ORDER BY "rowSeq" ASC';
-      if (Number.isFinite(limit) && (limit as number) >= 0) {
-        sql += ` LIMIT $${args.length + 1}`;
-        args.push(Math.trunc(limit as number));
-      }
-      return all(sql, args);
-    },
-    countFiltered({ status = null, type = null }) {
-      const where: string[] = [];
-      const args: unknown[] = [];
-      if (status !== null && status !== undefined && status !== '') {
-        where.push(`COALESCE(NULLIF("status", ''), 'active') = $${args.length + 1}`);
-        args.push(String(status));
-      }
-      if (type !== null && type !== undefined && type !== '') {
-        where.push(`"type" = $${args.length + 1}`);
-        args.push(String(type));
-      }
-      let sql = `SELECT count(*) AS c FROM ${tbl('memories')}`;
-      if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
-      return countOf(one(sql, args));
-    },
-    valueOf(id, column) {
-      if (!IDENT_RE.test(column)) return undefined;
-      const row = one(`SELECT ${ident(column)} AS v FROM ${tbl('memories')} WHERE "id" = $1`, [String(id)]);
-      return row?.v;
-    },
+  // memory 域仓储（2026-12-12，repository 层第二步）：SQL 全部在
+  // src/repository/memory/sql.ts，这里只给 pg 端口——表名 schema 限定、
+  // ? → $n（同步壳口径）、列名双引号由 pgMemoryDialect 提供。
+  const memoryPort: MemorySyncPort = {
+    dialect: pgMemoryDialect(tbl),
+    all: (sql, params) => all(dollarSql(sql), params),
+    one: (sql, params) => one(dollarSql(sql), params),
+    run: (sql, params) => ({ changes: run(dollarSql(sql), params), lastInsertRowid: 0 }),
+    tableExists,
+    columnNames,
   };
 
-  /* ────────────────────────────── links ────────────────────────────── */
-
-  const links: LinkRepository = {
-    hasTable: () => tableExists('memory_link'),
-    targetActive(id) {
-      const row = one(`SELECT "status" FROM ${tbl('memories')} WHERE "id" = $1`, [String(id)]);
-      return row ? String(row.status || 'active').toLowerCase() === 'active' : false;
-    },
-    evidenceOf(observationId) {
-      return all(`SELECT "dst" FROM ${tbl('memory_link')} WHERE "src"=$1 AND "rel"='derived_from'`, [String(observationId)])
-        .map((r) => String(r.dst));
-    },
-    insertEdge(input) {
-      try {
-        return run(`INSERT INTO ${tbl('memory_link')}("src","dst","rel","origin","attr_key","ts","created_ts")
-                    VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
-        [input.src, input.dst, input.rel, input.origin, input.attrKey ?? '', input.ts ?? '', Number(input.createdTs) || 0]);
-      } catch {
-        return 0;
-      }
-    },
-    delete(observationId, evidenceId, rel) {
-      return run(`DELETE FROM ${tbl('memory_link')} WHERE "src"=$1 AND "dst"=$2 AND "rel"=$3`,
-        [observationId, evidenceId, rel]);
-    },
-    move(observationId, from, to, rel) {
-      return run(`UPDATE ${tbl('memory_link')} SET "dst"=$1 WHERE "src"=$2 AND "dst"=$3 AND "rel"=$4`,
-        [to, observationId, from, rel]);
-    },
-    deleteOf(observationId) {
-      return run(`DELETE FROM ${tbl('memory_link')} WHERE "src"=$1 AND "rel"='derived_from'`, [observationId]);
-    },
-    observationsOf(evidenceIds, rel) {
-      const list = evidenceIds.map(String);
-      if (!list.length) return [];
-      return all(`SELECT DISTINCT "src" FROM ${tbl('memory_link')} WHERE "dst" = ANY($1::text[]) AND "rel"=$2`, [list, rel])
-        .map((r) => String(r.src));
-    },
-    touching(ids) {
-      const list = ids.map(String);
-      if (!list.length) return [];
-      return all(`SELECT "src","dst","rel" FROM ${tbl('memory_link')} WHERE "src" = ANY($1::text[]) OR "dst" = ANY($1::text[])`, [list]) as unknown as Array<{
-        src: string; dst: string; rel: string;
-      }>;
-    },
-    edgesOf(src, rel) {
-      return all(`SELECT "dst","origin" FROM ${tbl('memory_link')} WHERE "src"=$1 AND "rel"=$2`, [src, rel]) as unknown as Array<{
-        dst: string; origin: string;
-      }>;
-    },
-    deleteMatching(src, dst, rel, origin) {
-      if (origin === undefined || origin === null) {
-        return run(`DELETE FROM ${tbl('memory_link')} WHERE "src"=$1 AND "dst"=$2 AND "rel"=$3`, [src, dst, rel]);
-      }
-      return run(`DELETE FROM ${tbl('memory_link')} WHERE "src"=$1 AND "dst"=$2 AND "rel"=$3 AND "origin"=$4`, [src, dst, rel, origin]);
-    },
-    evidenceRows(observationIds) {
-      const list = observationIds.map(String);
-      if (!list.length) return [];
-      return all(`SELECT * FROM ${tbl('memory_link')} WHERE "src" = ANY($1::text[]) AND "rel"='derived_from'`, [list]);
-    },
-  };
+  const memories: MemoryRepository = createMemoryRepository(memoryPort);
+  const links: LinkRepository = createLinkRepository(memoryPort);
 
   /* ────────────────────────────── entities ────────────────────────────── */
 
@@ -583,7 +404,8 @@ export function createPgBackend(options: CreatePgBackendOptions = {}): DatabaseB
       } catch { return 0; }
     },
     activeMemoryCount() {
-      try { return countOf(one(`SELECT count(*) AS "n" FROM ${tbl('memories')} WHERE coalesce("status",'') IN ('','active')`)); } catch { return 0; }
+      // 正文行数只走 memories 仓储，SQL 不在这里再抄一份。
+      try { return memories.countActive(); } catch { return 0; }
     },
     df(entityId) {
       try { return countOf(one(`SELECT count(*) AS "n" FROM ${tbl('memory_entity')} WHERE "entity_id"=$1`, [Number(entityId)])); } catch { return 0; }

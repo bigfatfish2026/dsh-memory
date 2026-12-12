@@ -26,10 +26,6 @@ const MEMORY_PLAIN_COLUMNS = [
   'source', 'ts', 'type', 'validFrom', 'updatedAt', 'status', 'reason', 'supersededBy', 'validTo', 'scope',
 ];
 const MEMORY_JSON_COLUMNS = ['tags', 'entities', 'supersedes'];
-export const UPSERT_MEMORY_SQL = `INSERT INTO memories (${MEMORY_COLUMNS.join(', ')})
-VALUES (${MEMORY_COLUMNS.map(() => '?').join(', ')})
-ON CONFLICT(id) DO UPDATE SET ${MEMORY_COLUMNS.filter((c) => c !== 'id').map((c) => `${c}=excluded.${c}`).join(', ')}`;
-
 /* ── memories.scope 列的存在性 ────────────────────────────────────────────
  * S4 给 memories 加了 scope 列（apply-memory-scope.mjs）。老库/测试库可能还没跑脚本，
  * 这里照 entityGraph.hasOriginColumn 的口径做一次探测：没有列就按老列集读写，
@@ -37,7 +33,6 @@ ON CONFLICT(id) DO UPDATE SET ${MEMORY_COLUMNS.filter((c) => c !== 'id').map((c)
  * 探测结果按连接缓存；脚本跑完要重载插件（本进程内连接不会自己知道加了列）。
  */
 const SCOPE_COLUMN = new WeakMap<object, Promise<boolean>>();
-const UPSERT_SQL_CACHE = new Map<string, string>();
 
 /** state 与裸 backend 都收：内核传 state，还没异步化的模块手里只有 backend。 */
 function backendOfState(target: StoreState | BackendAsync<StoreDb>): BackendAsync<StoreDb> {
@@ -59,21 +54,6 @@ export function hasMemoryScopeColumn(target: StoreState | BackendAsync<StoreDb>)
 export async function memoryColumnsOf(target: StoreState | BackendAsync<StoreDb>): Promise<string[]> {
   return (await hasMemoryScopeColumn(target)) ? MEMORY_COLUMNS : MEMORY_COLUMNS.filter((c) => c !== 'scope');
 }
-
-/** 按列集取 UPSERT 语句（同一列集只拼一次）。 */
-export async function upsertMemorySqlOf(target: StoreState | BackendAsync<StoreDb>): Promise<string> {
-  const cols = await memoryColumnsOf(target);
-  const key = cols.join(',');
-  let sql = UPSERT_SQL_CACHE.get(key);
-  if (!sql) {
-    sql = `INSERT INTO memories (${cols.join(', ')})
-VALUES (${cols.map(() => '?').join(', ')})
-ON CONFLICT(id) DO UPDATE SET ${cols.filter((c) => c !== 'id').map((c) => `${c}=excluded.${c}`).join(', ')}`;
-    UPSERT_SQL_CACHE.set(key, sql);
-  }
-  return sql;
-}
-
 
 function parseJsonColumn(value: unknown, fallback: unknown): unknown {
   if (value === null || value === undefined || value === '') return fallback;

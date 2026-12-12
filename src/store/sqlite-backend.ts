@@ -14,6 +14,10 @@ import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import { withTransaction } from '../shared/tx.js';
 import { createTidyRepository } from './sqlite-tidy.js';
 import { createPersonRepository, sqlitePersonDialect } from '../repository/person/index.js';
+import {
+  createLinkRepository, createMemoryRepository, sqliteMemoryDialect,
+  type MemorySyncPort,
+} from '../repository/memory/index.js';
 import type {
   DatabaseBackend, DiscardRepository, EntityRepository, LinkRepository, MemoryRepository, MetaRepository, PersonRepository, QueueRepository,
   VectorRepository,
@@ -189,250 +193,22 @@ export function createSqliteBackend(options: CreateSqliteBackendOptions = {}): D
     },
   };
 
-  const memories: MemoryRepository = {
-    columns() {
-      return columnNames('memories');
+  // memory 域仓储（2026-12-12，repository 层第二步）：SQL 全部在
+  // src/repository/memory/sql.ts，这里只给 sqlite 端口（memories + memory_link 共用）。
+  const memoryPort: MemorySyncPort = {
+    dialect: sqliteMemoryDialect,
+    all: (sql, params) => stmt(sql).all(...(params as SQLInputValue[])) as Row[],
+    one: (sql, params) => stmt(sql).get(...(params as SQLInputValue[])) as Row | undefined,
+    run: (sql, params) => {
+      const res = stmt(sql).run(...(params as SQLInputValue[]));
+      return { changes: Number(res.changes) || 0, lastInsertRowid: res.lastInsertRowid };
     },
-    hasColumn(name) {
-      return this.columns().includes(name);
-    },
-    loadAll(columns) {
-      return stmt(`SELECT ${columns.join(', ')} FROM memories ORDER BY rowSeq, id`).all() as Row[];
-    },
-    upsert(row, columns) {
-      const sql = `INSERT INTO memories (${columns.join(', ')})
-VALUES (${columns.map(() => '?').join(', ')})
-ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${c}=excluded.${c}`).join(', ')}`;
-      stmt(sql).run(...columns.map((c) => row[c] as SQLInputValue));
-    },
-    allocRowSeq() {
-      return Number((stmt('SELECT COALESCE(MAX(rowSeq), 0) + 1 AS n FROM memories').get() as Row | undefined)?.n) || 1;
-    },
-    rowSeqOf(id) {
-      const row = stmt('SELECT rowSeq FROM memories WHERE id = ?').get(String(id)) as Row | undefined;
-      return row ? Number(row.rowSeq) : null;
-    },
-    count() {
-      return meta.memoryCount();
-    },
-    countActive() {
-      return countOf(stmt("SELECT count(*) AS n FROM memories WHERE coalesce(status,'') IN ('','active')").get());
-    },
-    findById(id, columns) {
-      return stmt(`SELECT ${columns.join(', ')} FROM memories WHERE id = ?`).get(String(id)) as Row | undefined;
-    },
-    findByIds(ids, columns) {
-      const list = ids.map(String);
-      if (!list.length) return [];
-      return stmt(`SELECT ${columns.join(', ')} FROM memories WHERE id IN (${list.map(() => '?').join(',')})`)
-        .all(...list) as Row[];
-    },
-    rowsByIds(ids) {
-      const list = ids.map(String);
-      if (!list.length) return [];
-      return stmt(`SELECT * FROM memories WHERE id IN (${list.map(() => '?').join(',')})`)
-        .all(...list) as Row[];
-    },
-    rowsBySource(source, columns) {
-      return stmt(`SELECT ${columns.join(', ')} FROM memories WHERE source = ? ORDER BY rowSeq, id`)
-        .all(String(source)) as Row[];
-    },
-    allIdText() {
-      return (stmt('SELECT id, text FROM memories').all() as Row[])
-        .map((r) => ({ id: String(r.id), text: String(r.text ?? '') }));
-    },
-    allIdTextStatus() {
-      return (stmt('SELECT id, text, status FROM memories').all() as Row[])
-        .map((r) => ({ id: String(r.id), text: String(r.text ?? ''), status: r.status === null || r.status === undefined ? null : String(r.status) }));
-    },
-    gateRows() {
-      return stmt('SELECT id, text, entities, ts, status FROM memories').all() as Array<{
-        id: string; text: string; entities: string | null; ts: string | null; status: string | null;
-      }>;
-    },
-    textById(id) {
-      const row = stmt('SELECT text FROM memories WHERE id = ?').get(String(id)) as Row | undefined;
-      return row ? String(row.text ?? '') : null;
-    },
-    statusById(id) {
-      const row = stmt('SELECT status FROM memories WHERE id = ?').get(String(id)) as Row | undefined;
-      return row ? String(row.status ?? '') : null;
-    },
-    setStatus(id, status, reason, updatedAt) {
-      return Number(stmt('UPDATE memories SET status = ?, reason = ?, updatedAt = ? WHERE id = ?')
-        .run(status, reason, updatedAt, String(id)).changes) || 0;
-    },
-    setStatusIf(id, expected, status, reason, updatedAt) {
-      return Number(stmt('UPDATE memories SET status = ?, reason = ?, updatedAt = ? WHERE id = ? AND status = ?')
-        .run(status, reason, updatedAt, String(id), expected).changes) || 0;
-    },
-    reviewObservation(id, input) {
-      return Number(stmt(`UPDATE memories SET status = ?, reason = ?, validTo = ?, updatedAt = ?, extra = ?
-                            WHERE id = ? AND lower(status) = 'pending_review'`)
-        .run(input.status, input.reason, input.validTo, input.updatedAt,
-          input.extra && Object.keys(input.extra).length ? JSON.stringify(input.extra) : null, String(id)).changes) || 0;
-    },
-    rowsByTypeStatus(type, statuses) {
-      const list = statuses.map((s) => s.toLowerCase());
-      if (!list.length) return [];
-      try {
-        return stmt(`SELECT * FROM memories WHERE type = ? AND lower(status) IN (${list.map(() => '?').join(',')})`)
-          .all(String(type), ...list) as Row[];
-      } catch {
-        return [];
-      }
-    },
-    listFiltered({ status = null, type = null, limit = null, columns }) {
-      const where: string[] = [];
-      const args: SQLInputValue[] = [];
-      if (status !== null && status !== undefined && status !== '') {
-        where.push("COALESCE(NULLIF(status, ''), 'active') = ?");
-        args.push(String(status));
-      }
-      if (type !== null && type !== undefined && type !== '') {
-        where.push('type = ?');
-        args.push(String(type));
-      }
-      let sql = `SELECT ${columns.join(', ')} FROM memories`;
-      if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
-      sql += ' ORDER BY rowSeq ASC';
-      if (Number.isFinite(limit) && (limit as number) >= 0) {
-        sql += ' LIMIT ?';
-        args.push(Math.trunc(limit as number));
-      }
-      return stmt(sql).all(...args) as Row[];
-    },
-    countFiltered({ status = null, type = null }) {
-      const where: string[] = [];
-      const args: SQLInputValue[] = [];
-      if (status !== null && status !== undefined && status !== '') {
-        where.push("COALESCE(NULLIF(status, ''), 'active') = ?");
-        args.push(String(status));
-      }
-      if (type !== null && type !== undefined && type !== '') {
-        where.push('type = ?');
-        args.push(String(type));
-      }
-      let sql = 'SELECT count(*) AS c FROM memories';
-      if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
-      return countOf(stmt(sql).get(...args));
-    },
-    activeIdsOf(ids) {
-      const list = ids.map(String);
-      if (!list.length) return [];
-      try {
-        const rows = stmt(`SELECT id, status FROM memories WHERE id IN (${list.map(() => '?').join(',')})`)
-          .all(...list) as Row[];
-        return rows.filter((row) => String(row.status || 'active').toLowerCase() === 'active')
-          .map((row) => String(row.id));
-      } catch {
-        return [];
-      }
-    },
-    writeReview(record) {
-      const extra = record.extra && Object.keys(record.extra).length ? JSON.stringify(record.extra) : null;
-      stmt('UPDATE memories SET status = ?, reason = ?, updatedAt = ?, extra = ? WHERE id = ?')
-        .run(String(record.status || 'active'), String(record.reason || ''),
-          String(record.updatedAt || ''), extra, String(record.id));
-    },
-    valueOf(id, column) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(column)) return undefined;
-      const row = stmt(`SELECT ${column} AS v FROM memories WHERE id = ?`).get(String(id)) as Row | undefined;
-      return row?.v;
-    },
+    tableExists,
+    columnNames,
   };
 
-  const links: LinkRepository = {
-    hasTable: () => tableExists('memory_link'),
-    targetActive(id) {
-      const row = stmt('SELECT id, status FROM memories WHERE id=?').get(String(id)) as Row | undefined;
-      if (!row) return false;
-      return String(row.status || 'active').toLowerCase() === 'active';
-    },
-    evidenceOf(observationId) {
-      try {
-        return (stmt("SELECT dst FROM memory_link WHERE src=? AND rel='derived_from' ORDER BY created_ts, dst").all(String(observationId)) as Row[])
-          .map((r) => String(r.dst));
-      } catch {
-        return [];
-      }
-    },
-    insertEdge({ src, dst, rel, origin, attrKey = '', ts = '', createdTs = Date.now() }) {
-      // 老库没 memory_link 表：边是派生数据，正文照写。表在时写失败要往上抛，事务该回滚。
-      if (!tableExists('memory_link')) return 0;
-      const res = stmt(
-        `INSERT OR IGNORE INTO memory_link(src, dst, rel, origin, attr_key, ts, created_ts)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).run(String(src), String(dst), String(rel), String(origin), String(attrKey), String(ts), Number(createdTs));
-      return Number(res.changes) || 0;
-    },
-    delete(observationId, evidenceId, rel) {
-      if (!tableExists('memory_link')) return 0;
-      return Number(stmt('DELETE FROM memory_link WHERE src = ? AND dst = ? AND rel = ?')
-        .run(String(observationId), String(evidenceId), String(rel)).changes) || 0;
-    },
-    move(observationId, from, to, rel) {
-      if (!tableExists('memory_link')) return 0;
-      return Number(stmt('UPDATE memory_link SET dst = ? WHERE src = ? AND dst = ? AND rel = ?')
-        .run(String(to), String(observationId), String(from), String(rel)).changes) || 0;
-    },
-    deleteOf(observationId) {
-      try {
-        return Number(stmt("DELETE FROM memory_link WHERE src=? AND rel='derived_from'").run(String(observationId)).changes) || 0;
-      } catch {
-        return 0;
-      }
-    },
-    observationsOf(evidenceIds, rel) {
-      const list = evidenceIds.map(String);
-      if (!list.length) return [];
-      try {
-        const rows = stmt(`SELECT DISTINCT src FROM memory_link WHERE rel = ? AND dst IN (${list.map(() => '?').join(',')})`)
-          .all(String(rel), ...list) as Row[];
-        return [...new Set(rows.map((row) => String(row.src)).filter(Boolean))];
-      } catch {
-        return [];
-      }
-    },
-    touching(ids) {
-      const list = ids.map(String);
-      if (!list.length) return [];
-      try {
-        const marks = list.map(() => '?').join(',');
-        const rows = stmt(`SELECT src, dst, rel FROM memory_link WHERE src IN (${marks}) OR dst IN (${marks})`)
-          .all(...list, ...list) as Row[];
-        return rows.map((row) => ({ src: String(row.src), dst: String(row.dst), rel: String(row.rel) }));
-      } catch {
-        return [];
-      }
-    },
-    evidenceRows(observationIds) {
-      const list = observationIds.map(String);
-      if (!list.length) return [];
-      return stmt(`SELECT * FROM memory_link WHERE rel='derived_from' AND src IN (${list.map(() => '?').join(',')})`)
-        .all(...list) as Row[];
-    },
-    edgesOf(src, rel) {
-      try {
-        return (stmt('SELECT dst, origin FROM memory_link WHERE src=? AND rel=?').all(String(src), String(rel)) as Row[])
-          .map((row) => ({ dst: String(row.dst), origin: String(row.origin || '') }));
-      } catch {
-        return [];
-      }
-    },
-    deleteMatching(src, dst, rel, origin = '') {
-      if (!tableExists('memory_link')) return 0;
-      const who = String(origin || '').trim();
-      try {
-        const res = who
-          ? stmt('DELETE FROM memory_link WHERE src=? AND dst=? AND rel=? AND origin=?').run(String(src), String(dst), String(rel), who)
-          : stmt('DELETE FROM memory_link WHERE src=? AND dst=? AND rel=?').run(String(src), String(dst), String(rel));
-        return Number(res.changes) || 0;
-      } catch {
-        return 0;
-      }
-    },
-  };
+  const memories: MemoryRepository = createMemoryRepository(memoryPort);
+  const links: LinkRepository = createLinkRepository(memoryPort);
 
   const entities: EntityRepository = {
     findByNorm(norm) {
@@ -545,7 +321,8 @@ ON CONFLICT(id) DO UPDATE SET ${columns.filter((c) => c !== 'id').map((c) => `${
       }
     },
     activeMemoryCount() {
-      try { return countOf(stmt("SELECT count(*) AS n FROM memories WHERE coalesce(status,'') IN ('','active')").get()); } catch { return 0; }
+      // 正文行数只走 memories 仓储，SQL 不在这里再抄一份。
+      try { return memories.countActive(); } catch { return 0; }
     },
     df(entityId) {
       try { return countOf(stmt('SELECT count(*) AS n FROM memory_entity WHERE entity_id=?').get(Number(entityId))); } catch { return 0; }

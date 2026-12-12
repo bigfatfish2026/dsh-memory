@@ -15,8 +15,9 @@ import fs from 'node:fs';
 import { createSqliteBackend } from './store/sqlite-backend.js';
 
 /** 要比的计数列；缺表记 null，别把"表不存在"当成"0 行"糊过去。 */
-export const LOGICAL_COUNTS: ReadonlyArray<readonly [string, string]> = [
-  ['memories', 'SELECT count(*) AS n FROM memories'],
+export const LOGICAL_COUNTS: ReadonlyArray<readonly [string, string | null]> = [
+  // memories 行数走仓储（SQL 在 src/repository/memory/sql.ts），null = 不用通用 rowCount。
+  ['memories', null],
   ['vec_map', 'SELECT count(*) AS n FROM vec_map'],
   ['ingest_files', 'SELECT count(*) AS n FROM ingest_files'],
   ['pending_ops', 'SELECT count(*) AS n FROM pending_ops'],
@@ -56,9 +57,9 @@ export function logicalFingerprint(file: string): LogicalFingerprint {
     const out: LogicalFingerprint = { path: file };
     // 一个读事务里取完几个数，避免"取到一半有人写了"取成拼接货
     backend.readTransaction(() => {
-      for (const [key] of LOGICAL_COUNTS) {
+      for (const [key, sql] of LOGICAL_COUNTS) {
         try {
-          out[key] = backend.meta.rowCount(key);
+          out[key] = sql === null ? backend.memories.count() : backend.meta.rowCount(key);
         } catch {
           out[key] = null;
         }
