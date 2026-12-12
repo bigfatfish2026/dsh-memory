@@ -19,13 +19,17 @@ import {
   createLinkRepository, createMemoryRepository, pgMemoryDialect,
   type MemorySyncPort,
 } from '../repository/memory/index.js';
+import {
+  createVectorRepository, pgVectorDialect, vectorFromText, vectorText,
+  type VectorSyncPort,
+} from '../repository/vector/index.js';
 import { DEFAULT_PG_MIRROR, readPasswordFile } from './pg-mirror.js';
 import { writePgSnapshot } from './pg-snapshot.js';
 import type {
   DatabaseBackend, DiscardRepository, EntityRepository, LinkRepository, MemoryRepository, MetaRepository,
   PersonRepository, QueueRepository, TidyRepository, VectorRepository,
 } from './backend.js';
-import type { Row, VectorHit } from './types.js';
+import type { Row } from './types.js';
 
 export interface CreatePgBackendOptions {
   host?: string;
@@ -67,19 +71,6 @@ function normalizeRow(row: Row): Row {
 
 function normalizeRows(rows: unknown): Row[] {
   return (Array.isArray(rows) ? rows : []).map((r) => normalizeRow(r as Row));
-}
-
-/** number[]/Float32Array → pgvector 文本；不给 pg 驱动猜类型。 */
-function vectorText(vec: Float32Array | number[]): string {
-  const arr = vec instanceof Float32Array ? vec : Float32Array.from(vec);
-  return `[${Array.from(arr).join(',')}]`;
-}
-
-function parseVector(text: unknown): Float32Array {
-  const raw = String(text ?? '').trim();
-  const body = raw.startsWith('[') ? raw.slice(1, -1) : raw;
-  const parts = body ? body.split(',') : [];
-  return Float32Array.from(parts.map((n) => Number(n)));
 }
 
 /** 桩：没搬的方法统一抛错；守卫方法在 overrides 里显式给。 */
@@ -483,93 +474,26 @@ export function createPgBackend(options: CreatePgBackendOptions = {}): DatabaseB
     return dim;
   }
 
-  const vectors: VectorRepository = {
-    get dim() { return ensureDim(); },
-    get rows() {
-      try { return countOf(one(`SELECT count(*) AS "n" FROM ${tbl('vec_map')}`)); } catch { return 0; }
-    },
-    insert(id, vec) {
-      const next = Number(one(`SELECT COALESCE(MAX("rowid"),0) + 1 AS "n" FROM ${tbl('vec_map')}`)?.n) || 1;
-      run(`INSERT INTO ${tbl('vec_items')}("rowid","embedding") VALUES ($1,$2::vector)`, [next, vectorText(vec)]);
-      run(`INSERT INTO ${tbl('vec_map')}("rowid","id") VALUES ($1,$2)`, [next, String(id)]);
-      return next;
-    },
-    replace(id, vec) {
-      this.remove([id]);
-      return this.insert(id, vec);
-    },
-    remove(ids) {
-      const list = (ids || []).map(String);
-      if (!list.length) return 0;
-      let n = 0;
-      for (const id of list) {
-        const row = one(`SELECT "rowid" FROM ${tbl('vec_map')} WHERE "id"=$1`, [id]);
-        if (!row) continue;
-        const rowid = Number(row.rowid);
-        run(`DELETE FROM ${tbl('vec_items')} WHERE "rowid"=$1`, [rowid]);
-        run(`DELETE FROM ${tbl('vec_map')} WHERE "rowid"=$1`, [rowid]);
-        n += 1;
-      }
-      return n;
-    },
-    search(q, k, { allow = null } = {}): VectorHit[] {
-      const query = q instanceof Float32Array ? q : Float32Array.from(q);
-      const allowSet = allow === null || allow === undefined ? null : new Set([...allow].map(String));
-      if (allowSet && allowSet.size === 0) return [];
-      const total = this.rows;
-      const ceiling = allowSet ? allowSet.size : (total || 1);
-      const want = Math.max(1, Math.min(Math.trunc(k) || 1, ceiling));
-      const params: unknown[] = [vectorText(query)];
-      let where = '';
-      if (allowSet) {
-        params.push([...allowSet]);
-        where = 'WHERE m."id" = ANY($2::text[])';
-      }
-      params.push(want);
-      const limitRef = `$${params.length}`;
-      const rows = all(`SELECT m."id" AS "id", 1 - (v."embedding" <=> $1::vector) AS "similarity"
-                          FROM ${tbl('vec_items')} v JOIN ${tbl('vec_map')} m ON m."rowid" = v."rowid"
-                          ${where}
-                         ORDER BY v."embedding" <=> $1::vector LIMIT ${limitRef}`, params);
-      return rows.map((r) => ({ id: String(r.id), similarity: Number(r.similarity) }));
-    },
-    viewAll() {
-      const out = new Map<string, Float32Array>();
-      const d = this.dim;
-      for (const r of all(`SELECT m."id" AS "id", v."embedding"::text AS "emb"
-                             FROM ${tbl('vec_items')} v JOIN ${tbl('vec_map')} m ON m."rowid" = v."rowid"`)) {
-        const vec = parseVector(r.emb);
-        if (!d || vec.length === d) out.set(String(r.id), vec);
-      }
-      return out;
-    },
-    gaps() {
-      return {
-        orphans: countOf(one(`SELECT count(*) AS "c" FROM ${tbl('vec_map')} v
-                                LEFT JOIN ${tbl('memories')} m ON m."id" = v."id" WHERE m."id" IS NULL`)),
-        missing: countOf(one(`SELECT count(*) AS "c" FROM ${tbl('memories')} m
-                                LEFT JOIN ${tbl('vec_map')} v ON v."id" = m."id" WHERE v."id" IS NULL`)),
-      };
-    },
-    memoryRowsWithVectors(columns) {
-      return all(`SELECT ${columns.map((c) => `m.${ident(c)}`).join(', ')}, v."embedding"::text AS "embedding"
-                    FROM ${tbl('memories')} m JOIN ${tbl('vec_map')} vm ON vm."id" = m."id"
-                    JOIN ${tbl('vec_items')} v ON v."rowid" = vm."rowid"
-                   ORDER BY m."rowSeq" ASC`).map((row) => ({ ...row, embedding: parseVector(row.embedding) }));
-    },
-    memoryRowsWithoutVectors(columns) {
-      return all(`SELECT ${columns.map((c) => `m.${ident(c)}`).join(', ')}
-                    FROM ${tbl('memories')} m LEFT JOIN ${tbl('vec_map')} vm ON vm."id" = m."id"
-                   WHERE vm."id" IS NULL ORDER BY m."rowSeq" ASC`);
-    },
-    orphanVectors() {
-      return all(`SELECT v."id" AS "id", i."embedding"::text AS "embedding", v."rowid" AS "vecRowid"
-                    FROM ${tbl('vec_map')} v JOIN ${tbl('vec_items')} i ON i."rowid" = v."rowid"
-                    LEFT JOIN ${tbl('memories')} m ON m."id" = v."id"
-                   WHERE m."id" IS NULL ORDER BY v."rowid" ASC`)
-        .map((row) => ({ ...row, embedding: parseVector(row.embedding) }));
-    },
-    checkpoint() { checkpoint(); },
+  // vector 域仓储（2026-12-12，repository 层第三步）：SQL 全部在
+  // src/repository/vector/sql.ts，这里只给 pg 端口——schema 限定表名、? → $n、
+  // vector 文本绑定与 ::text 读取；方言（pgvector 的 <=> 检索）由 pgVectorDialect 提供。
+  const vectorPort: VectorSyncPort = {
+    dialect: pgVectorDialect(tbl, ident),
+    all: (sql, params) => all(dollarSql(sql), params),
+    one: (sql, params) => one(dollarSql(sql), params),
+    run: (sql, params) => ({ changes: run(dollarSql(sql), params), lastInsertRowid: 0 }),
+    tableExists,
+    open() { ensureDim(); },
+    dim: () => ensureDim(),
+    rowsCount: (q) => countOf(one(dollarSql(q.sql), q.params)),
+    bumpRows: () => {},
+    rowid: (n) => Number(n),
+    limit: (n) => Number(n),
+    vector: (vec) => vectorText(vec),
+    decode: (value) => vectorFromText(value),
+    keep: (vec, dim) => !dim || vec.length === dim,
+    readRow: (row) => ({ ...row, embedding: vectorFromText(row.embedding) }),
+    checkpoint,
     backupTo,
     close() {
       if (bridge) { try { bridge.close(); } catch { /* 忽略 */ } }
@@ -577,6 +501,8 @@ export function createPgBackend(options: CreatePgBackendOptions = {}): DatabaseB
       shim = null;
     },
   };
+
+  const vectors: VectorRepository = createVectorRepository(vectorPort);
 
   /* ────────────────────────────── 其余仓储 ────────────────────────────── */
 

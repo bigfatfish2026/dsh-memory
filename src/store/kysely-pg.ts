@@ -70,11 +70,15 @@ import type {
   LinkRepositoryAsync, MemoryRepositoryAsync, MetaRepositoryAsync, PersonRepositoryAsync, QueueRepositoryAsync,
   TidyRepositoryAsync, VectorRepositoryAsync,
 } from './backend-async.js';
-import type { Row, VectorHit } from './types.js';
+import type { Row } from './types.js';
 import { createAsyncPersonRepository, kyselyPersonPort, pgPersonDialect } from '../repository/person/index.js';
 import {
   createAsyncLinkRepository, createAsyncMemoryRepository, kyselyMemoryPort, pgMemoryDialect,
 } from '../repository/memory/index.js';
+import {
+  createAsyncVectorRepository, pgVectorDialect, vectorFromText, vectorSqlOf, vectorText,
+  type VectorAsyncPort,
+} from '../repository/vector/index.js';
 import type { StoreDb } from './sql/types.js';
 import type { PersonRestoreStmts, TidyStmt, TidyStmts } from '../entity-tidy.js';
 import type { LedgerCounts, LedgerId, LedgerRow } from '../ledger.js';
@@ -399,18 +403,6 @@ function normalizeRow(row: Row): Row {
 }
 
 /** number[]/Float32Array → pgvector 文本；不给驱动猜类型（写入时显式 `::vector`）。 */
-function vectorText(vec: Float32Array | number[]): string {
-  const arr = vec instanceof Float32Array ? vec : Float32Array.from(vec);
-  return `[${Array.from(arr).join(',')}]`;
-}
-
-function parseVector(text: unknown): Float32Array {
-  const raw = String(text ?? '').trim();
-  const body = raw.startsWith('[') ? raw.slice(1, -1) : raw;
-  const parts = body ? body.split(',') : [];
-  return Float32Array.from(parts.map((n) => Number(n)));
-}
-
 /** 一个异步后端实例：Kysely 负责编译/执行，连接池由 pg.Pool 持有。 */
 export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): BackendAsync<PgDb> {
   const settings = {
@@ -519,7 +511,7 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
       if (value !== undefined && value !== null && value !== '') vecDim = Number(value) || vecDim;
     } catch { /* 老库没有 meta 表也无所谓 */ }
     try {
-      vecRows = await countVecRows();
+      await vectorPort.loadRows(vectorSql.rowsCount());
     } catch { /* vec_map 不在就按 0 */ }
     return instance;
   }
@@ -1866,63 +1858,15 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
   // ------------------------------------------------------------ vectors（pgvector）
 
   /**
-   * 向量 SQL 集中在这一段：
-   *   - vec_items.embedding 是 pgvector 的 vector 列，写入按 `$n::vector` 文本；
+   * 向量 SQL 全部在 src/repository/vector（2026-12-12，repository 层第三步）：
+   *   - vec_items.embedding 是 pgvector 的 vector 列，写入按 `?::vector` 文本；
    *   - 检索用 `<=>`（cosine 距离），similarity = 1 - distance；
    *   - sqlite-vec 的 `MATCH ... k = ?` + 距离翻页在 pg 不需要：allow 集合直接进
    *     WHERE，ORDER BY 距离 + LIMIT 一次出结果（2026-12-03 pgvector/pg17 实测）。
+   * 这里只留同步 getter 用的 dim / rows 缓存（connect() 时读，写向量时维护）。
    */
-  async function countVecRows(): Promise<number> {
-    const out = await sql<{ n: unknown }>`select count(*) as n from ${tableRef('vec_map')}`.execute(client());
-    vecRows = Number(out.rows[0]?.n ?? 0) || 0;
-    return vecRows;
-  }
-
-  async function vecInsert(id: string, vec: Float32Array): Promise<number> {
-    const out = await sql<{ next: unknown }>`select coalesce(max("rowid"), 0) + 1 as next from ${tableRef('vec_map')}`.execute(client());
-    const next = Number(out.rows[0]?.next ?? 1) || 1;
-    await sql`insert into ${tableRef('vec_items')} ("rowid", "embedding") values (${next}, ${vectorText(vec)}::vector)`.execute(client());
-    await sql`insert into ${tableRef('vec_map')} ("rowid", "id") values (${next}, ${String(id)})`.execute(client());
-    vecRows += 1;
-    return next;
-  }
-
-  async function vecRemove(ids: string[] | null | undefined): Promise<number> {
-    const list = (ids || []).map(String);
-    if (!list.length) return 0;
-    const out = await sql<{ rowid: unknown }>`select "rowid" from ${tableRef('vec_map')}
-      where "id" = any(${sql.val(list)}::text[])`.execute(client());
-    let n = 0;
-    for (const row of out.rows) {
-      const rowid = Number(row.rowid);
-      await sql`delete from ${tableRef('vec_items')} where "rowid" = ${sql.val(rowid)}`.execute(client());
-      await sql`delete from ${tableRef('vec_map')} where "rowid" = ${sql.val(rowid)}`.execute(client());
-      n += 1;
-    }
-    vecRows = Math.max(0, vecRows - n);
-    return n;
-  }
-
-  async function vecSearch(
-    query: Float32Array | number[],
-    k: number,
-    { allow = null }: { allow?: Iterable<string> | Set<string> | null } = {},
-  ): Promise<VectorHit[]> {
-    const q = vectorText(query);
-    const allowSet = allow === null || allow === undefined ? null : new Set([...allow].map(String));
-    if (allowSet && allowSet.size === 0) return [];
-    const total = allowSet ? allowSet.size : (vecRows || 1);
-    const want = Math.max(1, Math.min(Math.trunc(k) || 1, total));
-    const allowWhere = allowSet ? sql`where m."id" = any(${sql.val([...allowSet])}::text[])` : sql``;
-    const rows = await sql<{ id: unknown; distance: unknown }>`
-      select m."id" as "id", v."embedding" <=> ${q}::vector as "distance"
-        from ${tableRef('vec_items')} v join ${tableRef('vec_map')} m on m."rowid" = v."rowid"
-        ${allowWhere}
-       order by v."embedding" <=> ${q}::vector
-       limit ${want}`.execute(client());
-    return rows.rows.map((row) => ({ id: String(row.id), similarity: 1 - Number(row.distance) }));
-  }
-
+  const vectorDialect = pgVectorDialect((name) => name, (name) => `"${name}"`);
+  const vectorSql = vectorSqlOf(vectorDialect);
 
   // ---------------------------------------------------------------- tidy
 
@@ -2200,63 +2144,47 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
     },
   };
 
-  const vectors: VectorRepositoryAsync = {
-    // 同步 getter 只能给缓存：connect() 读一次，写向量时顺手更新（见文件头「已知限制」）。
-    get dim() { return vecDim; },
-    get rows() { return vecRows; },
-    async insert(id, vec) { return vecInsert(id, vec); },
-    async replace(id, vec) {
-      await vecRemove([id]);
-      return vecInsert(id, vec);
+  // 向量仓储（2026-12-12，repository 层第三步）：SQL 全部在
+  // src/repository/vector/sql.ts，这里只给 Kysely 端口——raw 文本执行、
+  // vector 文本绑定与 ::text 读取、dim / rows 缓存；方言（pgvector 的 <=> 检索）
+  // 由 pgVectorDialect 提供。
+  const vectorPort: VectorAsyncPort = {
+    dialect: vectorDialect,
+    async all(text, params) {
+      const res = await bindQuery(text, params).execute(client());
+      return res.rows as unknown as Row[];
     },
-    async remove(ids) { return vecRemove(ids); },
-    async search(q, k, opts) { return vecSearch(q, k, opts); },
-    async viewAll() {
-      const out = new Map<string, Float32Array>();
-      const rows = await sql<{ id: unknown; emb: unknown }>`
-        select m."id" as "id", v."embedding"::text as "emb"
-          from ${tableRef('vec_items')} v join ${tableRef('vec_map')} m on m."rowid" = v."rowid"`.execute(client());
-      for (const row of rows.rows) {
-        const vec = parseVector(row.emb);
-        if (!vecDim || vec.length === vecDim) out.set(String(row.id), vec);
-      }
-      return out;
+    async one(text, params) {
+      const res = await bindQuery(text, params).execute(client());
+      return (res.rows[0] as unknown as Row) ?? undefined;
     },
-    async gaps() {
-      const orphans = await sql<{ n: unknown }>`select count(*) as n from ${tableRef('vec_map')} v
-        left join ${tableRef('memories')} m on m."id" = v."id" where m."id" is null`.execute(client());
-      const missing = await sql<{ n: unknown }>`select count(*) as n from ${tableRef('memories')} m
-        left join ${tableRef('vec_map')} v on v."id" = m."id" where v."id" is null`.execute(client());
-      return { orphans: countOf(orphans.rows[0]), missing: countOf(missing.rows[0]) };
+    async run(text, params) {
+      const res = await bindQuery(text, params).execute(client()) as unknown as {
+        numAffectedRows?: bigint | number; insertId?: bigint | number;
+      };
+      return { changes: Number(res.numAffectedRows ?? 0) || 0, lastInsertRowid: Number(res.insertId ?? 0) || 0 };
     },
-    async memoryRowsWithVectors(columns) {
-      if (!columns.length) return [];
-      const cols = sql.join(columns.map((column) => sql`m.${sql.id(column)}`), sql`, `);
-      const rows = await sql<Row>`select ${cols}, v."embedding"::text as "embedding"
-          from ${tableRef('memories')} m join ${tableRef('vec_map')} vm on vm."id" = m."id"
-          join ${tableRef('vec_items')} v on v."rowid" = vm."rowid"
-         order by m."rowSeq" asc`.execute(client());
-      return rows.rows.map((row) => ({ ...normalizeRow(row), embedding: parseVector(row.embedding) }));
+    tableExists: (name) => tableExists(name),
+    async open() { /* 连接与 dim / rows 缓存由 backend.connect 负责 */ },
+    dim: () => vecDim,
+    rowsCount: () => vecRows,
+    async loadRows(stmt) {
+      const res = await bindQuery(stmt.sql, stmt.params).execute(client());
+      vecRows = countOf(res.rows[0] as Row | undefined);
     },
-    async memoryRowsWithoutVectors(columns) {
-      if (!columns.length) return [];
-      const cols = sql.join(columns.map((column) => sql`m.${sql.id(column)}`), sql`, `);
-      const rows = await sql<Row>`select ${cols}
-          from ${tableRef('memories')} m left join ${tableRef('vec_map')} vm on vm."id" = m."id"
-         where vm."id" is null order by m."rowSeq" asc`.execute(client());
-      return rows.rows.map(normalizeRow);
-    },
-    async orphanVectors() {
-      const rows = await sql<Row>`select v."id" as "id", i."embedding"::text as "embedding", v."rowid" as "vecRowid"
-          from ${tableRef('vec_map')} v join ${tableRef('vec_items')} i on i."rowid" = v."rowid"
-          left join ${tableRef('memories')} m on m."id" = v."id"
-         where m."id" is null order by v."rowid" asc`.execute(client());
-      return rows.rows.map((row) => ({ ...normalizeRow(row), embedding: parseVector(row.embedding) }));
-    },
+    bumpRows: (delta) => { vecRows = Math.max(0, vecRows + delta); },
+    rowid: (n) => Number(n),
+    limit: (n) => Number(n),
+    vector: (vec) => vectorText(vec),
+    decode: (value) => vectorFromText(value),
+    keep: (vec, dim) => !dim || vec.length === dim,
+    readRow: (row) => ({ ...normalizeRow(row), embedding: vectorFromText(row.embedding) }),
     checkpoint,
     backupTo,
     async close() { /* 连接池归后端所有 */ },
   };
+
+  const vectors: VectorRepositoryAsync = createAsyncVectorRepository(vectorPort);
 
   // ------------------------------------------------------------ backend
 

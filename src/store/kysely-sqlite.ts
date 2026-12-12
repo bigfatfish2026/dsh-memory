@@ -34,11 +34,15 @@ import type {
   LinkRepositoryAsync, MemoryRepositoryAsync, MetaRepositoryAsync, PersonRepositoryAsync, QueueRepositoryAsync,
   TidyRepositoryAsync, VectorRepositoryAsync,
 } from './backend-async.js';
-import type { Row, VectorHit } from './types.js';
+import type { Row } from './types.js';
 import { createAsyncPersonRepository, kyselyPersonPort, sqlitePersonDialect } from '../repository/person/index.js';
 import {
   createAsyncLinkRepository, createAsyncMemoryRepository, kyselyMemoryPort, sqliteMemoryDialect,
 } from '../repository/memory/index.js';
+import {
+  createAsyncVectorRepository, sqliteVectorDialect, vectorBytes, vectorFromBytes,
+  type VectorAsyncPort,
+} from '../repository/vector/index.js';
 import type { StoreDb } from './sql/types.js';
 import type { LedgerCounts, LedgerId, LedgerRow } from '../ledger.js';
 import type { PersonRestoreStmts, TidyStmt, TidyStmts } from '../entity-tidy.js';
@@ -1862,8 +1866,8 @@ export function createKyselySqliteBackend(options: CreateKyselySqliteOptions = {
 
   /**
    * vec0 是虚拟表，`embedding MATCH ? AND k = ?` 装不进 Kysely 查询构造器，
-   * 这一组用驱动层 prepare 直接查；连接仍是同一条，事务边界不变。
-   * 向量票接手时把这里换成正经的查询构造即可，接口不用再动。
+   * 向量仓储走驱动层 prepare 直接查；连接仍是同一条，事务边界不变。
+   * SQL 全部在 src/repository/vector/sql.ts（2026-12-12，repository 层第三步）。
    */
   let vecReady = false;
   let vecDim = Number(options.dim) || 0;
@@ -1883,96 +1887,6 @@ export function createKyselySqliteBackend(options: CreateKyselySqliteOptions = {
     vecReady = true;
     return h;
   }
-
-  function vecRowCount(): number {
-    try { return countOf(rawStmt(openHandle(), 'SELECT count(*) AS n FROM vec_map').get()); } catch { return 0; }
-  }
-
-  function vecInsert(id: string, vec: Float32Array): number {
-    const h = ensureVec();
-    const next = Number((rawStmt(h, 'SELECT coalesce(max(rowid), 0) + 1 AS n FROM vec_map').get() as Row | undefined)?.n ?? 1);
-    const u8 = new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
-    rawStmt(h, 'INSERT INTO vec_items(rowid, embedding) VALUES (?, ?)').run([BigInt(next), u8]);
-    rawStmt(h, 'INSERT INTO vec_map(rowid, id) VALUES (?, ?)').run([next, String(id)]);
-    return next;
-  }
-
-  function vecRemove(ids: string[] | null | undefined): number {
-    const list = (ids || []).map(String);
-    if (!list.length) return 0;
-    const h = ensureVec();
-    let n = 0;
-    const sel = rawStmt(h, 'SELECT rowid FROM vec_map WHERE id = ?');
-    for (const id of list) {
-      const row = sel.get([id]) as Row | undefined;
-      if (!row) continue;
-      rawStmt(h, 'DELETE FROM vec_items WHERE rowid = ?').run([row.rowid]);
-      rawStmt(h, 'DELETE FROM vec_map WHERE rowid = ?').run([row.rowid]);
-      n += 1;
-    }
-    return n;
-  }
-
-  function vecViewAll(): Map<string, Float32Array> {
-    const out = new Map<string, Float32Array>();
-    ensureVec();
-    const rows = rawStmt(
-      openHandle(),
-      'SELECT m.id AS id, v.embedding AS emb FROM vec_items v JOIN vec_map m ON m.rowid = v.rowid',
-    ).all() as Array<{ id: unknown; emb: Uint8Array }>;
-    for (const r of rows) {
-      const u8 = new Uint8Array(r.emb.buffer, r.emb.byteOffset, r.emb.byteLength);
-      if (vecDim > 0 && u8.byteLength === vecDim * 4) out.set(String(r.id), new Float32Array(u8.buffer, u8.byteOffset, vecDim));
-    }
-    return out;
-  }
-
-  function vecSearch(query: Float32Array | number[], k: number, { allow = null }: { allow?: Iterable<string> | Set<string> | null } = {}): VectorHit[] {
-    const h = ensureVec();
-    const q = query instanceof Float32Array ? query : Float32Array.from(query);
-    const allowSet = allow === null || allow === undefined ? null : new Set([...allow].map(String));
-    if (allowSet && allowSet.size === 0) return [];
-    const total = countOf(rawStmt(h, 'SELECT count(*) AS c FROM vec_map').get());
-    const ceiling = allowSet ? allowSet.size : (total || 1);
-    const want = Math.max(1, Math.min(Math.trunc(k) || 1, ceiling));
-    const pageSize = 4096;
-    const u8 = new Uint8Array(q.buffer, q.byteOffset, q.byteLength);
-    const base = 'SELECT v.distance AS distance, m.id AS id FROM vec_items v JOIN vec_map m ON m.rowid = v.rowid '
-      + 'WHERE v.embedding MATCH ? AND k = ?';
-    const first = rawStmt(h, `${base} ORDER BY v.distance`);
-    const next = rawStmt(h, `${base} AND v.distance >= ? ORDER BY v.distance`);
-    const out = new Map<string, number>();
-    const seen = new Set<string>();
-    let threshold: number | null = null;
-    for (let page = 0; page < 16 && out.size < want; page += 1) {
-      const ratio = allowSet ? Math.max(allowSet.size / Math.max(total, 1), 0.02) : 1;
-      const pageK = threshold === null
-        ? Math.min(pageSize, Math.max(want, Math.ceil(want / ratio) + want))
-        : pageSize;
-      const rows: Array<{ id: unknown; distance: unknown }> = threshold === null
-        ? first.all([u8, BigInt(pageK)]) as Array<{ id: unknown; distance: unknown }>
-        : next.all([u8, BigInt(pageK), threshold]) as Array<{ id: unknown; distance: unknown }>;
-      if (rows.length === 0) break;
-      let added = 0;
-      let fresh = 0;
-      for (const r of rows) {
-        const id = String(r.id);
-        if (seen.has(id)) continue;
-        seen.add(id);
-        fresh += 1;
-        if (allowSet && !allowSet.has(id)) continue;
-        out.set(id, 1 - Number(r.distance));
-        added += 1;
-        if (out.size >= want) break;
-      }
-      threshold = Number(rows[rows.length - 1].distance);
-      if (fresh === 0) break;
-      if (out.size >= want) break;
-      if (!allowSet && added === 0) break;
-    }
-    return [...out.entries()].map(([id, similarity]) => ({ id, similarity }));
-  }
-
 
   // ---------------------------------------------------------------- tidy
 
@@ -2219,73 +2133,40 @@ export function createKyselySqliteBackend(options: CreateKyselySqliteOptions = {
     },
   };
 
-  const vectors: VectorRepositoryAsync = {
-    get dim() {
+  // 向量仓储（2026-12-12，repository 层第三步）：SQL 全部在
+  // src/repository/vector/sql.ts，这里只给驱动端口——vec0 扩展与 dim 的加载、
+  // 字节绑定、行数现数；方言（vec0 的 MATCH/k 检索）由 sqliteVectorDialect 提供。
+  const vectorPort: VectorAsyncPort = {
+    dialect: sqliteVectorDialect,
+    async all(text, params) { return rawStmt(openHandle(), text).all(params) as Row[]; },
+    async one(text, params) { return rawStmt(openHandle(), text).get(params) as Row | undefined; },
+    async run(text, params) {
+      const res = rawStmt(openHandle(), text).run(params);
+      return { changes: Number(res.changes) || 0, lastInsertRowid: Number(res.lastInsertRowid) || 0 };
+    },
+    tableExists: (name) => tableExists(name),
+    async open() {
+      try { ensureVec(); } catch { /* 扩展没装就按配置值报 */ }
+    },
+    dim: () => {
       try { ensureVec(); } catch { /* 扩展没装就按配置值报 */ }
       return vecDim;
     },
-    get rows() {
-      return vecRowCount();
-    },
-    async insert(id, vec) {
-      return vecInsert(id, vec);
-    },
-    async replace(id, vec) {
-      vecRemove([id]);
-      return vecInsert(id, vec);
-    },
-    async remove(ids) {
-      return vecRemove(ids);
-    },
-    async search(query, k, opts) {
-      return vecSearch(query, k, opts);
-    },
-    async viewAll() {
-      return vecViewAll();
-    },
-    async gaps() {
-      const h = openHandle();
-      if (!(await tableExists('vec_map'))) return { orphans: 0, missing: 0 };
-      return {
-        orphans: countOf(rawStmt(h, 'SELECT count(*) AS c FROM vec_map v LEFT JOIN memories m ON m.id = v.id WHERE m.id IS NULL').get()),
-        missing: countOf(rawStmt(h, 'SELECT count(*) AS c FROM memories m LEFT JOIN vec_map v ON v.id = m.id WHERE v.id IS NULL').get()),
-      };
-    },
-    async memoryRowsWithVectors(columns) {
-      if (!(await tableExists('vec_map'))) return [];
-      ensureVec();
-      return rawStmt(
-        openHandle(),
-        `SELECT ${columns.map((c) => `m.${c}`).join(', ')}, i.embedding
-           FROM memories m JOIN vec_map v ON v.id = m.id JOIN vec_items i ON i.rowid = v.rowid
-          ORDER BY m.rowSeq ASC`,
-      ).all() as Row[];
-    },
-    async memoryRowsWithoutVectors(columns) {
-      if (!(await tableExists('vec_map'))) return [];
-      ensureVec();
-      return rawStmt(
-        openHandle(),
-        `SELECT ${columns.map((c) => `m.${c}`).join(', ')}
-           FROM memories m LEFT JOIN vec_map v ON v.id = m.id
-          WHERE v.id IS NULL ORDER BY m.rowSeq ASC`,
-      ).all() as Row[];
-    },
-    async orphanVectors() {
-      if (!(await tableExists('vec_map'))) return [];
-      ensureVec();
-      return rawStmt(
-        openHandle(),
-        `SELECT v.id, i.embedding, v.rowid AS vecRowid
-           FROM vec_map v JOIN vec_items i ON i.rowid = v.rowid
-           LEFT JOIN memories m ON m.id = v.id
-          WHERE m.id IS NULL ORDER BY v.rowid ASC`,
-      ).all() as Row[];
-    },
+    rowsCount: (q) => countOf(rawStmt(openHandle(), q.sql).get(q.params)),
+    async loadRows() { /* 行数现数，不需要缓存 */ },
+    bumpRows: () => {},
+    rowid: (n) => BigInt(n),
+    limit: (n) => BigInt(n),
+    vector: (vec) => { ensureVec(); return vectorBytes(vec); },
+    decode: (value) => vectorFromBytes(value),
+    keep: (vec, dim) => vec.byteLength === dim * 4,
+    readRow: (row) => row,
     checkpoint,
     backupTo,
     async close() { /* 连接归后端所有 */ },
   };
+
+  const vectors: VectorRepositoryAsync = createAsyncVectorRepository(vectorPort);
 
   // ------------------------------------------------------------ backend
 

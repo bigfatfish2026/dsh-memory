@@ -18,6 +18,10 @@ import {
   createLinkRepository, createMemoryRepository, sqliteMemoryDialect,
   type MemorySyncPort,
 } from '../repository/memory/index.js';
+import {
+  createVectorRepository, sqliteVectorDialect, vectorBytes, vectorFromBytes,
+  type VectorSyncPort,
+} from '../repository/vector/index.js';
 import type {
   DatabaseBackend, DiscardRepository, EntityRepository, LinkRepository, MemoryRepository, MetaRepository, PersonRepository, QueueRepository,
   VectorRepository,
@@ -898,123 +902,28 @@ export function createSqliteBackend(options: CreateSqliteBackendOptions = {}): D
     return d;
   }
 
-  const vectors: VectorRepository = {
-    get dim() { return vecDim; },
-    get rows() {
-      try { return countOf(stmt('SELECT count(*) AS n FROM vec_map').get()); } catch { return 0; }
+  // vector 域仓储（2026-12-12，repository 层第三步）：SQL 全部在
+  // src/repository/vector/sql.ts，这里只给 sqlite 端口——vec0 扩展与 dim 的加载、
+  // 字节绑定、行数现数；方言（vec0 的 MATCH/k 检索）由 sqliteVectorDialect 提供。
+  const vectorPort: VectorSyncPort = {
+    dialect: sqliteVectorDialect,
+    all: (sql, params) => stmt(sql).all(...(params as SQLInputValue[])) as Row[],
+    one: (sql, params) => stmt(sql).get(...(params as SQLInputValue[])) as Row | undefined,
+    run: (sql, params) => {
+      const res = stmt(sql).run(...(params as SQLInputValue[]));
+      return { changes: Number(res.changes) || 0, lastInsertRowid: res.lastInsertRowid };
     },
-    insert(id, vec) {
-      ensureVec();
-      const next = Number((stmt('SELECT coalesce(max(rowid), 0) + 1 AS n FROM vec_map').get() as Row | undefined)?.n ?? 1);
-      const u8 = new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
-      stmt('INSERT INTO vec_items(rowid, embedding) VALUES (?, ?)').run(BigInt(next), u8);
-      stmt('INSERT INTO vec_map(rowid, id) VALUES (?, ?)').run(next, String(id));
-      return next;
-    },
-    remove(ids) {
-      const list = (ids || []).map(String);
-      if (!list.length) return 0;
-      ensureVec();
-      let n = 0;
-      const sel = stmt('SELECT rowid FROM vec_map WHERE id = ?');
-      for (const id of list) {
-        const row = sel.get(id) as Row | undefined;
-        if (!row) continue;
-        stmt("DELETE FROM vec_items WHERE rowid = ?").run(row.rowid as SQLInputValue);
-        stmt("DELETE FROM vec_map WHERE rowid = ?").run(row.rowid as SQLInputValue);
-        n += 1;
-      }
-      return n;
-    },
-    replace(id, vec) {
-      this.remove([id]);
-      return this.insert(id, vec);
-    },
-    search(query, k, { allow = null } = {}) {
-      const d = ensureVec();
-      const q = query instanceof Float32Array ? query : Float32Array.from(query);
-      const allowSet = allow === null || allow === undefined ? null : new Set([...allow].map(String));
-      if (allowSet && allowSet.size === 0) return [];
-      const total = countOf(stmt('SELECT count(*) AS c FROM vec_map').get());
-      const ceiling = allowSet ? allowSet.size : (total || 1);
-      const want = Math.max(1, Math.min(Math.trunc(k) || 1, ceiling));
-      const pageSize = 4096;
-      const u8 = new Uint8Array(q.buffer, q.byteOffset, q.byteLength);
-      const base = 'SELECT v.distance AS distance, m.id AS id FROM vec_items v JOIN vec_map m ON m.rowid = v.rowid '
-        + 'WHERE v.embedding MATCH ? AND k = ?';
-      const first = d.prepare(`${base} ORDER BY v.distance`);
-      const next = d.prepare(`${base} AND v.distance >= ? ORDER BY v.distance`);
-      const out = new Map<string, number>();
-      const seen = new Set<string>();
-      let threshold: unknown = null;
-      for (let page = 0; page < 16 && out.size < want; page += 1) {
-        const ratio = allowSet ? Math.max(allowSet.size / Math.max(total, 1), 0.02) : 1;
-        const pageK = threshold === null
-          ? Math.min(pageSize, Math.max(want, Math.ceil(want / ratio) + want))
-          : pageSize;
-        const rows = threshold === null
-          ? first.all(u8, BigInt(pageK)) as Array<{ id: unknown; distance: unknown }>
-          : next.all(u8, BigInt(pageK), threshold as number) as Array<{ id: unknown; distance: unknown }>;
-        if (rows.length === 0) break;
-        let added = 0;
-        let fresh = 0;
-        for (const r of rows) {
-          const id = String(r.id);
-          if (seen.has(id)) continue;
-          seen.add(id);
-          fresh += 1;
-          if (allowSet && !allowSet.has(id)) continue;
-          out.set(id, 1 - Number(r.distance));
-          added += 1;
-          if (out.size >= want) break;
-        }
-        threshold = rows[rows.length - 1].distance;
-        if (fresh === 0) break;
-        if (out.size >= want) break;
-        if (!allowSet && added === 0) break;
-      }
-      return [...out.entries()].map(([id, similarity]) => ({ id, similarity }));
-    },
-    gaps() {
-      return {
-        orphans: countOf(stmt('SELECT count(*) AS c FROM vec_map v LEFT JOIN memories m ON m.id = v.id WHERE m.id IS NULL').get()),
-        missing: countOf(stmt('SELECT count(*) AS c FROM memories m LEFT JOIN vec_map v ON v.id = m.id WHERE v.id IS NULL').get()),
-      };
-    },
-    memoryRowsWithVectors(columns) {
-      if (!tableExists('vec_map')) return [];
-      ensureVec();
-      return stmt(`SELECT ${columns.map((c) => `m.${c}`).join(', ')}, i.embedding
-                     FROM memories m JOIN vec_map v ON v.id = m.id JOIN vec_items i ON i.rowid = v.rowid
-                    ORDER BY m.rowSeq ASC`).all() as Row[];
-    },
-    memoryRowsWithoutVectors(columns) {
-      if (!tableExists('vec_map')) return [];
-      ensureVec();
-      return stmt(`SELECT ${columns.map((c) => `m.${c}`).join(', ')}
-                     FROM memories m LEFT JOIN vec_map v ON v.id = m.id
-                    WHERE v.id IS NULL ORDER BY m.rowSeq ASC`).all() as Row[];
-    },
-    orphanVectors() {
-      if (!tableExists('vec_map')) return [];
-      ensureVec();
-      return stmt(`SELECT v.id, i.embedding, v.rowid AS vecRowid
-                     FROM vec_map v JOIN vec_items i ON i.rowid = v.rowid
-                     LEFT JOIN memories m ON m.id = v.id
-                    WHERE m.id IS NULL ORDER BY v.rowid ASC`).all() as Row[];
-    },
-    viewAll() {
-      const out = new Map<string, Float32Array>();
-      ensureVec();
-      const rows = stmt(
-        'SELECT m.id AS id, v.embedding AS emb FROM vec_items v JOIN vec_map m ON m.rowid = v.rowid',
-      ).all() as Array<{ id: unknown; emb: Uint8Array }>;
-      for (const r of rows) {
-        const u8 = new Uint8Array(r.emb.buffer, r.emb.byteOffset, r.emb.byteLength);
-        if (u8.byteLength === vecDim * 4) out.set(String(r.id), new Float32Array(u8.buffer, u8.byteOffset, vecDim));
-      }
-      return out;
-    },
+    tableExists,
+    open() { ensureVec(); },
+    dim: () => vecDim,
+    rowsCount: (q) => countOf(stmt(q.sql).get(...(q.params as SQLInputValue[]))),
+    bumpRows: () => {},
+    rowid: (n) => BigInt(n),
+    limit: (n) => BigInt(n),
+    vector: (vec) => { ensureVec(); return vectorBytes(vec); },
+    decode: (value) => vectorFromBytes(value),
+    keep: (vec, dim) => vec.byteLength === dim * 4,
+    readRow: (row) => row,
     checkpoint,
     backupTo,
     close() {
@@ -1025,6 +934,8 @@ export function createSqliteBackend(options: CreateSqliteBackendOptions = {}): D
       }
     },
   };
+
+  const vectors: VectorRepository = createVectorRepository(vectorPort);
 
   const backend: DatabaseBackend = {
     kind: 'sqlite',
