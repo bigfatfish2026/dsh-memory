@@ -1,9 +1,13 @@
 /**
- * 唯一去重闸（未接线版本，2026-11-05）。
+ * 唯一去重闸（2026-11-05，已接线）。
  *
  * 只做三件事：召回候选（字面 hash 全表 + memvec top10 + 同实体 related）、
  * 裁决（规则层 + 可注入 LLM）、DUPLICATE 落 discards。真正写 memories 的
- * 动作不在这里，等 tick 二接线；现在默认开关关着，sleep 流程一行没接。
+ * 动作不在这里：store/gate.ts 的 assertWriteAllowed 在 save/update/merge
+ * 落账前调本文件（入口 store/records.ts）；findCandidates/judge 另被
+ * agents/dedupe.ts 复用；recordDiscard 由 lint-reject 与 store/gate 的 lint
+ * 兜底落账（pool-pass/passes 用 discardCountOf 数行数差对账）。开关
+ * pipeline.writeGate 代码默认关，本机 cordis.patch.yml 已打开。
  *
  * 设计见 docs/sleep-pipeline-redesign.md 第 1(a)、2.3 节。
  */
