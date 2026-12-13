@@ -107,6 +107,14 @@ export interface PrefillHandle {
 
 /** 注入节的 name，稳定，便于在 assembly 里认出并替换。 */
 export const PREFILL_SECTION = 'memory-auto-prefill';
+/**
+ * 注入节的 order（按 9500 语义插在 persona-suffix 之前）。
+ *
+ * 0.3.0 起 system/message 的 source.sections 会把 order 一起写进事件，宿主用
+ * snapshotJsonValue 严检，缺字段（undefined）直接判成不可序列化。这里漏了 order
+ * 就会让整轮以 `session event "system/message" carries non-JSON-serializable data` 结束。
+ */
+export const PREFILL_ORDER = 9500;
 /** 注入段标题，写死（改字等于改注入行为）。 */
 export const PREFILL_HEADER =
   '【可能相关的记忆（自动检索，未必对得上；要细节用 memory_recall 拉全文；与本轮事实冲突以本轮为准）】';
@@ -423,9 +431,10 @@ export function insertPrefillSection(sections: unknown, text: unknown): boolean 
   if (existing) {
     existing.text = text;
     existing.interpolate = false;
+    existing.order = PREFILL_ORDER;
     return true;
   }
-  const entry = { name: PREFILL_SECTION, text, interpolate: false };
+  const entry = { name: PREFILL_SECTION, order: PREFILL_ORDER, text, interpolate: false };
   for (const anchor of ANCHORS_AFTER_9500) {
     const index = sections.findIndex((section) => section?.name === anchor);
     if (index >= 0) {
