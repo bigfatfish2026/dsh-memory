@@ -229,7 +229,9 @@ export class IngestQueue {
   async reap(channel: string | null = null, { now = Date.now(), leaseMs = LEASE_MS }: { now?: number; leaseMs?: number } = {}): Promise<number> {
     try {
       return await (await this.ledgerFor(channel || '', (KINDS_OF_CHANNEL as Record<string, string[]>)[channel as string] || [], leaseMs)).reap({ now });
-    } catch {
+    } catch (error) {
+      // 回收失败不能静默：否则超租约的行会一直挂在 running，外面还看不出为什么。
+      console.warn(`[ingest-queue] 租约回收失败 channel=${channel || '*'}：${String((error as { message?: unknown } | null)?.message || error)}`);
       return 0;
     }
   }

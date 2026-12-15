@@ -192,13 +192,17 @@ export function createPgQueueRepository(rt: PgRuntime): QueueRepository {
                   ("id","kind","channel","dedupe_key","payload_json","attempts","next_try_at","last_error","status","created_ts","updated_ts")
                 VALUES (?, ?, ?, ?, ?, 0, ?, NULL, 'pending', ?, ?)
                 ON CONFLICT ("kind","dedupe_key") DO UPDATE SET "payload_json"=excluded."payload_json",
-                  "channel"=excluded."channel", "updated_ts"=excluded."updated_ts"`,
+                  "channel"=excluded."channel",
+                  "updated_ts"=CASE WHEN ${rt.tbl('pending_ops')}."status"='running'
+                                    THEN ${rt.tbl('pending_ops')}."updated_ts" ELSE excluded."updated_ts" END`,
         [rt.nextId('pending_ops'), String(kind), String(channel), String(dedupeKey), String(payload), Number(nextTryAt), Number(now), Number(now)]);
       } else {
         rt.run(`INSERT INTO ${rt.tbl('pending_ops')}
                   ("id","kind","dedupe_key","payload_json","attempts","next_try_at","last_error","status","created_ts","updated_ts")
                 VALUES (?, ?, ?, ?, 0, ?, NULL, 'pending', ?, ?)
-                ON CONFLICT ("kind","dedupe_key") DO UPDATE SET "payload_json"=excluded."payload_json", "updated_ts"=excluded."updated_ts"`,
+                ON CONFLICT ("kind","dedupe_key") DO UPDATE SET "payload_json"=excluded."payload_json",
+                  "updated_ts"=CASE WHEN ${rt.tbl('pending_ops')}."status"='running'
+                                    THEN ${rt.tbl('pending_ops')}."updated_ts" ELSE excluded."updated_ts" END`,
         [rt.nextId('pending_ops'), String(kind), String(dedupeKey), String(payload), Number(nextTryAt), Number(now), Number(now)]);
       }
     },

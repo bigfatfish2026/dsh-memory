@@ -568,12 +568,14 @@ export function createSqliteBackend(options: CreateSqliteBackendOptions = {}): D
         stmt(`INSERT INTO pending_ops (kind, channel, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts)
               VALUES (?, ?, ?, ?, 0, ?, NULL, 'pending', ?, ?)
               ON CONFLICT(kind, dedupe_key) DO UPDATE SET payload_json=excluded.payload_json,
-                channel=excluded.channel, updated_ts=excluded.updated_ts`)
+                channel=excluded.channel,
+                updated_ts=CASE WHEN pending_ops.status='running' THEN pending_ops.updated_ts ELSE excluded.updated_ts END`)
           .run(String(kind), String(channel), String(dedupeKey), String(payload), Number(nextTryAt), Number(now), Number(now));
       } else {
         stmt(`INSERT INTO pending_ops (kind, dedupe_key, payload_json, attempts, next_try_at, last_error, status, created_ts, updated_ts)
               VALUES (?, ?, ?, 0, ?, NULL, 'pending', ?, ?)
-              ON CONFLICT(kind, dedupe_key) DO UPDATE SET payload_json=excluded.payload_json, updated_ts=excluded.updated_ts`)
+              ON CONFLICT(kind, dedupe_key) DO UPDATE SET payload_json=excluded.payload_json,
+                updated_ts=CASE WHEN pending_ops.status='running' THEN pending_ops.updated_ts ELSE excluded.updated_ts END`)
           .run(String(kind), String(dedupeKey), String(payload), Number(nextTryAt), Number(now), Number(now));
       }
     },

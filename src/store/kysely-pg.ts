@@ -1426,7 +1426,13 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
         .onConflict((oc) => oc.columns(['kind', 'dedupe_key']).doUpdateSet((eb) => {
           const update: Record<string, unknown> = {
             payload_json: eb.ref('excluded.payload_json'),
-            updated_ts: eb.ref('excluded.updated_ts'),
+            // running 行的 updated_ts 是租约起点；重规划命中同一批时不许续租，
+            // 否则进程崩掉后这条活会被一直当成新租约，reap 永远捞不到。
+            updated_ts: eb.case()
+              .when(eb('pending_ops.status', '=', 'running'))
+              .then(eb.ref('pending_ops.updated_ts'))
+              .else(eb.ref('excluded.updated_ts'))
+              .end(),
           };
           if (hasChannel) update.channel = eb.ref('excluded.channel');
           return update as never;
@@ -1750,22 +1756,16 @@ export function createKyselyPgBackend(options: CreateKyselyPgOptions = {}): Back
         reap: async ({ now, maxAttempts }) => {
           const lease = Math.max(1000, Number(leaseMs) || 600000);
           const cap = Math.max(1, Math.floor(Number(maxAttempts) || 5));
+          // last_error/status 的 CASE 用字面量 SQL 拼，避免 pg 侧参数上下文推断不出类型
+          // （concat($n, ...) 会报 could not determine data type of parameter）。
           const res = await client()
             .updateTable('pending_ops')
-            .set((eb) => ({
-              attempts: eb('attempts', '+', 1),
-              status: eb.case().when(eb('attempts', '+', 1), '>=', cap).then('dead').else('pending').end(),
-              last_error: eb.case()
-                .when(eb('attempts', '+', 1), '>=', cap)
-                .then(eb.fn('concat', [
-                  eb.val('lease_expired: '),
-                  eb.fn.coalesce(
-                    eb.fn('nullif', [eb.ref('last_error'), eb.val('')]),
-                    eb.val('租约过期，没留原因'),
-                  ),
-                ]))
-                .else('lease_expired')
-                .end() as never,
+            .set(() => ({
+              attempts: sql`"attempts" + 1` as never,
+              status: sql`CASE WHEN "attempts" + 1 >= ${cap} THEN 'dead' ELSE 'pending' END` as never,
+              last_error: sql`CASE WHEN "attempts" + 1 >= ${cap}
+                                      THEN 'lease_expired: ' || COALESCE(NULLIF("last_error", ''), '租约过期，没留原因')
+                                      ELSE 'lease_expired' END` as never,
               updated_ts: Number(now),
             }))
             .where('status', '=', 'running')

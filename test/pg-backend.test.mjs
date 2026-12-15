@@ -81,13 +81,18 @@ test('pg：写一条新记忆再读回，向量可被 top5 命中，结束后清
 
 // 已知差异（2026-12-03）：insert 后立刻 vectorSearch 时 pg 镜像尚未同步到新行，
 // 与 sqlite 侧多一条是数据新鲜度差异；本票只标注，不动 pg 镜像。
-test('pg：vectorSearch top5 与 sqlite 侧 id 集合与顺序一致', { skip: !hasPg || !fs.existsSync(MEMORY_DB) }, async () => {
+test('pg：vectorSearch top5 与 sqlite 侧 id 集合与顺序一致', { skip: !hasPg || !fs.existsSync(MEMORY_DB) }, async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-backend-case-'));
   const copy = path.join(tmp, 'memory.db');
   for (const suf of ['', '-wal', '-shm']) if (fs.existsSync(MEMORY_DB + suf)) fs.copyFileSync(MEMORY_DB + suf, copy + suf);
   const sqlite = createSqliteBackend({ dbPath: copy, allowExtension: true, dim: 1024 });
   const backend = pg();
   try {
+    // sqlite 已退成回退副本时可能只剩 memories，没有 vec_items/vec_map；这种环境没得比，按前提跳过。
+    if (!sqlite.tableExists('vec_items')) {
+      t.skip('sqlite 副本没有 vec_items，跳过向量对照');
+      return;
+    }
     const sample = backend.memories.loadAll(['id'])[0];
     const vec = sqlite.vectors.viewAll().get(String(sample.id));
     const pgIds = backend.vectorSearch(vec, 5).map((h) => h.id);

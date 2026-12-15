@@ -1412,7 +1412,12 @@ export function createKyselySqliteBackend(options: CreateKyselySqliteOptions = {
         .onConflict((oc) => oc.columns(['kind', 'dedupe_key']).doUpdateSet((eb) => {
           const update: Record<string, unknown> = {
             payload_json: eb.ref('excluded.payload_json'),
-            updated_ts: eb.ref('excluded.updated_ts'),
+            // running 行的 updated_ts 是租约起点；重规划命中同一批时不许续租。
+            updated_ts: eb.case()
+              .when(eb('status', '=', 'running'))
+              .then(eb.ref('updated_ts'))
+              .else(eb.ref('excluded.updated_ts'))
+              .end(),
           };
           if (hasChannel) update.channel = eb.ref('excluded.channel');
           return update as never;

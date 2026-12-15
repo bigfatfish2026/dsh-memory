@@ -347,3 +347,23 @@ test('边界：claim(0) 直接空；select/reap/counts 返回假值时兜底不�
   assert.equal(await ledger.reap(), 0);
   assert.deepEqual(await ledger.stats(), { total: 0 });
 });
+
+test('enqueue 冲突不给 running 行续租：重规划不刷新 updated_ts，超租约仍被 reap 回收', async () => {
+  const db = freshDb();
+  await enqueue(db, 'merge_batch', 'fp-lease', { batch: 'fp-lease' }, { now: 1000 });
+  const [op] = await claimChannelOps(db, 'curate', 1, { kinds: ['merge_batch'], now: 2000, leaseMs: 1000 });
+  assert.equal(op.attempts, 0);
+  // 同一 dedupe_key 重规划入队：payload 照常刷新，但 running 行的租约起点不能动
+  await enqueue(db, 'merge_batch', 'fp-lease', { batch: 'fp-lease', refreshed: true }, { now: 500000 });
+  const mid = db.prepare('SELECT status, updated_ts, payload_json FROM pending_ops WHERE id = ?').get(op.id);
+  assert.equal(mid.status, 'running');
+  assert.equal(Number(mid.updated_ts), 2000, 'ON CONFLICT 不许把 running 行的 updated_ts 改成 now');
+  assert.match(String(mid.payload_json), /refreshed/);
+  // 按原租约起点（2000 + 1000）判过期，不能被重规划拖到 500000 之后
+  assert.equal(await reapChannelOps(db, { now: 2000 + 60000, leaseMs: 1000, channel: 'curate' }), 1);
+  const row = db.prepare('SELECT status, attempts, last_error FROM pending_ops WHERE id = ?').get(op.id);
+  assert.equal(row.status, 'pending');
+  assert.equal(Number(row.attempts), 1);
+  assert.equal(row.last_error, 'lease_expired');
+  db.close();
+});
