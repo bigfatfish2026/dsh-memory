@@ -451,12 +451,16 @@ export function createSqliteBackend(options: CreateSqliteBackendOptions = {}): D
                             AND (status = 'pending' OR (status = 'leased' AND lease_until < ?))`)
         .run(String(owner), Number(leaseUntil), Number(now), String(entityKey), Number(version), Number(now)).changes) || 0;
     },
+    // 属主条件是「没传 owner 就不过滤」。裸 `? IS NULL` 在 pg 侧没有类型上下文：
+    // 同步壳把 ? 换成 $n 发给 pg，规划阶段直接报 could not determine data type of
+    // parameter $n（生产上 observe 每档收尾 20 条全 failed 就是它，票 t-mxq1gmnv-924r）。
+    // 参数显式 CAST(? AS text)，sqlite 侧行为不变（CAST(NULL AS text) 仍是 NULL）。
     completeObserveTask(entityKey, version, now, owner = undefined) {
       const ownerText = owner === undefined || owner === null ? null : String(owner);
       return Number(stmt(`UPDATE observe_task
                             SET status = 'done', lease_owner = '', lease_until = 0, updated_ts = ?, last_error = ''
                           WHERE entity_key = ? AND status = 'leased' AND version = ?
-                            AND (? IS NULL OR lease_owner = ?)`)
+                            AND (CAST(? AS text) IS NULL OR lease_owner = ?)`)
         .run(Number(now), String(entityKey), Number(version), ownerText, ownerText).changes) || 0;
     },
     failObserveTask(entityKey, version, now, message, owner = undefined) {
@@ -465,7 +469,7 @@ export function createSqliteBackend(options: CreateSqliteBackendOptions = {}): D
                             SET status = 'pending', tries = tries + 1, last_error = ?, lease_owner = '', lease_until = 0,
                                 updated_ts = ?
                           WHERE entity_key = ? AND version = ?
-                            AND (? IS NULL OR lease_owner = ?)`)
+                            AND (CAST(? AS text) IS NULL OR lease_owner = ?)`)
         .run(String(message), Number(now), String(entityKey), Number(version), ownerText, ownerText).changes) || 0;
     },
     ingestFile(path) {

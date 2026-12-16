@@ -8,10 +8,23 @@
  */
 import type { MemorySqlDialect } from './sql.js';
 
-/** sqlite：裸表名 + 原样列名。 */
+/**
+ * memories 的 camelCase 列：pg 建表时带引号，裸写会被折成小写而找不到。
+ * sqlite 与 pg 的同步壳都走这一份，所以表里只列这几列，别把普通列也引起来。
+ */
+const CAMEL_COLUMNS: ReadonlySet<string> = new Set(['rowSeq', 'validFrom', 'validTo', 'updatedAt', 'supersededBy']);
+
+/**
+ * sqlite：裸表名 + 原样列名（camelCase 那 5 列除外）。
+ *
+ * camelCase 列在 sqlite 侧也加双引号：store 的同步壳在 pg 模式下把同一份 SQL
+ * 直接发给 pg，裸 validTo/updatedAt 会被 pg 折成 validto 报「列不存在」
+ * （observe 复核结论写库就这样静默失败过，2026-12-16 票 t-mxq1gmnv-924r）。
+ * sqlite 的双引号标识符大小写不敏感，行为不变。
+ */
 export const sqliteMemoryDialect: MemorySqlDialect = {
   tbl: (name) => name,
-  ident: (name) => name,
+  ident: (name) => (CAMEL_COLUMNS.has(name) ? `"${name}"` : name),
 };
 
 /**

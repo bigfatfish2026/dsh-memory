@@ -59,12 +59,15 @@ export function createPgQueueRepository(rt: PgRuntime): QueueRepository {
                        AND ("status" = 'pending' OR ("status" = 'leased' AND "lease_until" < ?))`,
       [String(owner), Number(leaseUntil), Number(now), String(entityKey), Number(version), Number(now)]);
     },
+    // 属主条件是「没传 owner 就不过滤」：裸 `? IS NULL` 在 pg 里没有类型上下文，
+    // 规划阶段直接报 could not determine data type of parameter $n（生产上 observe
+    // 收尾 20 条全 failed 就是它），所以参数显式 CAST(? AS text)。
     completeObserveTask(entityKey, version, now, owner = undefined) {
       const ownerText = owner === undefined || owner === null ? null : String(owner);
       return rt.run(`UPDATE ${rt.tbl('observe_task')}
                        SET "status" = 'done', "lease_owner" = '', "lease_until" = 0, "updated_ts" = ?, "last_error" = ''
                      WHERE "entity_key" = ? AND "status" = 'leased' AND "version" = ?
-                       AND (? IS NULL OR "lease_owner" = ?)`,
+                       AND (CAST(? AS text) IS NULL OR "lease_owner" = ?)`,
       [Number(now), String(entityKey), Number(version), ownerText, ownerText]);
     },
     failObserveTask(entityKey, version, now, message, owner = undefined) {
@@ -73,7 +76,7 @@ export function createPgQueueRepository(rt: PgRuntime): QueueRepository {
                        SET "status" = 'pending', "tries" = "tries" + 1, "last_error" = ?,
                            "lease_owner" = '', "lease_until" = 0, "updated_ts" = ?
                      WHERE "entity_key" = ? AND "version" = ?
-                       AND (? IS NULL OR "lease_owner" = ?)`,
+                       AND (CAST(? AS text) IS NULL OR "lease_owner" = ?)`,
       [String(message), Number(now), String(entityKey), Number(version), ownerText, ownerText]);
     },
     ingestFile(path) {
