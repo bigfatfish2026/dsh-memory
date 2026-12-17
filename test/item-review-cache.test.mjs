@@ -10,6 +10,7 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -17,6 +18,7 @@ import {
   itemReviewKey, itemReviewHit, pairReviewed, itemReviewGroupKey,
   shrinkClusterForReview, reviewAdditionsFromOps,
   mergeItemReviewCache, readItemReviewCache, persistItemReviewCache, ITEM_REVIEW_FIELD,
+  DEFAULT_ITEM_REVIEW_MAX,
 } from '../lib/item-review-cache.js';
 import { createBatchPlanner } from '../lib/batch-planner.js';
 
@@ -196,4 +198,27 @@ test('state 落盘：字段名 itemReviewCache，坏数据当空，写回保留 
   assert.equal(written, 1, '超过上限按 t 轮转');
   assert.deepEqual(Object.keys(state[ITEM_REVIEW_FIELD]), [itemReviewKey(b)]);
   assert.ok(fs.existsSync(path.join(dir, 'archive')), '溢出的进归档目录，别写仓库 cwd 下的 memory/');
+});
+
+test('默认保管上限 6000：6500 条喂默认档留 6000、归档 500（t-mxrcgl84-wkc7）', () => {
+  assert.equal(DEFAULT_ITEM_REVIEW_MAX, 6000, '默认上限是 6000，别被悄悄改回去');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-item-review-cap-'));
+  const cfg = { stateFile: path.join(dir, 'sleep.state.json'), organizeArchiveDir: path.join(dir, 'archive') };
+  // t 递增：下标越大越新。6500 条喂默认档 → 留最新 6000 条，最旧 500 条归档。
+  const key = (i) => `m_cap_${i}#${String(i).padStart(16, '0')}`;
+  const cache = {};
+  for (let i = 0; i < 6500; i += 1) cache[key(i)] = { v: 'noop', t: 1000000 + i };
+  let state = {};
+  const stateStore = { load: () => state, patch: (next) => { state = { ...state, ...next }; return state; } };
+  const kept = persistItemReviewCache(stateStore, cache, { cfg });
+  assert.equal(kept, 6000, '主文件留 6000 条');
+  const keys = Object.keys(state[ITEM_REVIEW_FIELD]);
+  assert.equal(keys.length, 6000);
+  assert.equal(keys.includes(key(499)), false, '最旧 500 条进归档');
+  assert.equal(keys.includes(key(500)), true, '第 501 旧起保留');
+  const files = fs.readdirSync(path.join(dir, 'archive'));
+  assert.equal(files.length, 1, '同一月份只落一个归档文件');
+  const rows = zlib.gunzipSync(fs.readFileSync(path.join(dir, 'archive', files[0]))).toString('utf8').split('\n').filter((l) => l.trim());
+  assert.equal(rows.length, 500, '溢出 500 条一条不丢');
+  assert.ok(rows.every((l) => typeof JSON.parse(l).key === 'string'), '归档行带 key');
 });

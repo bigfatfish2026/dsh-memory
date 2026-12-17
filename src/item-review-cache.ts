@@ -49,10 +49,17 @@ export const ITEM_REVIEW_FIELD = 'itemReviewCache';
  */
 export const DEFAULT_ITEM_REVIEW_NEIGHBORS = 8;
 /**
- * 主文件保留条数上限：一条约 110 字节，2000 条约 220KB。
- * 条目比批多一个数量级（962 条一笔就有 962 个键），给 2000 才装得下一轮大合并。
+ * 主文件保留条数上限（2026-12-17，t-mxrcgl84-wkc7：2000 → 6000）。
+ *
+ * 实测（~/memory/sleep.state.json，2000 条）：compact 241177 字节，均值 119.6 字节/条（p90 164，max 434）；
+ * 6000 条 compact 约 718KB，state 按 pretty 落盘约 198 字节/条 ≈ 1.19MB；运行内存（条目对象 + rel 数组）
+ * 实测约 397 字节/条，6000 条约 2.4MB。trimOrganizeCache 只按 t 排序 cache 对象、不读 state 主文件，
+ * 上限抬高不影响归档逻辑，反而少触发轮转。
+ *
+ * 为什么是 6000：日志 35 轮「本轮新增」均值 596 条（19.1 天合计 20863 条），缓存 t 密度实测 961 条/天。
+ * 2000 条只覆盖 2.08 天（实测最老 t → 最新 t），6000 条线性外推 6.24 天，够撑过一整周。
  */
-export const DEFAULT_ITEM_REVIEW_MAX = 2000;
+export const DEFAULT_ITEM_REVIEW_MAX = 6000;
 
 /** 一条已审关系：关系判定 + 同批组键 + 写入时间（t 只用于轮转淘汰）。 */
 export interface ItemReviewEntry {
@@ -385,7 +392,7 @@ export function mergeItemReviewCache(
  * @param stateStore sleep.state.json 入口
  * @param cache 全量缓存（调用方负责把老条目和本轮增量合好）
  * @param opts.cfg 轮转用（stateFile / organizeArchiveDir 与原缓存同一套）
- * @param opts.max 保留条数，默认 2000
+ * @param opts.max 保留条数，默认 DEFAULT_ITEM_REVIEW_MAX（6000）
  */
 export function persistItemReviewCache(
   stateStore: Pick<SleepStateStore, 'patch'>,

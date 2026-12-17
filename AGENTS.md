@@ -66,7 +66,11 @@ README 讲功能，这文件讲「动手改的时候照哪里做」。
   962 那笔离线回放（relate 为空，按批内顺序取邻居）：送审 962→97（复用 865），
   按 2 邻居是 91（复用 871）；生产带向量 relate 时每个变化项带不同邻居，送审量在两者之上。
 - 缓存落在 `sleep.state.json` 顶层 `itemReviewCache`（跟 `organizeCache` / `splitVerdictCache`
-  一套 `stateStore` 机制），轮转复用 `trimOrganizeCache`（按 t 留最近 2000 条）。
+  一套 `stateStore` 机制），轮转复用 `trimOrganizeCache`（按 t 留最近 6000 条，`DEFAULT_ITEM_REVIEW_MAX`）。
+  6000 是 2026-12-17（t-mxrcgl84-wkc7）从 2000 提上来的：实测缓存 t 密度 961 条/天，
+  2000 条只覆盖 2.08 天、6000 条覆盖 6.24 天；代价是 state 文件 599KB → 约 1.39MB（+0.79MB）、
+  常驻内存约 +1.6MB（397 字节/条 × 4000）。`trimOrganizeCache` 只按 t 排序 cache 对象、
+  不读 state 主文件，抬上限不动归档逻辑，只是少触发轮转。
 - 只记真正判过的：同一 op 里点到 → acted（带 rel）；整批显式空 ops → noop + 同批组键；
   校验被拒、单 id update/archive 没有对手、模型没提到、空响应/解析失败 → 一条都不记，下一轮重问。
 - 日志固定两行，排查先 grep 它们：
