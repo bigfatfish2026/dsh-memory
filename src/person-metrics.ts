@@ -10,13 +10,14 @@
  *
  * 文件：$DSH_MEMORY_LOG_DIR/memory_person_metrics.log（缺省 cwd/logs）。
  * 行格式：`[ISO 时间] [person-metrics] week=<ISO 周> ambiguous=<n> ...`。
- * 轮转交给 logrotate，跟 memory_sleep.log 同一策略。
+ * 自轮转，与检索日志同档：写前超 5MB 就滚 .1/.2/.3，只留 3 份（store/log.ts 的 rotateIfNeeded）。
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import * as paths from './shared/paths.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { backendOf } from './store/sqlite-backend.js';
+import { rotateIfNeeded, RECALL_LOG_KEEP, RECALL_LOG_MAX_BYTES } from './store/log.js';
 
 /** 一周的指标。 */
 export interface PersonMetrics {
@@ -77,12 +78,18 @@ export function personMetricsFile(): string {
   return paths.logFile('memory_person_metrics.log');
 }
 
-/** 追加一行；返回写到的文件路径（写失败返回空串，不抛）。 */
+/** 追加一行；返回写到的文件路径（写失败返回空串，不抛）。
+ * 写前自轮转，跟检索日志同档：超 RECALL_LOG_MAX_BYTES（5MB）滚成 .1/.2/.3，只留 RECALL_LOG_KEEP（3）份。 */
 export function writePersonMetrics(metrics: PersonMetrics, file: string = personMetricsFile(), at: Date = new Date()): string {
   const target = String(file || '');
   if (!target) return '';
   try {
     fs.mkdirSync(path.dirname(target), { recursive: true });
+    try {
+      rotateIfNeeded(target, RECALL_LOG_MAX_BYTES, RECALL_LOG_KEEP);
+    } catch {
+      /* 文件还不存在或滚动失败——直接往下写 */
+    }
     fs.appendFileSync(target, `[${at.toISOString()}] ${formatPersonMetrics(metrics)}\n`, 'utf8');
     return target;
   } catch {
