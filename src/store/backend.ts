@@ -109,6 +109,8 @@ export interface MemoryRepository {
   setStatusIf(id: string, expected: string, status: string, reason: string | null, updatedAt: string): number;
   /** 复核只动四列：status / reason / updatedAt / extra。 */
   writeReview(record: { id: string; status?: unknown; reason?: unknown; updatedAt?: unknown; extra?: Record<string, unknown> | null }): void;
+  /** 召回命中批量记效用：useCount+1、lastUsedAt=now；返回改到的行数。 */
+  bumpUse(ids: string[], lastUsedAt: string): number;
   /** 观察复核收尾：CAS pending_review，写 status/reason/validTo/updatedAt/extra。 */
   reviewObservation(id: string, input: {
     status: string; reason: string; validTo: string | null; updatedAt: string; extra: Record<string, unknown> | null;

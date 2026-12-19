@@ -5,7 +5,7 @@ import { needsSplitText, clampLogLine } from '../text-limit.js';
 import { enqueueSplitItem } from '../split-queue.js';
 import { lintReviewMeta } from '../lint-review.js';
 import {
-  PROTECTED_TAGS, ARCHIVABLE_TAGS, ARCHIVABLE_PATTERN, REVOCATION_PATTERN,
+  PROTECTED_TAGS, ARCHIVABLE_TAGS, ARCHIVABLE_PATTERN, REVOCATION_PATTERN, isStaleZeroUse,
 } from './constants.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { MemoryRecord, MemoryView, SavedRecord, DiscardedRecord } from '../store/types.js';
@@ -312,7 +312,9 @@ async function applyArchiveOps(items: ActionItem[], ctx: ActionCtx): Promise<voi
       tagsOf(target).some((t) => ARCHIVABLE_TAGS.includes(t)) ||
       ARCHIVABLE_PATTERN.test(target.text) ||
       // 2026-11-02：宣告式作废条目也算可归档，否则旧说法永远清不掉
-      REVOCATION_PATTERN.test(String(target.text || ''));
+      REVOCATION_PATTERN.test(String(target.text || '')) ||
+      // 生命周期第三段：active 且 useCount=0 且 ts 早于 90 天的零命中超龄条可淘汰
+      isStaleZeroUse(target as unknown as { status?: unknown; useCount?: unknown; ts?: unknown });
     if (!archivable) {
       result.rejected.push({ kind: 'archive', reason: '非状态类条目，不归档' });
       continue;

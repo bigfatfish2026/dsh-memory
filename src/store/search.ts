@@ -5,7 +5,7 @@
  * df 跟着 snapshotVersion 走（一笔写事务之后重算），别在这里另存一份 metas。
  */
 import { brief, logRecall } from './log.js';
-import { isActive } from './rows.js';
+import { hasMemoryUseColumns, isActive } from './rows.js';
 import { isPendingSplit } from './split-group.js';
 import { isHiddenObservation } from '../memory-link.js';
 import { personResolverOf } from '../person-resolve.js';
@@ -369,6 +369,27 @@ async function recallCore(
 }
 
 /**
+ * 召回命中记效用（生命周期第三段）：按 top id 批量一条 UPDATE，useCount+1、lastUsedAt=now。
+ * 老库还没有这两列时静默跳过（先跑 scripts/apply-memory-use.mjs），不挡召回。
+ */
+async function markRecallHits(state: StoreState, ids: string[], now: string): Promise<void> {
+  const list = [...new Set(ids.map(String).filter(Boolean))];
+  if (!list.length) return;
+  if (!(await hasMemoryUseColumns(state))) return;
+  try {
+    await state.backend.memories.bumpUse(list, now);
+    const hit = new Set(list);
+    for (const m of state.metas) {
+      if (!hit.has(m.id)) continue;
+      m.useCount = (Number(m.useCount ?? 0) || 0) + 1;
+      m.lastUsedAt = now;
+    }
+  } catch {
+    // 记效用失败不影响本次召回结果；下一条日志里仍能看到命中
+  }
+}
+
+/**
  * recall 的日志外壳（2026-11-01）：掐表、记一行，然后把 recallCore 的结果
  * 原样透传——不复制、不改字段、不动 k 和排序。opts 里的 session / origin /
  * caller 只进日志，不参与检索。
@@ -388,6 +409,7 @@ export async function recall(state: StoreState, query: unknown, k: unknown, opts
   };
   try {
     const items = await recallCore(state, query, k, opts, trace);
+    await markRecallHits(state, trace.ids, new Date().toISOString());
     logRecall(state.cfg, {
       ts: new Date().toISOString(),
       session: trace.session,

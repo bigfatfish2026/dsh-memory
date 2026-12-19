@@ -20,10 +20,10 @@ import type { StoreDb } from './sql/types.js';
 export const MEMORY_COLUMNS = [
   'id', 'text', 'tags', 'source', 'ts', 'type', 'entities', 'validFrom',
   'supersedes', 'updatedAt', 'status', 'reason', 'supersededBy', 'validTo',
-  'confidence', 'scope', 'extra', 'present', 'rowSeq',
+  'confidence', 'scope', 'useCount', 'lastUsedAt', 'extra', 'present', 'rowSeq',
 ];
 const MEMORY_PLAIN_COLUMNS = [
-  'source', 'ts', 'type', 'validFrom', 'updatedAt', 'status', 'reason', 'supersededBy', 'validTo', 'scope',
+  'source', 'ts', 'type', 'validFrom', 'updatedAt', 'status', 'reason', 'supersededBy', 'validTo', 'scope', 'lastUsedAt',
 ];
 const MEMORY_JSON_COLUMNS = ['tags', 'entities', 'supersedes'];
 /* ── memories.scope 列的存在性 ────────────────────────────────────────────
@@ -32,7 +32,7 @@ const MEMORY_JSON_COLUMNS = ['tags', 'entities', 'supersedes'];
  * 记忆照常落库，只是 scope 不生效——不许因为缺一列把整条记忆写失败。
  * 探测结果按连接缓存；脚本跑完要重载插件（本进程内连接不会自己知道加了列）。
  */
-const SCOPE_COLUMN = new WeakMap<object, Promise<boolean>>();
+const MEMORY_COLUMNS_CACHE = new WeakMap<object, Promise<string[]>>();
 
 /** state 与裸 backend 都收：内核传 state，还没异步化的模块手里只有 backend。 */
 function backendOfState(target: StoreState | BackendAsync<StoreDb>): BackendAsync<StoreDb> {
@@ -40,19 +40,32 @@ function backendOfState(target: StoreState | BackendAsync<StoreDb>): BackendAsyn
   return maybe && typeof maybe === 'object' && 'backend' in maybe ? maybe.backend : (target as BackendAsync<StoreDb>);
 }
 
-export function hasMemoryScopeColumn(target: StoreState | BackendAsync<StoreDb>): Promise<boolean> {
+/** 当前库 memories 表的真实列名（每连接缓存一次；老库可能少 scope/useCount/lastUsedAt）。 */
+function availableMemoryColumns(target: StoreState | BackendAsync<StoreDb>): Promise<string[]> {
   const backend = backendOfState(target);
-  let hit = SCOPE_COLUMN.get(backend);
+  let hit = MEMORY_COLUMNS_CACHE.get(backend);
   if (!hit) {
-    hit = backend.memories.hasColumn('scope');
-    SCOPE_COLUMN.set(backend, hit);
+    hit = backend.memories.columns().catch(() => MEMORY_COLUMNS.slice());
+    MEMORY_COLUMNS_CACHE.set(backend, hit);
   }
   return hit;
 }
 
-/** 当前库里 memories 实际可用的列（老库少 scope 一列）。 */
+export async function hasMemoryScopeColumn(target: StoreState | BackendAsync<StoreDb>): Promise<boolean> {
+  return (await availableMemoryColumns(target)).includes('scope');
+}
+
+/** 新列可用性：回忆计数等写路径据此决定记不记；老库缺列时静默跳过。 */
+export async function hasMemoryUseColumns(target: StoreState | BackendAsync<StoreDb>): Promise<boolean> {
+  const cols = new Set(await availableMemoryColumns(target));
+  return cols.has('useCount') && cols.has('lastUsedAt');
+}
+
+/** 当前库里 memories 实际可用的列（老库少 scope / useCount / lastUsedAt 等后加列）。 */
 export async function memoryColumnsOf(target: StoreState | BackendAsync<StoreDb>): Promise<string[]> {
-  return (await hasMemoryScopeColumn(target)) ? MEMORY_COLUMNS : MEMORY_COLUMNS.filter((c) => c !== 'scope');
+  const avail = new Set(await availableMemoryColumns(target));
+  const kept = MEMORY_COLUMNS.filter((c) => avail.has(c));
+  return kept.length ? kept : MEMORY_COLUMNS.filter((c) => c !== 'scope' && c !== 'useCount' && c !== 'lastUsedAt');
 }
 
 function parseJsonColumn(value: unknown, fallback: unknown): unknown {
@@ -74,6 +87,7 @@ export function rowToRecord(row: Row): MemoryRecord {
     if (row[key] !== null && row[key] !== undefined) rec[key] = parseJsonColumn(row[key], []);
   }
   if (row.confidence !== null && row.confidence !== undefined) rec.confidence = Number(row.confidence);
+  if (row.useCount !== null && row.useCount !== undefined) rec.useCount = Number(row.useCount);
   if (row.extra) {
     const extra = parseJsonColumn(row.extra, {}) as Row;
     for (const key of Object.keys(extra)) if (!(key in rec)) rec[key] = extra[key];
@@ -104,6 +118,8 @@ export function recordToRow(rec: MemoryRecord, rowSeq: number): MemoryRow {
     validTo: rec.validTo ?? null,
     confidence: rec.confidence === undefined ? null : Number(rec.confidence),
     scope: rec.scope === undefined || rec.scope === null ? null : String(rec.scope),
+    useCount: rec.useCount === undefined || rec.useCount === null ? 0 : Number(rec.useCount) || 0,
+    lastUsedAt: rec.lastUsedAt === undefined || rec.lastUsedAt === null ? null : String(rec.lastUsedAt),
     extra: Object.keys(extra).length > 0 ? JSON.stringify(extra) : null,
     present: JSON.stringify(Object.keys(rec)),
     rowSeq,

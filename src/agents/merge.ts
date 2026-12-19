@@ -115,6 +115,7 @@ export interface MergeItem {
   ts?: unknown;
   validFrom?: unknown;
   entities?: unknown;
+  useCount?: unknown;
 }
 
 /** 近似候选。 */
@@ -266,6 +267,7 @@ export const MERGE_SYSTEM = `你是长期记忆的合并整理员。输入一批
 3. 合并只在「同一件事的不同表述」之间做。不同事件即使主题相近也不许并。合并后若会丢失条件、期限、边界值，就不许合并，改 op=update 或者不动。
 4. 拿不准就输出空 ops，宁可不动。
 5. 只输出 JSON，不要解释。
+6. 生命周期淘汰：条目状态 active、useCount=0（从未被 recall 命中）且 ts 早于 90 天的零命中超龄条，可以 op=archive 淘汰（reason 写明零命中超龄）；useCount>0 或 ts 在 90 天内的不要按这条归档。受保护 tags（identity/preference/hardware/account/style/interest）和 opinion 永远不归档。
 
 版本规则
 合并前先核对对象、事件、版本和适用范围。改稿后的复核不得借用上一版的理由。某项 pass 只代表该版本的该项通过，有最终 ask 或 abort 时一并保留。只有原文明示新版本取代旧版本时才 update。分不清版本就跳过这一组。测试数、产物数和验收标准要带项目与批次，避免把一次迁移的基线写成通用要求。
@@ -277,7 +279,7 @@ ${MERGE_RULES}`;
 // 2026-11-14：删掉「本轮改动上限 {maxChanges} 条」——动作数不设上限。
 export const MERGE_USER_TEMPLATE = `本批 {clusterId}。
 待整理记忆
-{items: [{id, type, text, ts, entities}]}
+{items: [{id, type, text, ts, entities, useCount}]}
 近似候选（库里可能已有的同类事实）
 {candidates: [{id, text, score}]}
 
@@ -468,6 +470,7 @@ function itemLine(item: MergeItem | null | undefined) {
     text: String(item?.text ?? ''),
     ts: String(item?.ts ?? item?.validFrom ?? ''),
     entities: Array.isArray(item?.entities) ? item.entities.map(String) : [],
+    useCount: Number(Number(item?.useCount ?? 0).toFixed(0)) || 0,
   };
 }
 
@@ -486,7 +489,7 @@ export function buildMergePrompt({ items = [], candidates = [], groups = null, c
   })));
   const prompt = MERGE_USER_TEMPLATE
     .replace('{clusterId}', String(clusterId || '未知'))
-    .replace('{items: [{id, type, text, ts, entities}]}', itemsJson)
+    .replace('{items: [{id, type, text, ts, entities, useCount}]}', itemsJson)
     .replace('{candidates: [{id, text, score}]}', candidatesJson);
   const packHint = packed
     ? '\n\n注意：items 已按 group 分组。同一个 op 的 ids 只能来自同一组，不许跨组合并；'

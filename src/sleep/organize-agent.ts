@@ -208,6 +208,7 @@ async function organizePassAgent({ dryRun = false } = {}) {
             text: String(m.text || ''),
             ts: String(m.ts || m.validFrom || ''),
             entities: (m.entities || []).map(String),
+            useCount: Number(m.useCount ?? 0) || 0,
           })),
           candidates: candidateListFor(cluster, all),
           clusterId: fp,

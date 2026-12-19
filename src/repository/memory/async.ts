@@ -145,6 +145,13 @@ export function createAsyncMemoryRepository(port: MemoryAsyncPort): MemoryReposi
       await port.run(q.sql, q.params);
     },
 
+    async bumpUse(ids, lastUsedAt) {
+      const list = (Array.isArray(ids) ? ids : []).map(String).filter(Boolean);
+      if (!list.length) return 0;
+      const q = sql.bumpUse(list, String(lastUsedAt));
+      return Number((await port.run(q.sql, q.params)).changes) || 0;
+    },
+
     async reviewObservation(id, input) {
       const extra = input.extra && Object.keys(input.extra).length ? JSON.stringify(input.extra) : null;
       const q = sql.reviewObservation(id, {

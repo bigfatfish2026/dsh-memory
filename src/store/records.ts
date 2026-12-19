@@ -139,6 +139,7 @@ export function buildNewRecord({ trimmed, tagList, type, source, meta, entities 
     type,
     source: source || 'agent',
     ts: new Date().toISOString(),
+    useCount: 0,
   };
   // 来源场合（S4）：调用方知道就填，不知道落 unknown，别留空让人以为没写
   record.scope = String(meta.scope ?? '').trim() || 'unknown';
@@ -157,6 +158,19 @@ export function buildNewRecord({ trimmed, tagList, type, source, meta, entities 
   if (to) record.validTo = to;
   if (supersedes.length) record.supersedes = supersedes;
   return record;
+}
+
+/**
+ * 生命周期第三段：被取代/并入的旧条把 useCount 并给新条。
+ * 旧条自己保留原计数（归档后不再被召回）；新条从 base 起累加，避免重复算同一条。
+ */
+function useCountOfSuperseded(state: StoreState, ids: unknown[], base = 0): number {
+  let total = Number(base) || 0;
+  for (const id of new Set(ids.map(String).filter(Boolean))) {
+    const prior = state.metas.find((m) => m.id === id);
+    if (prior) total += Number(prior.useCount ?? 0) || 0;
+  }
+  return total;
 }
 
 /**
@@ -230,6 +244,7 @@ export async function saveMemory(
   const record = buildNewRecord({
     trimmed, tagList, type, source, meta, entities: gateEntities, validFrom: meta.validFrom, supersedes,
   });
+  if (supersedes.length) record.useCount = useCountOfSuperseded(state, supersedes);
   const supersededUpdates = buildSupersededUpdates(state, {
     record, supersedes, archivedByGate, extraArchive: entityList(meta.__archive),
   });
@@ -359,7 +374,10 @@ export async function updateMemory(state: StoreState, id: string, patch: MemoryP
   let archiveRow: MemoryRecord | null = null;
   if (gateResult?.verdict === 'SUPERSEDES' && gateResult.matchedId && gateResult.matchedId !== id) {
     archiveRow = supersededRow(state, gateResult.matchedId, id, next.updatedAt);
-    if (archiveRow) next.supersedes = [...new Set([...(next.supersedes || []), gateResult.matchedId])];
+    if (archiveRow) {
+      next.supersedes = [...new Set([...(next.supersedes || []), gateResult.matchedId])];
+      next.useCount = useCountOfSuperseded(state, [gateResult.matchedId], Number(prev.useCount ?? 0));
+    }
   }
   const nextMetas = state.metas.slice();
   nextMetas[idx] = next;
@@ -524,6 +542,8 @@ export async function mergeMemories(
     validFrom,
     supersedes,
   });
+  // 合并掉的源条也是旧版本：它们的效用并给新条（supersedes 可能只写了其中一部分）
+  record.useCount = useCountOfSuperseded(state, [...supersedes, ...list]);
   const supersededUpdates = buildSupersededUpdates(state, {
     record, supersedes, archivedByGate: archiveIds, extraArchive: entityList(meta.__archive),
   });
@@ -614,6 +634,8 @@ export function listView(m: MemoryRecord): MemoryView {
     ts: m.ts,
     status: m.status || 'active',
     reason: m.reason || '',
+    useCount: Number(m.useCount ?? 0) || 0,
+    lastUsedAt: m.lastUsedAt || '',
   };
 }
 

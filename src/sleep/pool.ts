@@ -506,6 +506,7 @@ async function prepareMergeBatchOp(op: DueOp): Promise<MergeBox> {
     text: String(m.text || ''),
     ts: String(m.ts || m.validFrom || ''),
     entities: (m.entities || []).map(String),
+    useCount: Number(m.useCount ?? 0) || 0,
   });
   // 合批包（payload.groups 是 id 对）：组内成员必须都还在，掉一条只淘汰这一组，
   // 其余完整组照常送审（2026-12-03，t-mx7ijtl9-e9qx）；不再因为一组残了就把整包摊平成一个大簇。

@@ -74,9 +74,10 @@ async function askModel(transcript: string, existing: MemoryView[], effort: unkn
   const listing = existing
     .map((m) => {
       const conf = m.confidence === null || m.confidence === undefined ? '' : ` | conf=${m.confidence}`;
-      const date = m.validFrom ? ` | from=${m.validFrom}` : '';
+      const date = `${m.ts ? ` | ts=${m.ts}` : ''}${m.validFrom ? ` | from=${m.validFrom}` : ''}`;
       const ents = m.entities && m.entities.length ? ` | ent=${m.entities.join(',')}` : '';
-      return `id=${m.id} | type=${m.type}${conf}${date}${ents} | tags=${(m.tags || []).join(',')} | ${m.text}`;
+      const use = ` | useCount=${Number(m.useCount ?? 0) || 0}`;
+      return `id=${m.id} | type=${m.type}${conf}${date}${ents}${use} | tags=${(m.tags || []).join(',')} | ${m.text}`;
     })
     .join('\n');
   let prompt = [
@@ -204,8 +205,9 @@ async function askModel(transcript: string, existing: MemoryView[], effort: unkn
 async function askCluster(cluster: MemoryView[], feedback = ''): Promise<string> {
   const listing = cluster
     .map((m) => {
-      const date = m.validFrom ? ` | from=${m.validFrom}` : '';
-      return `id=${m.id} | type=${m.type}${date} | ${m.text}`;
+      const date = `${m.ts ? ` | ts=${m.ts}` : ''}${m.validFrom ? ` | from=${m.validFrom}` : ''}`;
+      const use = ` | useCount=${Number(m.useCount ?? 0) || 0}`;
+      return `id=${m.id} | type=${m.type}${date}${use} | ${m.text}`;
     })
     .join('\n');
   const useTools = cfg.sleepTools !== false;

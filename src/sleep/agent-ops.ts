@@ -3,7 +3,7 @@
  */
 import { lintReviewMeta } from '../lint-review.js';
 import {
-  PROTECTED_TAGS, ARCHIVABLE_TAGS, ARCHIVABLE_PATTERN, REVOCATION_PATTERN,
+  PROTECTED_TAGS, ARCHIVABLE_TAGS, ARCHIVABLE_PATTERN, REVOCATION_PATTERN, isStaleZeroUse,
 } from './constants.js';
 import type { MemoryClusterItem } from '../batch-planner.js';
 import type { MemoryRecord, MemoryView, SavedRecord, DiscardedRecord } from '../store/types.js';
@@ -188,7 +188,8 @@ async function applyArchiveOp(op: AgentOp, ctx: OpsCtx): Promise<void> {
       }
       const archivable = tags.some((t) => ARCHIVABLE_TAGS.includes(t)) ||
         ARCHIVABLE_PATTERN.test(String(target.text || '')) ||
-        REVOCATION_PATTERN.test(String(target.text || ''));
+        REVOCATION_PATTERN.test(String(target.text || '')) ||
+        isStaleZeroUse(target as unknown as { status?: unknown; useCount?: unknown; ts?: unknown });
       if (!archivable) {
         result.rejected.push({ kind: 'archive', reason: '非状态类条目，不归档', id });
         return;

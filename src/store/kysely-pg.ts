@@ -108,6 +108,8 @@ export interface MemoriesTable {
   validTo: string | null;
   confidence: number | null;
   rowSeq: number | null;
+  useCount: number | null;
+  lastUsedAt: string | null;
   extra: string | null;
 }
 

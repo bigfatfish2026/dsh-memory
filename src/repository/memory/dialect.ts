@@ -12,7 +12,7 @@ import type { MemorySqlDialect } from './sql.js';
  * memories 的 camelCase 列：pg 建表时带引号，裸写会被折成小写而找不到。
  * sqlite 与 pg 的同步壳都走这一份，所以表里只列这几列，别把普通列也引起来。
  */
-const CAMEL_COLUMNS: ReadonlySet<string> = new Set(['rowSeq', 'validFrom', 'validTo', 'updatedAt', 'supersededBy']);
+const CAMEL_COLUMNS: ReadonlySet<string> = new Set(['rowSeq', 'validFrom', 'validTo', 'updatedAt', 'supersededBy', 'useCount', 'lastUsedAt']);
 
 /**
  * sqlite：裸表名 + 原样列名（camelCase 那 5 列除外）。

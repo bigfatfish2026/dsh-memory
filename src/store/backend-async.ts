@@ -122,6 +122,8 @@ export interface MemoryRepositoryAsync {
   setStatus(id: string, status: string, reason: string, updatedAt: string): Promise<number>;
   setStatusIf(id: string, expected: string, status: string, reason: string | null, updatedAt: string): Promise<number>;
   writeReview(record: { id: string; status?: unknown; reason?: unknown; updatedAt?: unknown; extra?: Record<string, unknown> | null }): Promise<void>;
+  /** 召回命中批量记效用：useCount+1、lastUsedAt=now；返回改到的行数。 */
+  bumpUse(ids: string[], lastUsedAt: string): Promise<number>;
   reviewObservation(id: string, input: {
     status: string; reason: string; validTo: string | null; updatedAt: string; extra: Record<string, unknown> | null;
   }): Promise<number>;

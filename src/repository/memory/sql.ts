@@ -157,6 +157,16 @@ export function memorySqlOf(d: MemorySqlDialect) {
       sql: `UPDATE ${mem()} SET ${id('status')} = ?, ${id('reason')} = ?, ${id('updatedAt')} = ?, ${id('extra')} = ? WHERE ${id('id')} = ?`,
       params: [input.status, input.reason, input.updatedAt, input.extra, String(input.id)],
     }),
+    /** 召回命中批量记效用：useCount+1、lastUsedAt=now（一条 UPDATE，别逐条写）。 */
+    bumpUse: (memoryIds: string[], lastUsedAt: string): Stmt => {
+      const list = memoryIds.map(String);
+      return {
+        sql: `UPDATE ${mem()} SET ${id('useCount')} = COALESCE(${id('useCount')}, 0) + 1, ${id('lastUsedAt')} = ?
+              WHERE ${id('id')} IN (${placeholders(list.length)})`,
+        params: [String(lastUsedAt), ...list],
+      };
+    },
+
 
     reviewObservation: (memoryId: string, input: {
       status: string; reason: string; validTo: string | null; updatedAt: string; extra: string | null;

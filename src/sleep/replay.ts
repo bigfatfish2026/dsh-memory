@@ -206,6 +206,7 @@ async function replayMergeBatchSegment(deps: ReplayDeps): Promise<void> {
           text: String(m.text || ''),
           ts: String(m.ts || m.validFrom || ''),
           entities: (m.entities || []).map(String),
+          useCount: Number(m.useCount ?? 0) || 0,
         });
         const candidates = candidateListFor(cluster, active);
         let answer;

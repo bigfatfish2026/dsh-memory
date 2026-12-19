@@ -35,6 +35,10 @@ export interface MemoryRecord {
   confidence?: number;
   /** 来源场合（S4）：g:<群 openid> / c2c:<私聊 openid> / c:<camp_id> / s:<会话 id> / unknown。 */
   scope?: string;
+  /** 生命周期效用：被 memory_recall 命中的累计次数（缺省 0）。 */
+  useCount?: number;
+  /** 最近一次被召回命中的时间（ISO 字符串）。 */
+  lastUsedAt?: string;
   [key: string]: unknown;
 }
 
@@ -71,6 +75,8 @@ export interface MemoryView {
   ts?: string;
   status: string;
   reason: string;
+  useCount: number;
+  lastUsedAt: string;
 }
 
 /** entityView 的一条：某实体的挂载视图。 */

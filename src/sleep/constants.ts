@@ -35,3 +35,30 @@ export const ARCHIVABLE_TAGS = ['status', 'task', 'tmp', 'temp', 'progress', 'st
 export const ARCHIVABLE_PATTERN = /^(20\d{2}[-年]\d{1,2}|截至|目前|当前状态)|还剩\s*\d|进度[:：]|队列|截至/;
 // 正文在宣告某旧说法作废/失效的，也算可归档
 export const REVOCATION_PATTERN = /作废|废止|不再适用|已废弃|已失效|已被取代|不再成立|已被推翻/;
+
+/**
+ * 生命周期第三段淘汰规则：active 且 useCount=0 且 ts 早于 90 天的零命中超龄条。
+ * 提示词里让模型可提议 archive，落库层按同一条规则放行；纯函数给两边共用一份口径。
+ */
+export const STALE_USE_DAYS = 90;
+export const STALE_USE_MS = STALE_USE_DAYS * 24 * 60 * 60 * 1000;
+
+/** 是否为可淘汰的零命中超龄条：active、从未被 recall 命中（useCount=0）、ts 早于 90 天。 */
+export function isStaleZeroUse(
+  m: { status?: unknown; useCount?: unknown; ts?: unknown } | null | undefined,
+  now: number = Date.now(),
+): boolean {
+  if (!m) return false;
+  if (String(m.status || 'active') !== 'active') return false;
+  if ((Number(m.useCount ?? 0) || 0) !== 0) return false;
+  const ts = Date.parse(String(m.ts || ''));
+  return Number.isFinite(ts) && now - ts > STALE_USE_MS;
+}
+
+/** sleep 归档候选里的零命中超龄批：按原顺序挑出满足 isStaleZeroUse 的条目。 */
+export function staleArchiveCandidates<T extends { status?: unknown; useCount?: unknown; ts?: unknown }>(
+  list: T[],
+  now: number = Date.now(),
+): T[] {
+  return (Array.isArray(list) ? list : []).filter((m) => isStaleZeroUse(m, now));
+}
